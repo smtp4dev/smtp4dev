@@ -1319,7 +1319,7 @@ impl DesktopApp {
 
         let docs_card = |id: &'static str, title: &'static str, description: &'static str, url: &'static str| {
             let url = url.to_string();
-            div().id(id).flex_1().min_w(px(230.)).p_3().gap_1().rounded_md()
+            div().id(id).flex_1().min_w(px(210.)).p_3().gap_1().rounded_md()
                 .bg(colors.neutral_background_1)
                 .border_1().border_color(colors.neutral_stroke_2)
                 .cursor_pointer()
@@ -1330,12 +1330,14 @@ impl DesktopApp {
                 .into_any_element()
         };
         let docs_cards = vec![
-            docs_card("getting-started-docs-windows", "Windows", "Winget, desktop app, standalone and Windows service", "https://smtp4dev.github.io/docs/installation/#how-to-install-smtp4dev-with-winget"),
-            docs_card("getting-started-docs-macos", "macOS", "Install with the .NET tool or a standalone release", "https://smtp4dev.github.io/docs/installation/#how-to-run-smtp4dev-as-a-dotnet-global-tool"),
-            docs_card("getting-started-docs-linux", "Linux", "Standalone binaries for x64 and ARM64", "https://smtp4dev.github.io/docs/installation/#downloading-from-github-releases"),
-            docs_card("getting-started-docs-docker", "Docker", "Run smtp4dev in a container with persistent storage", "https://smtp4dev.github.io/docs/installation/#how-to-run-smtp4dev-in-docker"),
-            docs_card("getting-started-docs-clients", "Apps & clients", "SMTP, IMAP and POP3 settings for your applications", "https://smtp4dev.github.io/docs/configuring-clients/"),
-            docs_card("getting-started-docs-configuration", "Configuration", "Options, environment variables and configuration files", "https://smtp4dev.github.io/docs/configuration/"),
+            docs_card("getting-started-docs-dotnet", ".NET / ASP.NET Core", "MailKit SMTP settings for .NET apps", "https://smtp4dev.github.io/guides/dotnet-mailkit/"),
+            docs_card("getting-started-docs-node", "Node.js / Nodemailer", "Nodemailer transport settings for Node.js", "https://smtp4dev.github.io/guides/nodejs-nodemailer/"),
+            docs_card("getting-started-docs-python", "Python / Django", "Django email backend and Python SMTP setup", "https://smtp4dev.github.io/guides/django/"),
+            docs_card("getting-started-docs-php", "PHP / Laravel", "Symfony Mailer and Laravel mail settings", "https://smtp4dev.github.io/guides/laravel/"),
+            docs_card("getting-started-docs-java", "Java / Spring Boot", "JavaMailSender settings for Spring Boot", "https://smtp4dev.github.io/guides/spring-boot-mail/"),
+            docs_card("getting-started-docs-wordpress", "WordPress / WooCommerce", "WP Mail SMTP and WooCommerce order emails", "https://smtp4dev.github.io/guides/wordpress/"),
+            docs_card("getting-started-docs-thunderbird", "Thunderbird", "Configure an outgoing SMTP server in Thunderbird", "https://smtp4dev.github.io/guides/thunderbird/"),
+            docs_card("getting-started-docs-docker-compose", "Docker Compose", "Connect app and smtp4dev services together", "https://smtp4dev.github.io/guides/docker-compose/"),
         ];
 
         let body = v_flex().gap_3().min_w(px(0.))
@@ -1347,22 +1349,42 @@ impl DesktopApp {
             )
             .child(
                 v_flex().gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Choose your platform"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Configure your sending app or platform"))
                     .child(h_flex().gap_2().flex_wrap().items_stretch().children(docs_cards)),
             )
             .child(
-                h_flex().gap_2().items_center().p_3().rounded_md()
+                v_flex().gap_2().p_3().rounded_md()
                     .bg(colors.neutral_background_2)
                     .border_1().border_color(colors.neutral_stroke_2)
-                    .child(Icon::new(IconName::Info).text_color(colors.brand_foreground_1))
-                    .child(div().flex_1().min_w(px(0.)).text_xs().text_color(colors.neutral_foreground_2)
-                        .child("Tip: send a message from your app to see it appear instantly. This getting started guide closes automatically when your first SMTP session starts.")),
+                    .child(
+                        h_flex().gap_2().items_start()
+                            .child(Icon::new(IconName::Info).text_color(colors.brand_foreground_1))
+                            .child(
+                                v_flex().gap_1().min_w(px(0.))
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Using something else?"))
+                                    .child(div().text_xs().text_color(colors.neutral_foreground_2)
+                                        .child(format!("Choose SMTP in your app and use host {host} with port {smtp_port}. Inside Docker use host.docker.internal or the service name instead. Leave TLS/SSL and authentication off unless you enabled them here; any credentials are accepted when authentication is required."))),
+                            ),
+                    )
+                    .child(
+                        h_flex().gap_2().items_center().flex_wrap()
+                            .child(Button::new("getting-started-generic").small().label("Generic client configuration")
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.open_url("https://smtp4dev.github.io/docs/v3.21.0/configuring-clients/");
+                                })))
+                            .child(Button::new("getting-started-all-guides").small().subtle().label("Browse all 58 guides")
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.open_url("https://smtp4dev.github.io/guides/");
+                                })))
+                            .child(div().text_xs().text_color(colors.neutral_foreground_3)
+                                .child("This guide closes automatically when your first SMTP session starts.")),
+                    ),
             );
 
         let dialog = Dialog::new("getting-started-dialog", &self.getting_started_dialog)
             .title("Getting started with smtp4dev")
             .description("Everything you need to capture your first email.")
-            .with_max_width(px(880.))
+            .with_max_width(px(960.))
             .on_open_change(move |open, _, _| {
                 if !*open {
                     let _ = dismiss_tx.send(Msg::GettingStartedDismissed);
@@ -1371,7 +1393,7 @@ impl DesktopApp {
             .start_action(
                 Button::new("getting-started-docs").label("Documentation")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.open_url("https://smtp4dev.github.io/docs/");
+                        cx.open_url("https://smtp4dev.github.io/docs/v3.21.0/");
                     })),
             )
             .action(
