@@ -923,18 +923,32 @@ fn render_field(app: &mut DesktopApp, def: &SettingsField, cx: &mut Context<Desk
         },
     };
     let is_bool = matches!(def.kind, FieldKind::Bool);
-    let row = h_flex().items_center().justify_between().gap_6().px_3().py_2().rounded_md().border_b_1().border_color(colors.neutral_stroke_1)
+    let container_port = app.running_in_container() && matches!(key, "port" | "imapPort" | "pop3Port");
+    let mut row = v_flex().gap_2().px_3().py_2().rounded_md().border_1().border_color(colors.neutral_stroke_1)
         .child(
-            v_flex().gap_0().min_w(px(0.))
-                .child(h_flex().gap_2().items_center()
-                    .child(div().text_sm().child(def.label))
-                    .when(locked, |el| el.child(Badge::new(format!("lock-{key}")).label("Locked").with_color(BadgeColor::Subtle).small())))
-                .child(div().text_xs().text_color(colors.neutral_foreground_3).child(key)),
-        )
-        .child(if is_bool {
-            h_flex().w(px(160.)).justify_end().child(control).into_any_element()
-        } else {
-            h_flex().w(px(390.)).child(control).into_any_element()
-        });
+            h_flex().items_center().justify_between().gap_6()
+                .child(
+                    v_flex().gap_0().min_w(px(0.))
+                        .child(h_flex().gap_2().items_center()
+                            .child(div().text_sm().child(def.label))
+                            .when(locked, |el| el.child(Badge::new(format!("lock-{key}")).label("Locked").with_color(BadgeColor::Subtle).small())))
+                        .child(div().text_xs().text_color(colors.neutral_foreground_3).child(key)),
+                )
+                .child(if is_bool {
+                    h_flex().w(px(160.)).justify_end().child(control).into_any_element()
+                } else {
+                    h_flex().w(px(390.)).child(control).into_any_element()
+                }),
+        );
+    if container_port {
+        row = row.child(
+            h_flex().id(SharedString::from(format!("settings-container-hint-{key}"))).gap_2().items_start()
+                .child(Icon::new(IconName::Info).text_color(colors.brand_foreground_1))
+                .child(
+                    div().text_xs().text_color(colors.neutral_foreground_2)
+                        .child(format!("Running in Docker. {DOCKER_PORT_MESSAGE}")),
+                ),
+        );
+    }
     row.into_any_element()
 }

@@ -1312,6 +1312,7 @@ impl DesktopApp {
         } else {
             "Required (configured credentials)".to_string()
         };
+        let in_container = self.running_in_container();
 
         let connection_card = |title: &'static str, hint: &'static str, rows: Vec<(&'static str, String)>, primary: bool, footer: Option<AnyElement>| {
             let mut card = v_flex().flex_1().min_w(px(180.)).gap_2().p_3().rounded_md()
@@ -1353,16 +1354,20 @@ impl DesktopApp {
             .label("API information")
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&api_url)))
             .into_any_element();
+        let mut smtp_rows: Vec<(&'static str, String)> = vec![("Host", host.clone())];
+        if !in_container {
+            smtp_rows.push(("Port", smtp_port.to_string()));
+        }
+        smtp_rows.extend([
+            ("TLS", tls_text(&smtp_tls_mode, smtp_tls_required)),
+            ("Auth", smtp_auth.clone()),
+        ]);
+        let smtp_hint = if in_container { "Send mail to the published host port" } else { "Send mail here from your app" };
         let mut connection_cards: Vec<AnyElement> = vec![
             connection_card(
                 "SMTP",
-                "Send mail here from your app",
-                vec![
-                    ("Host", host.clone()),
-                    ("Port", smtp_port.to_string()),
-                    ("TLS", tls_text(&smtp_tls_mode, smtp_tls_required)),
-                    ("Auth", smtp_auth.clone()),
-                ],
+                smtp_hint,
+                smtp_rows,
                 true,
                 None,
             ),
@@ -1379,33 +1384,57 @@ impl DesktopApp {
             ),
         ];
         if let Some(port) = imap_port {
+            let mut rows: Vec<(&'static str, String)> = vec![("Host", host.clone())];
+            if !in_container {
+                rows.push(("Port", port.to_string()));
+            }
+            rows.extend([
+                ("TLS", "Not available (plain TCP)".into()),
+                ("Auth", mailbox_auth.clone()),
+            ]);
             connection_cards.push(connection_card(
                 "IMAP",
                 "Optional mailbox access",
-                vec![
-                    ("Host", host.clone()),
-                    ("Port", port.to_string()),
-                    ("TLS", "Not available (plain TCP)".into()),
-                    ("Auth", mailbox_auth.clone()),
-                ],
+                rows,
                 false,
                 None,
             ));
         }
         if let Some(port) = pop3_port {
+            let mut rows: Vec<(&'static str, String)> = vec![("Host", host.clone())];
+            if !in_container {
+                rows.push(("Port", port.to_string()));
+            }
+            rows.extend([
+                ("TLS", tls_text(&pop3_tls_mode, pop3_tls_required)),
+                ("Auth", mailbox_auth),
+            ]);
             connection_cards.push(connection_card(
                 "POP3",
                 "Optional mailbox access",
-                vec![
-                    ("Host", host.clone()),
-                    ("Port", port.to_string()),
-                    ("TLS", tls_text(&pop3_tls_mode, pop3_tls_required)),
-                    ("Auth", mailbox_auth),
-                ],
+                rows,
                 false,
                 None,
             ));
         }
+
+        let docker_notice = if in_container {
+            Some(
+                h_flex().id("getting-started-docker-message").gap_2().items_start().p_3().rounded_md()
+                    .bg(colors.neutral_background_2)
+                    .border_1().border_color(colors.compound_brand_stroke)
+                    .child(Icon::new(IconName::Info).text_color(colors.brand_foreground_1))
+                    .child(
+                        v_flex().gap_1().min_w(px(0.))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Running in Docker"))
+                            .child(div().text_xs().text_color(colors.neutral_foreground_2)
+                                .child(format!("{DOCKER_PORT_MESSAGE} Container port numbers are hidden below."))),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let app_guides_cta = div().id("getting-started-app-guides").w_full().p_4().rounded_md()
             .bg(colors.brand_background_2)
@@ -1427,7 +1456,11 @@ impl DesktopApp {
             )
             .into_any_element();
 
-        let body = v_flex().gap_3().min_w(px(0.))
+        let mut body = v_flex().gap_3().min_w(px(0.));
+        if let Some(notice) = docker_notice {
+            body = body.child(notice);
+        }
+        let body = body
             .child(
                 v_flex().gap_2()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connection details"))

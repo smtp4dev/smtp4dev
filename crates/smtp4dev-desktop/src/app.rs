@@ -34,6 +34,9 @@ use std::future::Future;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
+pub(crate) const DOCKER_PORT_MESSAGE: &str =
+    "Check the container configuration for exposed ports; container ports may differ from the host ports.";
+
 pub(crate) enum Msg {
     Version(VersionInfo),
     ClientSettings(ClientSettings),
@@ -956,6 +959,10 @@ impl DesktopApp {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn running_in_container(&self) -> bool {
+        self.settings_locked.values().any(|reason| reason.to_ascii_lowercase().contains("running in a container"))
     }
 
     fn apply_server_dto(&mut self, v: &Value) {

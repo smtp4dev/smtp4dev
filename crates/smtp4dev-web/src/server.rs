@@ -62,6 +62,25 @@ fn find_canonical<'a>(list: &[&'a str], name: &str) -> Option<&'a str> {
     list.iter().copied().find(|p| p.eq_ignore_ascii_case(name))
 }
 
+pub fn is_running_in_container() -> bool {
+    if std::env::var("DOTNET_RUNNING_IN_CONTAINER").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false) {
+        return true;
+    }
+    #[cfg(not(windows))]
+    {
+        if std::path::Path::new("/.dockerenv").exists() || std::path::Path::new("/run/.containerenv").exists() {
+            return true;
+        }
+        if let Ok(cgroup) = std::fs::read_to_string("/proc/1/cgroup") {
+            let lower = cgroup.to_ascii_lowercase();
+            if lower.contains("docker") || lower.contains("kubepods") || lower.contains("containerd") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn compute_env_locked() -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     let mut relay_section_present = false;
@@ -89,8 +108,8 @@ pub fn compute_env_locked() -> std::collections::BTreeMap<String, String> {
             out.insert((*key).to_string(), "Specified using command line option or environment variable".into());
         }
     }
-    if std::env::var("DOTNET_RUNNING_IN_CONTAINER").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false) {
-        for k in ["port", "imapPort", "allowRemoteConnections"] {
+    if is_running_in_container() {
+        for k in ["port", "imapPort", "pop3Port", "allowRemoteConnections"] {
             out.insert(k.into(), "Running in a container. Change this port mapping in the container host.".into());
         }
     }
@@ -104,7 +123,12 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
     let mut locked = state.locked_settings.read().await.clone();
     if !editable {
         for key in ["settingsAreEditable", "lockedSettings", "isRunning", "exception", "port", "hostName", "allowRemoteConnections", "bindAddress", "numberOfMessagesToKeep", "numberOfSessionsToKeep", "imapPort", "pop3Port", "pop3TlsMode", "pop3SecureConnectionRequired", "disableMessageSanitisation", "tlsMode", "authenticationRequired", "credentialsValidationExpression", "secureConnectionRequired", "recipientValidationExpression", "messageValidationExpression", "disableIPv6", "users", "mailboxes", "relaySmtpServer", "relaySmtpPort", "relayAutomaticEmails", "relaySenderAddress", "relayLogin", "relayPassword", "relayTlsMode", "relayAutomaticRelayExpression", "webAuthenticationRequired", "deliverMessagesToUsersDefaultMailbox", "desktopMinimiseToTrayIcon", "isDesktopApp", "smtpAllowAnyCredentials", "smtpEnabledAuthTypesWhenSecureConnection", "smtpEnabledAuthTypesWhenNotSecureConnection", "currentUserName", "currentUserDefaultMailboxName", "htmlValidateConfig", "disableHtmlValidation", "disableHtmlCompatibilityCheck", "spamScoringEnabled", "spamScoringConfigPath", "commandValidationExpression", "oAuth2Authority", "oAuth2Audience", "oAuth2Issuer"] {
-            locked.insert(key.into(), "All settings are locked.".into());
+            let reason = locked
+                .get(key)
+                .filter(|reason| reason.to_ascii_lowercase().contains("running in a container"))
+                .cloned()
+                .unwrap_or_else(|| "All settings are locked.".into());
+            locked.insert(key.into(), reason);
         }
     }
     let current_user_name = if opts.web_authentication_required { current_user.map(String::from) } else { None };
