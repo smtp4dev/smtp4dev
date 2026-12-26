@@ -1280,6 +1280,38 @@ impl DesktopApp {
             .trim_start_matches("https://")
             .trim_end_matches('/')
             .to_string();
+        let smtp_tls_mode = self.server.get("tlsMode").and_then(Value::as_str).unwrap_or("None").to_string();
+        let smtp_tls_required = self.server.get("secureConnectionRequired").and_then(Value::as_bool).unwrap_or(false);
+        let auth_required = self.server.get("authenticationRequired").and_then(Value::as_bool).unwrap_or(false);
+        let smtp_any_credentials = self.server.get("smtpAllowAnyCredentials").and_then(Value::as_bool).unwrap_or(false);
+        let pop3_tls_mode = self.server.get("pop3TlsMode").and_then(Value::as_str).unwrap_or("None").to_string();
+        let pop3_tls_required = self.server.get("pop3SecureConnectionRequired").and_then(Value::as_bool).unwrap_or(false);
+        let web_auth_required = self.server.get("webAuthenticationRequired").and_then(Value::as_bool).unwrap_or(false);
+        let web_https = self.api.base_url().starts_with("https://");
+        let tls_text = |mode: &str, required: bool| -> String {
+            let label = match mode.to_ascii_lowercase().as_str() {
+                "starttls" => "STARTTLS",
+                "implicittls" => "Implicit TLS / SMTPS",
+                _ => "Not required",
+            };
+            if required && !label.starts_with("Not required") {
+                format!("{label} (required)")
+            } else {
+                label.to_string()
+            }
+        };
+        let smtp_auth = if !auth_required {
+            "Not required".to_string()
+        } else if smtp_any_credentials {
+            "Required (any credentials)".to_string()
+        } else {
+            "Required (configured credentials)".to_string()
+        };
+        let mailbox_auth = if !auth_required {
+            "Not required".to_string()
+        } else {
+            "Required (configured credentials)".to_string()
+        };
 
         let hero = h_flex().gap_4().items_center().p_4().rounded_lg()
             .bg(colors.brand_background_2)
@@ -1297,24 +1329,71 @@ impl DesktopApp {
                         .child("Capture email locally without sending it to real recipients. Point your app or mail client at the details below and messages will appear here instantly.")),
             );
 
-        let info_card = |title: &'static str, value: String, hint: &'static str| {
-            v_flex().flex_1().min_w(px(170.)).gap_1().p_3().rounded_md()
+        let connection_card = |title: &'static str, hint: &'static str, rows: Vec<(&'static str, String)>, primary: bool| {
+            let mut card = v_flex().flex_1().min_w(px(210.)).gap_2().p_3().rounded_md()
                 .bg(colors.neutral_background_2)
-                .border_1().border_color(colors.neutral_stroke_2)
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_3).child(title))
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).font_family(mono_font_family()).child(value))
-                .child(div().text_xs().text_color(colors.neutral_foreground_3).child(hint))
-                .into_any_element()
+                .border_1()
+                .border_color(if primary { colors.compound_brand_stroke } else { colors.neutral_stroke_2 })
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_xs().text_color(colors.neutral_foreground_3).child(hint));
+            for (label, value) in rows {
+                card = card.child(
+                    h_flex().items_start().gap_2()
+                        .child(div().w(px(64.)).flex_none().text_xs().text_color(colors.neutral_foreground_3).child(label))
+                        .child(div().flex_1().min_w(px(0.)).text_xs().font_weight(FontWeight::SEMIBOLD).child(value)),
+                );
+            }
+            card.into_any_element()
         };
         let mut connection_cards: Vec<AnyElement> = vec![
-            info_card("SMTP server", format!("{host}:{smtp_port}"), "Send mail here from your app"),
-            info_card("Web interface", web_address, "Open in your browser"),
+            connection_card(
+                "SMTP",
+                "Send mail here from your app",
+                vec![
+                    ("Host", host.clone()),
+                    ("Port", smtp_port.to_string()),
+                    ("TLS", tls_text(&smtp_tls_mode, smtp_tls_required)),
+                    ("Auth", smtp_auth.clone()),
+                ],
+                true,
+            ),
+            connection_card(
+                "Web interface",
+                "Open in your browser",
+                vec![
+                    ("Address", web_address),
+                    ("Encryption", if web_https { "HTTPS".into() } else { "Not required".into() }),
+                    ("Auth", if web_auth_required { "Required".into() } else { "Not required".into() }),
+                ],
+                false,
+            ),
         ];
         if let Some(port) = imap_port {
-            connection_cards.push(info_card("IMAP", format!("{host}:{port}"), "Optional mailbox access"));
+            connection_cards.push(connection_card(
+                "IMAP",
+                "Optional mailbox access",
+                vec![
+                    ("Host", host.clone()),
+                    ("Port", port.to_string()),
+                    ("TLS", "Not available (plain TCP)".into()),
+
+                    ("Auth", mailbox_auth.clone()),
+                ],
+                false,
+            ));
         }
         if let Some(port) = pop3_port {
-            connection_cards.push(info_card("POP3", format!("{host}:{port}"), "Optional mailbox access"));
+            connection_cards.push(connection_card(
+                "POP3",
+                "Optional mailbox access",
+                vec![
+                    ("Host", host.clone()),
+                    ("Port", port.to_string()),
+                    ("TLS", tls_text(&pop3_tls_mode, pop3_tls_required)),
+                    ("Auth", mailbox_auth),
+                ],
+                false,
+            ));
         }
 
         let docs_card = |id: &'static str, title: &'static str, description: &'static str, url: &'static str| {
