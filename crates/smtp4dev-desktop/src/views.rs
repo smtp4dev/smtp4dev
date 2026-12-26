@@ -1329,7 +1329,7 @@ impl DesktopApp {
                         .child("Capture email locally without sending it to real recipients. Point your app or mail client at the details below and messages will appear here instantly.")),
             );
 
-        let connection_card = |title: &'static str, hint: &'static str, rows: Vec<(&'static str, String)>, primary: bool| {
+        let connection_card = |title: &'static str, hint: &'static str, rows: Vec<(&'static str, String)>, primary: bool, footer: Option<AnyElement>| {
             let mut card = v_flex().flex_1().min_w(px(210.)).gap_2().p_3().rounded_md()
                 .bg(colors.neutral_background_2)
                 .border_1()
@@ -1343,8 +1343,18 @@ impl DesktopApp {
                         .child(div().flex_1().min_w(px(0.)).text_xs().font_weight(FontWeight::SEMIBOLD).child(value)),
                 );
             }
+            if let Some(footer) = footer {
+                card = card.child(footer);
+            }
             card.into_any_element()
         };
+        let api_url = format!("{}/api", self.api.base_url().trim_end_matches('/'));
+        let api_link = Button::new("getting-started-api-info")
+            .small()
+            .subtle()
+            .label("API information")
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&api_url)))
+            .into_any_element();
         let mut connection_cards: Vec<AnyElement> = vec![
             connection_card(
                 "SMTP",
@@ -1356,6 +1366,7 @@ impl DesktopApp {
                     ("Auth", smtp_auth.clone()),
                 ],
                 true,
+                None,
             ),
             connection_card(
                 "Web interface",
@@ -1366,6 +1377,7 @@ impl DesktopApp {
                     ("Auth", if web_auth_required { "Required".into() } else { "Not required".into() }),
                 ],
                 false,
+                Some(api_link),
             ),
         ];
         if let Some(port) = imap_port {
@@ -1376,10 +1388,10 @@ impl DesktopApp {
                     ("Host", host.clone()),
                     ("Port", port.to_string()),
                     ("TLS", "Not available (plain TCP)".into()),
-
                     ("Auth", mailbox_auth.clone()),
                 ],
                 false,
+                None,
             ));
         }
         if let Some(port) = pop3_port {
@@ -1393,44 +1405,38 @@ impl DesktopApp {
                     ("Auth", mailbox_auth),
                 ],
                 false,
+                None,
             ));
         }
 
-        let docs_card = |id: &'static str, title: &'static str, description: &'static str, url: &'static str| {
-            let url = url.to_string();
-            div().id(id).flex_1().min_w(px(210.)).p_3().gap_1().rounded_md()
-                .bg(colors.neutral_background_1)
-                .border_1().border_color(colors.neutral_stroke_2)
-                .cursor_pointer()
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_xs().text_color(colors.neutral_foreground_2).child(description))
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.brand_foreground_link).child("Open guide →"))
-                .into_any_element()
-        };
-        let docs_cards = vec![
-            docs_card("getting-started-docs-dotnet", ".NET / ASP.NET Core", "MailKit SMTP settings for .NET apps", "https://smtp4dev.github.io/guides/dotnet-mailkit/"),
-            docs_card("getting-started-docs-node", "Node.js / Nodemailer", "Nodemailer transport settings for Node.js", "https://smtp4dev.github.io/guides/nodejs-nodemailer/"),
-            docs_card("getting-started-docs-python", "Python / Django", "Django email backend and Python SMTP setup", "https://smtp4dev.github.io/guides/django/"),
-            docs_card("getting-started-docs-php", "PHP / Laravel", "Symfony Mailer and Laravel mail settings", "https://smtp4dev.github.io/guides/laravel/"),
-            docs_card("getting-started-docs-java", "Java / Spring Boot", "JavaMailSender settings for Spring Boot", "https://smtp4dev.github.io/guides/spring-boot-mail/"),
-            docs_card("getting-started-docs-wordpress", "WordPress / WooCommerce", "WP Mail SMTP and WooCommerce order emails", "https://smtp4dev.github.io/guides/wordpress/"),
-            docs_card("getting-started-docs-thunderbird", "Thunderbird", "Configure an outgoing SMTP server in Thunderbird", "https://smtp4dev.github.io/guides/thunderbird/"),
-            docs_card("getting-started-docs-docker-compose", "Docker Compose", "Connect app and smtp4dev services together", "https://smtp4dev.github.io/guides/docker-compose/"),
-        ];
+        let app_guides_cta = div().id("getting-started-app-guides").w_full().p_4().rounded_md()
+            .bg(colors.brand_background_2)
+            .border_1().border_color(colors.compound_brand_stroke)
+            .cursor_pointer()
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                cx.open_url("https://smtp4dev.github.io/guides/");
+            }))
+            .child(
+                h_flex().justify_between().items_center().gap_3()
+                    .child(
+                        v_flex().gap_1().min_w(px(0.))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Configure your application"))
+                            .child(div().text_xs().text_color(colors.neutral_foreground_2)
+                                .child("Step-by-step SMTP settings and walkthroughs for frameworks, CMSs, desktop clients and CI tools.")),
+                    )
+                    .child(div().flex_none().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(colors.brand_foreground_link)
+                        .child("Open application guides →")),
+            )
+            .into_any_element();
 
         let body = v_flex().gap_3().min_w(px(0.))
             .child(hero)
             .child(
                 v_flex().gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connect your application"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connection details"))
                     .child(h_flex().gap_2().flex_wrap().items_stretch().children(connection_cards)),
             )
-            .child(
-                v_flex().gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Configure your sending app or platform"))
-                    .child(h_flex().gap_2().flex_wrap().items_stretch().children(docs_cards)),
-            )
+            .child(app_guides_cta)
             .child(
                 v_flex().gap_2().p_3().rounded_md()
                     .bg(colors.neutral_background_2)
@@ -1450,10 +1456,6 @@ impl DesktopApp {
                             .child(Button::new("getting-started-generic").small().label("Generic client configuration")
                                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                     cx.open_url("https://smtp4dev.github.io/docs/v3.21.0/configuring-clients/");
-                                })))
-                            .child(Button::new("getting-started-all-guides").small().subtle().label("Browse all 58 guides")
-                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                    cx.open_url("https://smtp4dev.github.io/guides/");
                                 })))
                             .child(div().text_xs().text_color(colors.neutral_foreground_3)
                                 .child("This guide closes automatically when your first SMTP session starts.")),
