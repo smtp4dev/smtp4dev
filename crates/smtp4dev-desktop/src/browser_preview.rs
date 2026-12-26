@@ -153,6 +153,15 @@ mod platform {
         let iframe = document.create_element("iframe").ok()?.dyn_into::<HtmlIFrameElement>().ok()?;
         iframe.set_attribute("title", "Email HTML preview").ok()?;
         iframe.set_attribute("frameborder", "0").ok()?;
+        // Defense-in-depth for raw (unsanitised) messages: scripts are blocked
+        // (no allow-scripts) even though the app's CSS/DOM remains accessible
+        // to the preview layout code. Links may still open in a new tab.
+        iframe
+            .set_attribute(
+                "sandbox",
+                "allow-same-origin allow-popups allow-popups-to-escape-sandbox",
+            )
+            .ok()?;
         set_style(
             &container,
             "position",

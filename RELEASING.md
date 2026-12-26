@@ -10,7 +10,7 @@ settings files or database files.
 | Channel | Identity kept from .NET 3.x | What the Rust pipeline publishes |
 | --- | --- | --- |
 | GitHub Releases | Release assets `Rnwood.Smtp4dev-win-x64-<tag>.zip`, `Rnwood.Smtp4dev-win-arm64-<tag>.zip`, `Rnwood.Smtp4dev.Desktop-win-x64-<tag>.zip`, `Rnwood.Smtp4dev.Desktop-win-arm64-<tag>.zip`, `Rnwood.Smtp4dev.Desktop-linux-x64-<tag>.zip`, `Rnwood.Smtp4dev.Desktop-linux-arm64-<tag>.zip`, `Rnwood.Smtp4dev.Desktop-macos-x64-<tag>.zip`, `Rnwood.Smtp4dev.Desktop-macos-arm64-<tag>.zip`, `Rnwood.Smtp4dev-linux-x64-<tag>.zip`, `Rnwood.Smtp4dev-linux-arm64-<tag>.zip`, `Rnwood.Smtp4dev-linux-arm-<tag>.zip`, `Rnwood.Smtp4dev-linux-musl-x64-<tag>.zip`, `Rnwood.Smtp4dev-noruntime-<tag>.zip`, `Rnwood.Smtp4dev-macos-x64-<tag>.zip`, `Rnwood.Smtp4dev-macos-arm64-<tag>.zip` | Same names/contents from the Rust workspace plus native macOS and cross-platform desktop archives and `SHA256SUMS.txt`. Archives contain `smtp4dev(.exe)`, legacy `Rnwood.Smtp4dev`/`Rnwood.Smtp4dev.Desktop` shims, `appsettings.json`, `wwwroot/`, `harper-wasi/`, `rspamd-wasi/` and `LICENSE.md`. |
-| WinGet | `Rnwood.Smtp4dev` (console/server) and `Rnwood.Smtp4dev.Desktop` (Windows x64 desktop) | `.github/workflows/winget-stable.yml` updates the existing identifiers with version `4.x`. Both zips keep `smtp4dev.exe` at the archive root (the desktop archive is assembled with the desktop binary under that name) and include the legacy `.cmd` shims. `winget upgrade` moves users from 3.x to 4.x. |
+| WinGet | `Rnwood.Smtp4dev` (console/server) and `Rnwood.Smtp4dev.Desktop` (Windows x64 desktop) | `.github/workflows/winget-stable.yml` updates the existing identifiers when explicitly dispatched (or for v3 stable releases). Automatic Rust stable-release publication is intentionally disabled for now: the Rust workflow does not dispatch WinGet, and the release-event trigger ignores `4.x`/`v4.x` tags so a stable Rust release cannot silently update WinGet until that is enabled deliberately. Both zips keep `smtp4dev.exe` at the archive root (the desktop archive is assembled with the desktop binary under that name) and include the legacy `.cmd` shims. Once published, `winget upgrade` moves users from 3.x to 4.x. |
 | Docker Hub | Image repository `rnwood/smtp4dev`; stable moving tags `latest`, `v<major>`, `v<major>.<minor>`; Rust branch pre-release moving tag `v4-prerelease` (kept separate from the old .NET `prerelease` tag); architecture tags `linux-amd64-<tag>`, `linux-arm64-<tag>`, `windows-ltsc2019-amd64-<tag>`, `windows-ltsc2022-amd64-<tag>` | Multi-architecture OCI manifests built from the Rust Linux/Windows binaries. Linux image keeps `/smtp4dev` as a volume with `XDG_CONFIG_HOME=/`, exposes 80/25/143/110, sets `SERVEROPTIONS__URLS=http://*:80` and `DOTNET_RUNNING_IN_CONTAINER=true` (used by UI Docker notices and container-port locking). Windows images use nanoserver ltsc2019/ltsc2022, set the same container environment flag, and use `c:\smtp4dev` volume. |
 | NuGet / .NET global tool | Package `Rnwood.Smtp4dev`, command `smtp4dev` | `compat/legacy-tool` is a .NET 10 compatibility launcher packed under the same package ID and command name. It carries a compressed payload containing all native Rust runtimes plus shared web/runtime assets, extracts it to the user cache, forwards arguments/stdio/exit code and supplies `--installpath` so `wwwroot`/WASI assets are found. `dotnet tool update -g Rnwood.Smtp4dev` upgrades in place. |
 | Architecture-independent `.NET` download | `Rnwood.Smtp4dev-noruntime-<tag>.zip`, runs on any platform with .NET 10+ | Same idea without extraction: the archive contains the .NET launcher, shared assets and `native/<rid>/` binaries for Windows/Linux/macOS; use `dotnet smtp4dev.dll` or the supplied `Rnwood.Smtp4dev` launcher. |
@@ -62,7 +62,7 @@ settings files or database files.
 - `main`/`master` remain the old .NET 3.x line until cutover, so the default
   branch and old workflows continue servicing existing stable users. Do not
   push a Rust stable tag until the stable release cutover is intentional.
-- WinGet publication from the Rust workflow is disabled for now.
+- WinGet publication from the Rust workflow is disabled for now. `winget-stable.yml` ignores automatic release events for `4.x`/`v4.x` tags; dispatch `winget-stable` manually (with the intended version) only when WinGet publication for Rust stable releases is ready.
 - `cleanup-releases.yml` removes old `-ci` pre-releases keeping 20, matching the
   upstream cleanup policy.
 
@@ -109,12 +109,16 @@ pre-release package and Docker `v4-prerelease` image without merging into
    verifies Docker images, and publishes:
    - the GitHub release with all upstream asset names plus `SHA256SUMS.txt`;
    - the NuGet package `Rnwood.Smtp4dev` version `4.0.0`;
-   - multi-architecture Docker tags `4.0.0` and moving tags `latest`, `v4`, `v4.0`;
-   - WinGet updates for `Rnwood.Smtp4dev` and `Rnwood.Smtp4dev.Desktop`.
-5. Verify on each channel (`winget upgrade`, `dotnet tool update -g`,
-   `docker pull rnwood/smtp4dev:latest`, or the GitHub release download) before
-   announcing. Branch pushes publish only `-ci` pre-releases and the isolated
-   `v4-prerelease` Docker tag; they never move `latest`/`v4`/`v4.0`.
+   - multi-architecture Docker tags `4.0.0` and moving tags `latest`, `v4`, `v4.0`.
+   WinGet is not updated automatically by the Rust workflow (the release-event
+   trigger ignores `4.x` tags); after verifying the release, dispatch the
+   `Publish to WinGet - stable builds` workflow manually with `version=4.0.0`
+   when WinGet publication is ready.
+5. Verify on each channel (`dotnet tool update -g`, `docker pull
+   rnwood/smtp4dev:latest`, the GitHub release download, and `winget upgrade`
+   after a manual WinGet dispatch) before announcing. Branch pushes publish only
+   `-ci` pre-releases and the isolated `v4-prerelease` Docker tag; they never
+   move `latest`/`v4`/`v4.0`.
 
 Before upgrading an existing 3.x installation, take the usual backup: stop
 smtp4dev, copy `%APPDATA%\smtp4dev` (Windows), `$XDG_CONFIG_HOME/smtp4dev`
@@ -161,8 +165,15 @@ Local Docker validation (Docker Engine 29.9.2, Linux amd64 daemon inside WSL):
   (`RustDockerVolumeMessage`), and both messages survived a container restart.
 - `/smtp4dev` is owned by `1654:1654` (matching upstream's `app` uid); the
   Linux image sets `XDG_CONFIG_HOME=/`, `ASPNETCORE_HTTP_PORTS=80` and
-  `SERVEROPTIONS__URLS=http://*:80`, and the Windows images run as
-  `ContainerUser` with the upstream `c:\smtp4dev` volume declaration.
+  `SERVEROPTIONS__URLS=http://*:80`.
+- The Windows images run as `ContainerUser`, create `c:\smtp4dev` with Full
+  Control for `ContainerUser` during the image build, set `APPDATA=c:\smtp4dev`
+  so the declared volume actually stores the database and user settings, and
+  keep the upstream `c:\smtp4dev` volume declaration. The `DockerBuild - Windows`
+  CI job now starts the ltsc2022 image, waits for `/api/Version`, checks the
+  GPUI index, and verifies `c:\smtp4dev\database.db` was written by
+  `ContainerUser` (local validation of Windows containers is unavailable on the
+  WSL/Linux Docker daemon used for development).
 - `docker buildx imagetools create` successfully created and pushed a
   four-platform index and moving tags (`latest`, `v4`, `v4.0`, `prerelease`)
   to a local registry, exercising the same command shape used by the release

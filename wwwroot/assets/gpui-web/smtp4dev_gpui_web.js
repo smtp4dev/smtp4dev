@@ -2920,8 +2920,8 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 426, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_1907);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 470, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_2058);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
@@ -2945,8 +2945,8 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000009: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 424, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_1906);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 468, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_2057);
             return ret;
         },
         __wbindgen_generic_000000000000000a: function(arg0, arg1) {
@@ -3036,8 +3036,8 @@ function __wasm_bindgen_func_elem_8639(arg0, arg1, arg2) {
     wasm.__wasm_bindgen_func_elem_8639(arg0, arg1, arg2);
 }
 
-function __wasm_bindgen_func_elem_1907(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_1907(arg0, arg1, arg2);
+function __wasm_bindgen_func_elem_2058(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_2058(arg0, arg1, arg2);
 }
 
 function __wasm_bindgen_func_elem_9973(arg0, arg1, arg2) {
@@ -3052,8 +3052,8 @@ function __wasm_bindgen_func_elem_8639_8(arg0, arg1, arg2) {
     wasm.__wasm_bindgen_func_elem_8639_8(arg0, arg1, arg2);
 }
 
-function __wasm_bindgen_func_elem_1906(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_1906(arg0, arg1, arg2);
+function __wasm_bindgen_func_elem_2057(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_2057(arg0, arg1, arg2);
 }
 
 function __wasm_bindgen_func_elem_35307(arg0, arg1, arg2) {

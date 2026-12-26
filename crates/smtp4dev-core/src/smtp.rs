@@ -278,6 +278,9 @@ impl Wire {
     fn stream_mut(&mut self) -> &mut SmtpStream { self.stream.as_mut().expect("wire stream") }
     fn take_stream(&mut self) -> SmtpStream { self.stream.take().expect("wire stream") }
     fn set_stream(&mut self, stream: SmtpStream) { self.stream = Some(stream); }
+    async fn shutdown(&mut self) {
+        if let Some(stream) = self.stream.as_mut() { stream.shutdown().await; }
+    }
 
     async fn read_line_bytes(&mut self) -> Result<Vec<u8>> {
         loop {
@@ -536,7 +539,7 @@ async fn connection_task(stream: TcpStream, peer: SocketAddr, inner: Arc<SmtpInn
             conn.bad_commands = 0;
         }
     }
-    let _ = conn.wire.stream_mut().shutdown().await;
+    conn.wire.shutdown().await;
     let (err, err_type) = match failure {
         Some((m, t)) => (Some(m), Some(t)),
         None => (conn.session.db.session_error.clone(), conn.session.db.session_error_type),
@@ -658,7 +661,7 @@ impl Conn {
                 self.write_response(221, "Goodbye").await?;
                 self.session.completed_normally = true;
                 self.closed = true;
-                let _ = self.wire.stream_mut().shutdown().await;
+                self.wire.shutdown().await;
             }
             "NOOP" => self.write_response(250, "Successfully did nothing").await?,
             "RSET" => { self.message = None; self.write_response(250, "Rset completed").await?; }

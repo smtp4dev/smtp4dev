@@ -183,6 +183,7 @@ def main():
                         exists: true,
                         display: wrap.style.display,
                         srcdoc: !!frame.getAttribute('srcdoc'),
+                        sandbox: frame.getAttribute('sandbox') || '',
                         srcdocHasScript: (frame.getAttribute('srcdoc') || '').includes('<script'),
                         srcdocHasOnclick: (frame.getAttribute('srcdoc') || '').includes('onclick'),
                         srcdocHasBaseTarget: (frame.getAttribute('srcdoc') || '').includes('target="_blank"'),
@@ -214,6 +215,7 @@ def main():
         state = surface_state()
         check("Browser UI uses a real iframe browser preview surface", state.get("exists") and state.get("srcdoc"), repr(state))
         check("Browser preview document keeps sanitized markup and base target", state.get("srcdocHasBaseTarget") and not state.get("srcdocHasScript") and not state.get("srcdocHasOnclick"), repr(state))
+        check("Browser preview iframe is sandboxed without script execution", "allow-scripts" not in (state.get("sandbox") or "") and "allow-same-origin" in (state.get("sandbox") or ""), repr(state))
         check("Browser preview sanitizes script execution and event handlers", state.get("scriptRan") is False and state.get("handlerAttr") is False, repr(state))
         check("Browser preview renders DOM text and CSS in Edge", state.get("heading") == "Browser Preview" and state.get("headingColor") == "rgb(204, 0, 0)" and state.get("cardBorder") == "rgb(51, 102, 204)", repr(state))
         one, two = state.get("oneRect") or {}, state.get("twoRect") or {}

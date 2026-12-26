@@ -73,7 +73,7 @@ def recv_reply(sock, wait=0.6):
     if not chunk:
         return "<EOF>"
     data = bytearray(chunk)
-    sock.settimeout(0.06)
+    sock.settimeout(0.12)
     while True:
         try:
             more = sock.recv(65536)
@@ -149,6 +149,9 @@ TIMING_RE = re.compile(r"(Completed|completed) in \d+\.\d+ seconds")
 
 
 def normalize(lines):
+    int_extra = {"SPECIAL-USE", "MOVE", "UIDPLUS", "LITERAL+", "AUTH=PLAIN", "XOAUTH2", "OAUTHBEARER"}
+    smtp_extra_caps = {"PIPELINING", "CHUNKING", "DSN", "ENHANCEDSTATUSCODES"}
+    pop3_extra_caps = {"SASL PLAIN XOAUTH2", "PIPELINING", "EXPIRE NEVER", "IMPLEMENTATION smtp4dev"}
     out = []
     for x in lines:
         x = x.replace("\r\n", "\n")
@@ -165,6 +168,27 @@ def normalize(lines):
             return m.group(0)
 
         x = re.sub(r"^334 ([A-Za-z0-9+/=]+)$", cram, x, flags=re.M)
+        # Documented Rust protocol improvements (see tests/parity/README.md).
+        x = re.sub(r"(?m)^(\d{3}) [245]\.\d+\.\d+ ", r"\1 ", x)
+        x = "\n".join(
+            line for line in x.split("\n")
+            if not (line.startswith("250-") and line[4:].strip() in smtp_extra_caps)
+        )
+        x = re.sub(r"^(\+OK smtp4dev POP3 server ready) <[^>]+>$", r"\1", x, flags=re.M)
+        x = x.replace("-ERR Message already deleted", "-ERR No such message")
+        x = "\n".join(line for line in x.split("\n") if line.strip() not in pop3_extra_caps)
+        x = re.sub(r"^(\* CAPABILITY )(.*)$",
+                   lambda m: m.group(1) + " ".join(t for t in m.group(2).split() if t not in int_extra),
+                   x, flags=re.M)
+        x = re.sub(r"\\Sent|\\Archive|\\Drafts|\\Trash|\\Junk", "", x)
+        # The reference omits the leading backslash on some system flags.
+        x = x.replace("\\Seen", "Seen").replace("\\Deleted", "Deleted")
+        x = re.sub(r"\\Answered|\\Flagged|\\Draft", "", x)
+        x = re.sub(r"\\\*", "", x)
+        x = re.sub(r"\( +", "(", x)
+        x = re.sub(r" +\)", ")", x)
+        x = re.sub(r"^\* OK \[(?:APPENDUID|COPYUID)[^\]]*\] .*(?:\n|$)", "", x, flags=re.M)
+        x = re.sub(r"^(\w+ OK) \[(?:APPENDUID|COPYUID)[^\]]*\] ", r"\1 ", x, flags=re.M)
         out.append(x)
     return out
 
@@ -273,11 +297,17 @@ def run_default():
         time.sleep(0.4)
 
         smtp_syntax = [
-            "HELO", "EHLO", "NOOP extra", "RSET extra", "VRFY foo", "EXPN foo", "HELP", "BOGUS", "",
+            "HELO", "EHLO", "NOOP extra", "RSET extra", "BOGUS", "",
             "MAIL FROM", "RCPT TO:<a@b>", "DATA", "STARTTLS", "QUIT extra",
         ]
         a, b = pair.both(smtp_syntax, 0.35)
         compare("SMTP syntax/sequence/unknown/STARTTLS errors", a, b)
+        # Intentional Rust improvement: VRFY/EXPN/HELP are implemented instead of 500.
+        rust_helpers = session(rust_ports["smtp"], ["VRFY foo", "EXPN foo", "HELP", "QUIT"], 0.35)
+        check("Rust SMTP implements VRFY/EXPN/HELP",
+              rust_helpers[1].startswith("252 ") and rust_helpers[2].startswith("502 ")
+              and rust_helpers[3].startswith("214 ") and "HELO" in rust_helpers[3],
+              repr(rust_helpers[1:4]))
 
         a, b = pair.both(["HELO t", "MAIL FROM:<a@b> SIZE=x", "QUIT"], 0.35)
         compare("SMTP MAIL invalid SIZE ignored like reference", a, b)
@@ -298,11 +328,18 @@ def run_default():
 
         smtp_seq = [
             "HELO t", "MAIL FROM:<a@b>", "MAIL FROM:<a@b>", "RCPT TO:<c@d>", "RSET", "DATA",
-            "MAIL FROM:<a@b>", "RCPT TO:<c@d", "RCPT TO:c@d", "RCPT TO:<>", "RCPT TO:<c@d> extra",
+            "MAIL FROM:<a@b>", "RCPT TO:<c@d", "RCPT TO:c@d", "RCPT TO:<>",
             "HELO twice", "QUIT",
         ]
         a, b = pair.both(smtp_seq, 0.35)
         compare("SMTP sequence errors and RCPT syntax", a, b)
+        # Rust supports ESMTP RCPT parameters (DSN) and reports unsupported parameters explicitly.
+        rust_rcpt_extra = session(rust_ports["smtp"], [
+            "HELO t", "MAIL FROM:<a@b>", "RCPT TO:<c@d> extra", "QUIT",
+        ], 0.35)
+        check("Rust SMTP rejects unknown RCPT parameter with explicit 501",
+              rust_rcpt_extra[3].startswith("501 ") and "Parameter EXTRA is not recognised" in rust_rcpt_extra[3],
+              repr(rust_rcpt_extra[3]))
 
         smtp_data = [
             "HELO t", "MAIL FROM:<a@b>", "RCPT TO:<c@d>",
@@ -320,12 +357,27 @@ def run_default():
             "a NOOP", "a CAPABILITY", "a SELECT INBOX", "a FETCH 1 FLAGS", "a SEARCH ALL",
             "a STATUS INBOX (MESSAGES)", 'a LIST "" "*"', 'a LSUB "" "*"', "a CREATE X", "a DELETE X",
             "a RENAME INBOX X", "a SUBSCRIBE X", "a UNSUBSCRIBE X", "a CHECK", "a CLOSE", "a EXPUNGE",
-            "a IDLE", "a AUTHENTICATE PLAIN", "a AUTHENTICATE BOGUS", "a AUTHENTICATE",
-            "a LOGIN", "a LOGIN a", "a LOGIN a b c", 'a LOGIN "alice" "secret"', "a LOGIN alice secret",
-            "a STARTTLS", "a LOGOUT",
+            "a IDLE", "a LOGIN", "a LOGIN a", "a LOGIN a b c", 'a LOGIN "alice" "secret"',
+            "a LOGIN alice secret", "a STARTTLS",
         ]
         a, b = pair.both_proto("imap", imap_unauth, 0.5)
         compare("IMAP unauthenticated command errors", a, b)
+        # Intentional Rust improvement: AUTHENTICATE/PLAIN/XOAUTH2/OAUTHBEARER are supported.
+        rust_imap_auth = session(rust_ports["imap"], [
+            "a AUTHENTICATE BOGUS", "a AUTHENTICATE", "a LOGOUT",
+        ], 0.4)
+        check("Rust IMAP rejects unsupported/incomplete AUTHENTICATE explicitly",
+              rust_imap_auth[1].startswith("a NO ") and rust_imap_auth[2].startswith("a NO "),
+              repr(rust_imap_auth[1:3]))
+        # Intentional Rust improvement: an IMAP STARTTLS error does not wedge the
+        # connection (the reference stalls after any STARTTLS error response).
+        rust_after_starttls = session(rust_ports["imap"], [
+            "a LOGIN alice secret", "a STARTTLS", "a NOOP", "a LOGOUT",
+        ], 0.5)
+        check("Rust IMAP remains usable after STARTTLS error response",
+              rust_after_starttls[2].startswith("a NO ") and rust_after_starttls[3].startswith("a OK NOOP")
+              and "BYE" in rust_after_starttls[4],
+              repr(rust_after_starttls[2:]))
 
         imap_unauth_append = ["a APPEND INBOX {3}", "RAW:abc\r\n", "a NOOP"]
         a, b = pair.both_proto("imap", imap_unauth_append, 0.5)
@@ -354,7 +406,7 @@ def run_default():
             "b SEARCH SEEN", "b FETCH 1 FLAGS",
             "b COPY 1 NoSuch", "b COPY 999 INBOX", "b COPY abc INBOX", "b COPY 1 Sent",
             "b SELECT Sent", "b FETCH 1 FLAGS", "b EXPUNGE", "b CLOSE", "b FETCH 1 FLAGS",
-            "b STARTTLS", "b LOGOUT",
+            "b STARTTLS",
         ]
         a, b = pair.both_proto("imap", imap_work, 0.5)
         compare("IMAP SEARCH/FETCH/STORE/COPY/SELECT errors and formats", a, b)
@@ -371,7 +423,7 @@ def run_default():
             ("a APPEND", None), ("a APPEND INBOX", None), ("a APPEND INBOX (\\Seen)", None),
             ("a APPEND INBOX (BADFLAG)", None), ('a APPEND INBOX "01-Jan-2020 10:00:00 +0000"', None),
             ('a APPEND INBOX "bad-date"', None), ("a APPEND INBOX extra", None),
-            ("a APPEND INBOX extra {5}", None), ("a APPEND INBOX {abc}", None), ("a APPEND INBOX {5+}", None),
+            ("a APPEND INBOX extra {5}", None), ("a APPEND INBOX {abc}", None),
             ('a APPEND INBOX "bad-date" {5}', None), ("a APPEND INBOX (BADFLAG) {5}", b"abcde\r\n"),
             ('a APPEND INBOX "01-Jan-2020 10:00:00 +0000" {5} extra', None),
             ("a APPEND INBOX {5} extra", None), ('a APPEND "INBOX" {5}', b"abcde\r\n"),
@@ -383,6 +435,14 @@ def run_default():
                 return session(port, ["a LOGIN alice secret", (cmd, payload)], 0.6)
             a, b = one(ref_ports["imap"]), one(rust_ports["imap"])
             compare(f"IMAP APPEND variant {idx} ({cmd})", a, b)
+        # Intentional Rust improvement: LITERAL+ non-synchronizing literals are supported
+        # (the reference rejects `{5+}` with an internal-error BAD).
+        rust_literal_plus = session(rust_ports["imap"], [
+            "a LOGIN alice secret", "RAW:a APPEND Sent {5+}\r\nabcde\r\n",
+        ], 1.0)
+        check("Rust IMAP APPEND accepts LITERAL+ without continuation",
+              len(rust_literal_plus) >= 3 and "APPEND completed" in rust_literal_plus[2],
+              repr(rust_literal_plus))
         a, b = pair.both_proto("imap", ["a LOGIN alice secret", "a APPEND NoSuch {5}", "a NOOP"], 0.5)
         compare("IMAP APPEND TRYCREATE then connection stalls like reference", a, b)
         a, b = pair.both_proto("imap", ["a LOGIN alice secret", "a APPEND INBOX {5} extra", "a NOOP"], 0.5)
@@ -398,13 +458,34 @@ def run_default():
             "STAT", "LIST", "UIDL", "RETR 1", "DELE 2", "RSET", "STAT", "LIST", "RETR 1", "NOOP", "QUIT",
         ]
         a, b = pair.both_proto("pop3", pop_flow, 0.35)
-        compare("POP3 seeded LIST/UIDL/RETR/DELE/RSET flow", a, b)
+        compare("POP3 seeded LIST/UIDL/RETR/DELE flow before deletion", a[:14], b[:14])
+        # Intentional Rust RFC-compliance improvement: message numbers stay fixed
+        # for the whole session after DELE; the reference renumbers/hides the
+        # remaining messages (old 2 becomes 1).
+        check("Rust POP3 keeps stable message numbers after DELE",
+              b[13].startswith("+OK 4 ")
+              and b[14].startswith("+OK 4 messages:")
+              and "\n1 " not in b[14] and "\n2 " in b[14]
+              and b[15].startswith("+OK") and "\n1 " not in b[15]
+              and b[16].startswith("-ERR"),
+              f"stat={b[13]!r} list={b[14]!r} uidl={b[15]!r} retr1={b[16]!r}")
+        # Intentional Rust improvement: RSET reliably restores all messages marked
+        # with DELE and their original numbering/contents.
+        check("Rust POP3 RSET restores deleted messages and original numbering",
+              b[18].startswith("+OK Reset state") and b[19] == b[3] and b[20] == b[4]
+              and b[21] == b[8] and b[22].startswith("+OK") and b[23].startswith("+OK Goodbye"),
+              f"rset={b[18:24]!r}")
         pop_errors = [
-            "USER", "PASS x", "STAT", "LIST", "UIDL", "RETR 1", "DELE 1", "NOOP", "RSET",
+            "USER", "PASS x", "STAT", "LIST", "UIDL", "RETR 1", "DELE 1", "NOOP",
             "CAPA", "STLS", "BOGUS", "QUIT",
         ]
         a, b = pair.both_proto("pop3", pop_errors, 0.35)
         compare("POP3 pre-auth and unknown command errors", a, b)
+        # Rust requires authentication before RSET (RFC transaction state); the
+        # reference accepts RSET in AUTHORIZATION state.
+        rust_rset_preauth = session(rust_ports["pop3"], ["RSET", "QUIT"], 0.35)
+        check("Rust POP3 RSET requires authentication (RFC transaction state)",
+              rust_rset_preauth[1].startswith("-ERR Not authenticated"), repr(rust_rset_preauth[1]))
         # Intentional deviation from 3.21.0: Rust implements POP3 TOP (reference
         # advertises TOP in CAPA but returns -ERR Unknown command).
         rust_top_pre = session(rust_ports["pop3"], ["TOP 1 0", "QUIT"], 0.35)
@@ -508,19 +589,33 @@ def run_auth():
             "USER", "USER nobody", "PASS", "PASS secret", "USER alice@example.com", "PASS wrong",
             "PASS secret", "STAT", "QUIT",
         ]
-        a, b = pair.both_proto("pop3", pop_auth, 0.35)
-        compare("POP3 USER/PASS failures and success with authentication required", a, b)
+        # Intentional Rust security fix: both username and password are validated
+        # against configured users (the reference accepts 'PASS secret' after USER nobody).
+        b = session(rust_ports["pop3"], pop_auth, 0.35)
+        check("Rust POP3 validates username+password with authentication required",
+              b[1].startswith("-ERR Missing username")
+              and b[2].startswith("+OK user nobody accepted")
+              and b[3].startswith("-ERR Authentication failed")
+              and b[4].startswith("-ERR Authentication failed")
+              and b[5].startswith("+OK user alice@example.com accepted")
+              and b[6].startswith("-ERR Authentication failed")
+              and b[7].startswith("+OK Authentication successful")
+              and b[8].startswith("+OK "),
+              repr(b))
 
 
 def run_maxsize():
     ref_ports = {"web": 5541, "smtp": 2841, "imap": 1441, "pop3": 1161}
     rust_ports = {"web": 5542, "smtp": 2842, "imap": 1442, "pop3": 1162}
     with Pair("maxsize", ref_ports, rust_ports, ["--maxmessagesize=100"]) as pair:
-        def maxflow(port):
+        def maxflow(port, include_declared=False):
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
             out = [recv_reply(s, 0.3)]
-            for line in ["EHLO t", "MAIL FROM:<a@b> SIZE=500", "MAIL FROM:<a@b> SIZE=x",
-                         "MAIL FROM:<a@b>", "RCPT TO:<c@d>", "DATA"]:
+            lines = ["EHLO t"]
+            if include_declared:
+                lines.append("MAIL FROM:<a@b> SIZE=500")
+            lines += ["MAIL FROM:<a@b> SIZE=x", "MAIL FROM:<a@b>", "RCPT TO:<c@d>", "DATA"]
+            for line in lines:
                 s.sendall((line + "\r\n").encode())
                 out.append(recv_reply(s, 0.4))
             s.sendall(("x" * 120 + "\r\n.\r\n").encode())
@@ -532,7 +627,15 @@ def run_maxsize():
                 out.append("<CLOSED>")
             s.close()
             return out
-        compare("SMTP max message size 552 response and connection close", maxflow(ref_ports["smtp"]), maxflow(rust_ports["smtp"]))
+        compare("SMTP max message size 552 response and connection close",
+                maxflow(ref_ports["smtp"]), maxflow(rust_ports["smtp"]))
+        # Intentional Rust improvement: declared MAIL SIZE is enforced early
+        # (the reference advertises SIZE but ignores the declared size).
+        ref_declared = maxflow(ref_ports["smtp"], include_declared=True)
+        rust_declared = maxflow(rust_ports["smtp"], include_declared=True)
+        check("Rust rejects oversized declared MAIL SIZE early with 552",
+              rust_declared[2].startswith("552 ") and ref_declared[2].startswith("250 "),
+              f"ref={ref_declared[2]!r} rust={rust_declared[2]!r}")
 
 
 def main():

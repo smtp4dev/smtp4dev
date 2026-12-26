@@ -102,6 +102,7 @@ impl Pop3Io {
     fn stream_mut(&mut self) -> &mut Stream { self.stream.as_mut().expect("stream") }
     fn take(&mut self) -> Stream { self.stream.take().expect("stream") }
     fn set(&mut self, s: Stream) { self.stream = Some(s); }
+    fn has_stream(&self) -> bool { self.stream.is_some() }
 
     async fn read_line(&mut self) -> Result<Option<String>> {
         loop {
@@ -196,6 +197,10 @@ async fn handle(stream: TcpStream, opts: Arc<ServerOptions>, tls: Option<Arc<Ser
             }
             _ => session.io.write(b"-ERR Unknown command\r\n").await,
         };
+        // A failed STLS handshake consumes the TCP stream (rustls takes ownership),
+        // so there is no socket left to send "-ERR" on. Close the connection
+        // cleanly instead of trying to write through a missing stream.
+        if !session.io.has_stream() { break; }
         if let Err(e) = result {
             let _ = session.io.write(format!("-ERR {e}\r\n").as_bytes()).await;
         }
@@ -443,7 +448,10 @@ impl Pop3Session {
         let plain = match self.io.take() { Stream::Plain(s) => s, _ => unreachable!() };
         match TlsAcceptor::from(tls).accept(plain).await {
             Ok(s) => { self.io.set(Stream::Tls(Box::new(s))); self.is_secure = true; Ok(()) }
-            Err(e) => Err(anyhow!("POP3 TLS handshake failed: {e}")),
+            Err(e) => {
+                self.state.log.warn("Rnwood.Smtp4dev.Server.Pop3Server", format!("POP3 TLS handshake failed: {e}"));
+                Err(anyhow!("POP3 TLS handshake failed: {e}"))
+            }
         }
     }
 }

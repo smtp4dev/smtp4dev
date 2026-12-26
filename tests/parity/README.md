@@ -4,8 +4,8 @@ The source-of-truth is the upstream `3.21.0` release tag at commit `53b660a27c80
 
 Intentional Rust improvements over 3.21.0 (deliberate non-parity fixes):
 - SMTP: early `SIZE` rejection, `PIPELINING`, `CHUNKING`/`BDAT`, `DSN` parameters, `ENHANCEDSTATUSCODES`, `SCRAM-SHA-256`/`SCRAM-SHA-1`/`ANONYMOUS` auth, and `VRFY`/`EXPN`/`HELP`.
-- IMAP: `ImapTlsMode` (`None`/`StartTls`/`ImplicitTls`) TLS support, live `IDLE` mailbox/flag updates, persistent message flags, deferred `\Deleted` with working `EXPUNGE`, full `SEARCH` criteria coverage, default special-use folders (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`), `MOVE`/`UID MOVE`, `UIDPLUS` (`COPYUID`/`APPENDUID`/`UID EXPUNGE`), `LITERAL+`, `AUTHENTICATE PLAIN`/`XOAUTH2`/`OAUTHBEARER`, and working `NAMESPACE`/`GETQUOTA`/`GETQUOTAROOT`.
-- POP3: `TOP`, deferred `DELE` committed on `QUIT`, working `RSET`, `APOP`, SASL `AUTH PLAIN`/`XOAUTH2`, `SASL`/`PIPELINING`/`IMPLEMENTATION`/`EXPIRE NEVER` capabilities, and enforced `Pop3SecureConnectionRequired`.
+- IMAP: `ImapTlsMode` (`None`/`StartTls`/`ImplicitTls`) TLS support, live `IDLE` mailbox/flag updates, persistent message flags, deferred `\Deleted` with working `EXPUNGE`, full `SEARCH` criteria coverage, default special-use folders (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`), `MOVE`/`UID MOVE`, `UIDPLUS` (`COPYUID`/`APPENDUID`/`UID EXPUNGE`), `LITERAL+`, `AUTHENTICATE PLAIN`/`XOAUTH2`/`OAUTHBEARER`, working `NAMESPACE`/`GETQUOTA`/`GETQUOTAROOT`, and non-stalling connections after a STARTTLS error response. `test_protocol_parity.py` and `test_protocol_failures.py` normalize these documented extensions and assert the Rust-specific behaviour separately.
+- POP3: `TOP`, deferred `DELE` committed on `QUIT`, stable message numbering after `DELE` (RFC 1939; the reference renumbers remaining messages), working `RSET`, strict username+password validation when authentication is required (the reference accepts `PASS secret` after `USER nobody`), APOP, SASL `AUTH PLAIN`/`XOAUTH2`, `SASL`/`PIPELINING`/`IMPLEMENTATION`/`EXPIRE NEVER` capabilities, and enforced `Pop3SecureConnectionRequired`/RFC transaction-state `RSET`.
 - API/UI/config: `/api/Server` exposes Rust extensions `imapTlsMode`, `maxMessageSize` and the shared TLS certificate/protocol/cipher fields (`tlsCertificateStoreThumbprint`, `tlsCertificate`, `tlsCertificatePrivateKey`, `tlsCertificatePassword`, `sslProtocols`, `tlsCipherSuites`); the Settings UI edits them in a redesigned two-pane layout with grouped cards, radio groups for few-choice options, checkbox groups for auth mechanisms/SSL protocols, removable tag chips for TLS cipher suites, and masked secrets; the settings sample `appsettings.json` documents them, and TUI saves preserve a non-default `ImapTlsMode` (default TUI JSON stays reference-identical).
 - API: invalid `/api/Messages` `sortColumn` values return `400 Bad Request` with the valid columns instead of the reference's `500`.
 
@@ -114,11 +114,11 @@ powershell -File scripts/build-gpui-wasm.ps1 -Profile release
 python tests/parity/test_gpui_html_preview_e2e.py
 ```
 
-The HTML preview uses a real browser engine in both builds: the native desktop embeds a `wry` child webview over the GPUI preview pane, and the browser/WASM build overlays a real `<iframe>` (`srcdoc`) over the canvas. There is no GPUI canvas HTML renderer fallback; when no browser surface is available the pane reports that HTML preview is unavailable.
+The HTML preview uses a real browser engine in both builds: the native desktop embeds a `wry` child webview over the GPUI preview pane, and the browser/WASM build overlays a real `<iframe>` (`srcdoc`) over the canvas. The browser iframe carries a `sandbox` attribute (`allow-same-origin allow-popups allow-popups-to-escape-sandbox`, but never `allow-scripts`), so even messages viewed with sanitisation disabled cannot execute scripts in the app origin. There is no GPUI canvas HTML renderer fallback; when no browser surface is available the pane reports that HTML preview is unavailable.
 
 Sanitisation is performed by the `ammonia` crate with a builder configured to reproduce the reference `sanitize-html` rules from `messageviewhtml.vue`: the default allowed tags plus `img`, `style`, `meta`, `head`, `html`, `body`; global `style`/`class`/`id`; tag-specific `a`/`img`/`meta`/`html`/`body` attributes; `script`/`textarea`/`option`/`xmp` content stripping; default URL schemes with the `img` override limited to `cid`/`data`; protocol-relative/relative URLs; empty-attribute handling; meta-refresh URL filtering; inline style declaration normalisation; and `srcset` candidate filtering. Document wrappers are preserved across ammonia's fragment parser via internal synthetic tags that are mapped back to `html`/`head`/`body` before the final DOM is built.
 
-The unit tests verify reference sanitisation rules, raw/sanitised serialisation, dark color-scheme detection and inline image decoding. `test_gpui_html_preview_e2e.py` drives the real browser UI in headless Edge and verifies the iframe preview surface, sanitisation, CSS/DOM/flex/gradient rendering, CID/data images, iframe positioning, plain-text hiding and forced-dark filtering.
+The unit tests verify reference sanitisation rules, raw/sanitised serialisation, dark color-scheme detection and inline image decoding. `test_gpui_html_preview_e2e.py` drives the real browser UI in headless Edge and verifies the iframe preview surface, its script-blocking sandbox, sanitisation, CSS/DOM/flex/gradient rendering, CID/data images, iframe positioning, plain-text hiding and forced-dark filtering.
 
 ## SMTP/IMAP/POP3 success-path parity (`test_protocol_parity.py`)
 
@@ -171,13 +171,14 @@ Dynamic CRAM-MD5 challenges are normalized in the comparison.
 python tests/parity/test_tls_protocol_parity.py
 ```
 
-Generates a CA/leaf certificate and PFX with OpenSSL, starts both binaries with `--tlsmode=StartTls --pop3tlsmode=StartTls --tlscertificate=<pfx> --tlscertificatepassword=change-me` (and a second `ImplicitTls` scenario), and verifies 19 checks:
+Generates a CA/leaf certificate and PFX with OpenSSL, starts both binaries with `--tlsmode=StartTls --pop3tlsmode=StartTls --tlscertificate=<pfx> --tlscertificatepassword=change-me` (and a second `ImplicitTls` scenario), and verifies:
 
-- SMTP STARTTLS: `220 Ready to start TLS`, real TLS handshake validated against the test CA, presented certificate DER identical to the leaf, post-TLS EHLO drops `STARTTLS`, exact transcript match.
-- SMTP implicit TLS: handshake from connect, certificate validation, EHLO/STARTTLS/QUIT transcript match.
-- POP3 STLS: `+OK Begin TLS negotiation`, real TLS handshake + certificate verification, CAPA advertises STLS before/after, USER/PASS/STAT/QUIT transcript match.
-- POP3 implicit TLS: handshake from connect, CAPA omits STLS, transcript match.
-- IMAP STARTTLS: reference IMAP server has no SSL certificate bound, so both return `a2 NO TLS not available: Server has no SSL certificate.` and stall the connection without processing further commands.
+- SMTP STARTTLS: `220 Ready to start TLS`, real TLS handshake validated against the test CA, presented certificate DER identical to the leaf, post-TLS EHLO drops `STARTTLS`, transcript match after normalizing the documented Rust SMTP extensions (enhanced status codes/EHLO capabilities).
+- SMTP implicit TLS: handshake from connect, certificate validation, EHLO/STARTTLS/QUIT transcript match (normalized for SMTP extensions).
+- POP3 STLS: `+OK Begin TLS negotiation`, real TLS handshake + certificate verification, CAPA advertises STLS before/after, USER/PASS/STAT/QUIT transcript match (normalized for the APOP greeting challenge and extra Rust capabilities).
+- POP3 implicit TLS: handshake from connect, CAPA omits STLS, transcript match (normalized).
+- IMAP STARTTLS: the .NET reference has no configurable IMAP certificate and returns `a2 NO TLS not available: Server has no SSL certificate.` then stalls; Rust is started with `--imaptlsmode=StartTls` and completes a real verified TLS handshake, upgrades its capabilities, and logs out.
+- Malformed TLS handshakes on SMTP STARTTLS, POP3 STLS and IMAP STARTTLS send non-TLS bytes after the readiness response; the connection closes cleanly (with at most a rustls alert record) without panicking, and a fresh connection still receives a greeting.
 
 ## SignalR/WebSocket notification parity (`test_websocket_notifications.py`)
 

@@ -368,7 +368,7 @@ impl ImapSession {
             }
             "STARTTLS" => {
                 if self.rejected { self.write(&format!("{tag} NO Bad sequence of commands: Session rejected.\r\n")).await?; }
-                else if self.authenticated { self.write(&format!("{tag} NO This command is only valid in not-authenticated state.\r\n")).await?; }
+                else if self.authenticated { self.write(&format!("{tag} NO This ommand is only valid in not-authenticated state.\r\n")).await?; }
                 else if self.secure { self.write(&format!("{tag} NO Already using TLS.\r\n")).await?; }
                 else if self.opts.imap_tls_mode != TlsMode::StartTls {
                     self.write(&format!("{tag} NO TLS not available.\r\n")).await?;
@@ -386,7 +386,10 @@ impl ImapSession {
                             self.secure = true;
                         }
                         Err(e) => {
-                            let _ = self.write(&format!("{tag} NO TLS handshake failed: {e}\r\n")).await;
+                            // The failed TLS handshake consumed the TCP stream, so
+                            // no tagged response can be written; just close.
+                            self.state.log.warn("Rnwood.Smtp4dev.Server.ImapServer", format!("IMAP TLS handshake failed: {e}"));
+                            self.io.buf.clear();
                             self.finished = true;
                         }
                     }
