@@ -2269,6 +2269,7 @@ impl DesktopApp {
             body = body.child(nav);
         }
         v_flex()
+            .relative()
             .size_full()
             .bg(colors.neutral_background_2)
             .text_color(colors.neutral_foreground_1)
@@ -2281,7 +2282,19 @@ impl DesktopApp {
             .child(self.render_clear_dialog(cx))
             .child(self.render_expression_dialog(cx))
             .child(self.render_getting_started_dialog(cx))
-            .child(Toaster::new(&self.toaster))
+            // Keep the toaster's pointer surface confined to the toast area.
+            // The Fluent toaster fills its parent with an absolute overlay;
+            // placing it directly in the root blocked clicks on the whole app
+            // while a toast was visible.
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(360.))
+                    .h(px(120.))
+                    .child(Toaster::new(&self.toaster)),
+            )
     }
 }
 
