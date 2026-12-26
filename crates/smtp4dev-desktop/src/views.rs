@@ -1313,22 +1313,6 @@ impl DesktopApp {
             "Required (configured credentials)".to_string()
         };
 
-        let hero = h_flex().gap_4().items_center().p_4().rounded_lg()
-            .bg(colors.brand_background_2)
-            .border_1().border_color(colors.compound_brand_stroke)
-            .child(
-                div().w(px(168.)).h(px(68.)).flex_none().rounded_md()
-                    .bg(gpui_fluent_ui::rgba(0xffffffff))
-                    .items_center().justify_center()
-                    .child(img(super::app_logo()).w(px(152.)).h(px(58.))),
-            )
-            .child(
-                v_flex().gap_1().min_w(px(0.))
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Your local inbox for email testing"))
-                    .child(div().text_sm().text_color(colors.neutral_foreground_2)
-                        .child("Capture email locally without sending it to real recipients. Point your app or mail client at the details below and messages will appear here instantly.")),
-            );
-
         let connection_card = |title: &'static str, hint: &'static str, rows: Vec<(&'static str, String)>, primary: bool, footer: Option<AnyElement>| {
             let mut card = v_flex().flex_1().min_w(px(210.)).gap_2().p_3().rounded_md()
                 .bg(colors.neutral_background_2)
@@ -1430,37 +1414,12 @@ impl DesktopApp {
             .into_any_element();
 
         let body = v_flex().gap_3().min_w(px(0.))
-            .child(hero)
             .child(
                 v_flex().gap_2()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connection details"))
                     .child(h_flex().gap_2().flex_wrap().items_stretch().children(connection_cards)),
             )
-            .child(app_guides_cta)
-            .child(
-                v_flex().gap_2().p_3().rounded_md()
-                    .bg(colors.neutral_background_2)
-                    .border_1().border_color(colors.neutral_stroke_2)
-                    .child(
-                        h_flex().gap_2().items_start()
-                            .child(Icon::new(IconName::Info).text_color(colors.brand_foreground_1))
-                            .child(
-                                v_flex().gap_1().min_w(px(0.))
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Using something else?"))
-                                    .child(div().text_xs().text_color(colors.neutral_foreground_2)
-                                        .child(format!("Choose SMTP in your app and use host {host} with port {smtp_port}. Inside Docker use host.docker.internal or the service name instead. Leave TLS/SSL and authentication off unless you enabled them here; any credentials are accepted when authentication is required."))),
-                            ),
-                    )
-                    .child(
-                        h_flex().gap_2().items_center().flex_wrap()
-                            .child(Button::new("getting-started-generic").small().label("Generic client configuration")
-                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                    cx.open_url("https://smtp4dev.github.io/docs/v3.21.0/configuring-clients/");
-                                })))
-                            .child(div().text_xs().text_color(colors.neutral_foreground_3)
-                                .child("This guide closes automatically when your first SMTP session starts.")),
-                    ),
-            );
+            .child(app_guides_cta);
 
         let dialog = Dialog::new("getting-started-dialog", &self.getting_started_dialog)
             .title("Getting started with smtp4dev")
