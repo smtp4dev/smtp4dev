@@ -1314,17 +1314,31 @@ impl DesktopApp {
         };
 
         let connection_card = |title: &'static str, hint: &'static str, rows: Vec<(&'static str, String)>, primary: bool, footer: Option<AnyElement>| {
-            let mut card = v_flex().flex_1().min_w(px(210.)).gap_2().p_3().rounded_md()
+            let mut card = v_flex().flex_1().min_w(px(180.)).gap_2().p_3().rounded_md()
                 .bg(colors.neutral_background_2)
-                .border_1()
-                .border_color(if primary { colors.compound_brand_stroke } else { colors.neutral_stroke_2 })
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_xs().text_color(colors.neutral_foreground_3).child(hint));
+                .border_1().border_color(colors.neutral_stroke_2)
+                .when(primary, |el| el
+                    .flex_grow(1.8).min_w(px(240.)).gap_3().p_4().rounded_lg()
+                    .bg(colors.brand_background_2)
+                    .border_2().border_color(colors.brand_foreground_1))
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                    .when(primary, |el| el.text_lg().font_weight(FontWeight::BOLD))
+                    .child(title))
+                .child(div().text_xs()
+                    .text_color(if primary { colors.neutral_foreground_1 } else { colors.neutral_foreground_3 })
+                    .when(primary, |el| el.text_sm().font_weight(FontWeight::MEDIUM))
+                    .child(hint));
             for (label, value) in rows {
                 card = card.child(
                     h_flex().items_start().gap_2()
-                        .child(div().w(px(64.)).flex_none().text_xs().text_color(colors.neutral_foreground_3).child(label))
-                        .child(div().flex_1().min_w(px(0.)).text_xs().font_weight(FontWeight::SEMIBOLD).child(value)),
+                        .child(div().w(px(64.)).flex_none().text_xs()
+                            .text_color(if primary { colors.neutral_foreground_2 } else { colors.neutral_foreground_3 })
+                            .when(primary, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .child(label))
+                        .child(div().flex_1().min_w(px(0.)).text_xs().font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.neutral_foreground_1)
+                            .when(primary, |el| el.text_sm())
+                            .child(value)),
                 );
             }
             if let Some(footer) = footer {
@@ -1434,6 +1448,17 @@ impl DesktopApp {
                 Button::new("getting-started-docs").label("Documentation")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.open_url("https://smtp4dev.github.io/docs/v3.21.0/");
+                    })),
+            )
+            .action(
+                Button::new("getting-started-settings").label("Settings")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        let handle = this.getting_started_dialog.clone();
+                        handle.close(window, cx);
+                        if !this.getting_started_seen {
+                            this.mark_getting_started_seen();
+                        }
+                        this.select_nav_value("settings", cx);
                     })),
             )
             .action(

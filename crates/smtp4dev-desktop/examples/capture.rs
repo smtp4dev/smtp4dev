@@ -127,7 +127,7 @@ fn main() -> Result<()> {
         gpui_fluent_ui::init(cx).expect("initialise Fluent theme");
     });
 
-    let window_view = cx.open_window(size(px(1440.), px(1120.)), |_, cx| cx.new(|_| Idle))?;
+    let window_view = cx.open_window(size(px(1440.), px(920.)), |_, cx| cx.new(|_| Idle))?;
     let window: AnyWindowHandle = window_view.into();
     let url = base_url.clone();
     let view: Entity<DesktopApp> = cx.update_window(window, move |_, window, cx| {
@@ -214,16 +214,28 @@ fn main() -> Result<()> {
     cx.update(|cx| view.update(cx, |app, cx| app.debug_go("settings", cx)));
     settle(&mut cx, 8, 160);
     save(&mut cx, window, &out_dir.join("fluent-settings.png"))?;
-    cx.update(|cx| view.update(cx, |app, cx| app.settings_tab = "smtp".into()));
+    // Spam scoring and HTML analysis options live in the General settings tab.
+    cx.update(|cx| view.update(cx, |app, cx| {
+        app.settings_scroll.set_offset(point(px(0.), px(-110.)));
+        cx.notify();
+    }));
+    settle(&mut cx, 2, 120);
+    save(&mut cx, window, &out_dir.join("fluent-settings-analysis.png"))?;
+    cx.update(|cx| view.update(cx, |app, cx| {
+        app.settings_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }));
+    settle(&mut cx, 2, 120);
+    cx.update(|cx| view.update(cx, |app, cx| { app.settings_tab = "smtp".into(); cx.notify(); }));
     settle(&mut cx, 4, 150);
     save(&mut cx, window, &out_dir.join("fluent-settings-smtp.png"))?;
-    cx.update(|cx| view.update(cx, |app, cx| app.settings_tab = "user".into()));
+    cx.update(|cx| view.update(cx, |app, cx| { app.settings_tab = "user".into(); cx.notify(); }));
     settle(&mut cx, 4, 150);
     save(&mut cx, window, &out_dir.join("fluent-settings-user.png"))?;
-    cx.update(|cx| view.update(cx, |app, cx| app.settings_tab = "users".into()));
+    cx.update(|cx| view.update(cx, |app, cx| { app.settings_tab = "users".into(); cx.notify(); }));
     settle(&mut cx, 4, 150);
     save(&mut cx, window, &out_dir.join("fluent-settings-users.png"))?;
-    cx.update(|cx| view.update(cx, |app, cx| app.settings_tab = "mailboxes".into()));
+    cx.update(|cx| view.update(cx, |app, cx| { app.settings_tab = "mailboxes".into(); cx.notify(); }));
     settle(&mut cx, 4, 150);
     save(&mut cx, window, &out_dir.join("fluent-settings-mailboxes.png"))?;
 
