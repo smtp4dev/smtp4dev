@@ -409,12 +409,22 @@ impl Database {
     pub fn ensure_mailbox_and_folders(&self, name: &str) -> Result<MailboxRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let mb = Self::find_mailbox_tx(&tx, name)?.unwrap_or_else(|| {
+        let existing = Self::find_mailbox_tx(&tx, name)?;
+        let is_new = existing.is_none();
+        let mb = existing.unwrap_or_else(|| {
             let id = Uuid::new_v4();
             tx.execute("INSERT INTO \"Mailboxes\" (\"Id\", \"Name\") VALUES (?1, ?2)", params![guid_to_db(id), name]).unwrap();
             MailboxRecord { id, name: name.to_string(), folders: Vec::new() }
         });
-        for folder in ["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"] {
+        // Only brand-new mailboxes get the extra default special-use folders.
+        // Existing/upgraded mailboxes keep their exact folder set (the 3.x
+        // database has INBOX and Sent only), so upgrades preserve folders.
+        let default_folders: &[&str] = if is_new {
+            &["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"]
+        } else {
+            &["INBOX", "Sent"]
+        };
+        for folder in default_folders {
             if !mb.folders.iter().any(|f| f.name.as_deref().map(|n| n.eq_ignore_ascii_case(folder)).unwrap_or(false)) {
                 let fid = Uuid::new_v4();
                 tx.execute(

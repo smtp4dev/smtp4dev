@@ -269,6 +269,32 @@ fn trimming_sessions_keeps_active_sessions_and_newest_ended() {
 }
 
 #[test]
+fn existing_mailbox_keeps_its_folder_set_on_upgrade() {
+    let db = Database::open(None, true).unwrap();
+    let fresh: Vec<String> = db
+        .ensure_mailbox_and_folders("Legacy")
+        .unwrap()
+        .folders
+        .into_iter()
+        .filter_map(|f| f.name)
+        .collect();
+    assert_eq!(fresh, vec!["Archive", "Drafts", "INBOX", "Junk", "Sent", "Trash"]);
+
+    // Simulate a 3.x mailbox that only has INBOX and Sent.
+    for folder in ["Drafts", "Trash", "Junk", "Archive"] {
+        db.delete_folder("Legacy", folder).unwrap();
+    }
+    let upgraded: Vec<String> = db
+        .ensure_mailbox_and_folders("Legacy")
+        .unwrap()
+        .folders
+        .into_iter()
+        .filter_map(|f| f.name)
+        .collect();
+    assert_eq!(upgraded, vec!["INBOX", "Sent"]);
+}
+
+#[test]
 fn self_signed_pfx_round_trips_certificate_and_key() {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert_der = certified.cert.der().as_ref();
