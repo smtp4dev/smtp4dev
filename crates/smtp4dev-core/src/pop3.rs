@@ -3,7 +3,7 @@
 //! RSET, TOP, APOP, SASL PLAIN/XOAUTH2, UIDL and dot-stuffed RETR/TOP.
 use crate::config::{ServerOptions, TlsMode};
 use crate::db::MessageDb;
-use crate::runtime::AppState;
+use crate::runtime::{AbortOnDrop, AppState};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use md5::Md5;
@@ -86,8 +86,8 @@ impl Pop3Server {
                 }
             }));
         }
+        let _joins = AbortOnDrop(joins);
         let _ = shutdown.changed().await;
-        for j in joins { j.abort(); }
     }
 }
 
@@ -159,6 +159,10 @@ async fn handle(stream: TcpStream, opts: Arc<ServerOptions>, tls: Option<Arc<Ser
         let mut parts = line.splitn(2, ' ');
         let verb = parts.next().unwrap_or("").to_ascii_uppercase();
         let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        if session.opts.pop3_secure_connection_required && !session.is_secure && matches!(verb.as_str(), "USER" | "PASS" | "APOP" | "AUTH") {
+            session.io.write(b"-ERR Secure connection required\r\n").await?;
+            continue;
+        }
         let result = match verb.as_str() {
             "USER" => session.cmd_user(arg).await,
             "PASS" => session.cmd_pass(arg).await,

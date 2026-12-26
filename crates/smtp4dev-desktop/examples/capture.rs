@@ -216,7 +216,7 @@ fn main() -> Result<()> {
     save(&mut cx, window, &out_dir.join("fluent-settings.png"))?;
     // Spam scoring and HTML analysis options live in the General settings tab.
     cx.update(|cx| view.update(cx, |app, cx| {
-        app.settings_scroll.set_offset(point(px(0.), px(-110.)));
+        app.settings_scroll.set_offset(point(px(0.), px(-560.)));
         cx.notify();
     }));
     settle(&mut cx, 2, 120);

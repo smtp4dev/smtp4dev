@@ -3060,7 +3060,7 @@ fn tui_mailboxes_json(mailboxes: &[MailboxOptions]) -> serde_json::Value {
 }
 
 fn tui_settings_value(server: &ServerOptions, relay: &RelayOptions) -> serde_json::Value {
-    let s = serde_json::json!({
+    let mut s = serde_json::json!({
         "Urls": server.urls,
         "Port": server.port,
         "AllowRemoteConnections": server.allow_remote_connections,
@@ -3111,6 +3111,11 @@ fn tui_settings_value(server: &ServerOptions, relay: &RelayOptions) -> serde_jso
         "OAuth2Audience": server.oauth2_audience,
         "OAuth2Issuer": server.oauth2_issuer,
     });
+    // Keep reference-compatible TUI output for the default while preserving a
+    // configured IMAP TLS mode across a TUI settings save.
+    if server.imap_tls_mode != TlsMode::None {
+        s["ImapTlsMode"] = serde_json::json!(smtp_tls_number(server.imap_tls_mode));
+    }
     let r = serde_json::json!({
         "SmtpServer": relay.smtp_server,
         "SmtpPort": relay.smtp_port,

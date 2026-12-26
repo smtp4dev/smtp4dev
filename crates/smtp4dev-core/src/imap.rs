@@ -3,7 +3,7 @@
 use crate::config::{ServerOptions, TlsMode};
 use crate::db::{MessageDb, NewMessage};
 use crate::mime;
-use crate::runtime::{AppState, HubEvent};
+use crate::runtime::{AbortOnDrop, AppState, HubEvent};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
@@ -91,8 +91,8 @@ impl ImapServer {
                 }
             }));
         }
+        let _joins = AbortOnDrop(joins);
         let _ = shutdown.changed().await;
-        for j in joins { j.abort(); }
     }
 }
 

@@ -5,7 +5,8 @@ The source-of-truth is the upstream `3.21.0` release tag at commit `53b660a27c80
 Intentional Rust improvements over 3.21.0 (deliberate non-parity fixes):
 - SMTP: early `SIZE` rejection, `PIPELINING`, `CHUNKING`/`BDAT`, `DSN` parameters, `ENHANCEDSTATUSCODES`, `SCRAM-SHA-256`/`SCRAM-SHA-1`/`ANONYMOUS` auth, and `VRFY`/`EXPN`/`HELP`.
 - IMAP: `ImapTlsMode` (`None`/`StartTls`/`ImplicitTls`) TLS support, live `IDLE` mailbox/flag updates, persistent message flags, deferred `\Deleted` with working `EXPUNGE`, full `SEARCH` criteria coverage, default special-use folders (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`), `MOVE`/`UID MOVE`, `UIDPLUS` (`COPYUID`/`APPENDUID`/`UID EXPUNGE`), `LITERAL+`, `AUTHENTICATE PLAIN`/`XOAUTH2`/`OAUTHBEARER`, and working `NAMESPACE`/`GETQUOTA`/`GETQUOTAROOT`.
-- POP3: `TOP`, deferred `DELE` committed on `QUIT`, working `RSET`, `APOP`, SASL `AUTH PLAIN`/`XOAUTH2`, and `SASL`/`PIPELINING`/`IMPLEMENTATION`/`EXPIRE NEVER` capabilities.
+- POP3: `TOP`, deferred `DELE` committed on `QUIT`, working `RSET`, `APOP`, SASL `AUTH PLAIN`/`XOAUTH2`, `SASL`/`PIPELINING`/`IMPLEMENTATION`/`EXPIRE NEVER` capabilities, and enforced `Pop3SecureConnectionRequired`.
+- API/UI/config: `/api/Server` exposes Rust extensions `imapTlsMode`, `maxMessageSize` and the shared TLS certificate/protocol/cipher fields (`tlsCertificateStoreThumbprint`, `tlsCertificate`, `tlsCertificatePrivateKey`, `tlsCertificatePassword`, `sslProtocols`, `tlsCipherSuites`); the Settings UI edits them in a redesigned two-pane layout with grouped cards, radio groups for few-choice options, checkbox groups for auth mechanisms/SSL protocols, removable tag chips for TLS cipher suites, and masked secrets; the settings sample `appsettings.json` documents them, and TUI saves preserve a non-default `ImapTlsMode` (default TUI JSON stays reference-identical).
 - API: invalid `/api/Messages` `sortColumn` values return `400 Bad Request` with the valid columns instead of the reference's `500`.
 
 ```powershell
@@ -98,7 +99,7 @@ python tests/parity/test_cli_parity.py
 
 Compares the reference and Rust binaries byte-for-byte (normalizing only the runtime implementation description and the reference's `Program.cs:line` source locations in exception stacks) for:
 
-- `--help`, `-h`, `-?` (exact Mono.Options wrapping, 191 lines including splash/logs; 180-line option body)
+- `--help`, `-h`, `-?` (Mono.Options wrapping/descriptions match 3.21.0 apart from documented Rust additions: `--imaptlsmode` and the added SMTP auth mechanisms)
 - unknown and positional arguments, unknown argument combined with `--help`, missing required values (`--smtpport`, `--user`)
 - CLI configuration conversion failures: invalid Int32 (`Port`, `ImapPort`, relay `SmtpPort`), Int64 (`MaxMessageSize`), Boolean/enum (`TlsMode`, relay `TlsMode`) and empty `--smtpport=` (including info-log ordering before/after binding and exception stack shape)
 - environment configuration conversion failures and the delayed `RelayOptions` binding path (`[ERR] Hosting failed to start` followed by `[FTL] A unhandled exception occurred.`)

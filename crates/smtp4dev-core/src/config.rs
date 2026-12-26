@@ -524,8 +524,8 @@ pub fn help_text(is_desktop: bool) -> String {
         ("--webauthenticationrequired", "Require authentication for web interface"),
         ("--delivermessagestousersdefaultmailbox", "True if the mailbox recipient filter should be ignored for authenticated smtp sessions and messages should be delivered to the user's default mailbox instead"),
         ("--user=", "Adds a user and password combination for web, SMTP and IMAP. Use format username=password. This option can be repeated to add multiple users."),
-        ("--SmtpAuthTypesNotSecure=", "SMTP auth type enabled when not using secure connection (choices: ANONYMOUS, PLAIN, LOGIN, CRAM-MD5). Separate values with comma."),
-        ("--SmtpAuthTypesSecure=", "SMTP auth type enabled when  using secure connection (choices: ANONYMOUS, PLAIN, LOGIN, CRAM-MD5). Separate values with comma."),
+        ("--SmtpAuthTypesNotSecure=", "SMTP auth type enabled when not using secure connection (choices: ANONYMOUS, PLAIN, LOGIN, CRAM-MD5, XOAUTH2, SCRAM-SHA-256, SCRAM-SHA-1). Separate values with comma."),
+        ("--SmtpAuthTypesSecure=", "SMTP auth type enabled when using secure connection (choices: ANONYMOUS, PLAIN, LOGIN, CRAM-MD5, XOAUTH2, SCRAM-SHA-256, SCRAM-SHA-1). Separate values with comma."),
         ("--mailbox=", "Adds a mailbox in Name=Recipients format or as JSON. See appsettings.json for JSON format with header/source filters. This option can be repeated to add multiple mailboxes."),
         ("--sslprotocols=", "Specifies the SSL/TLS protocol version(s) that will be allowed. Separate with commas. See https://learn.microsoft.com/en-us/dotnet/api/system.security.authentication.sslprotocols?view=net-9.0"),
         ("--tlsciphersuites=", "Specifies the TLS cipher suites to be allowed. Not supported on Windows. Separate with commas. See https://learn.microsoft.com/en-us/dotnet/api/system.net.security.tlsciphersuite?view=net-9.0"),
@@ -1340,6 +1340,13 @@ pub fn persist_settings(settings: &Settings, server: &ServerDto) -> Result<()> {
     put("Pop3SecureConnectionRequired", json!(server.pop3_secure_connection_required));
     put("DisableMessageSanitisation", json!(server.disable_message_sanitisation));
     put("TlsMode", json!(server.tls_mode));
+    put("TlsCertificateStoreThumbprint", json!(server.tls_certificate_store_thumbprint));
+    put("TlsCertificate", json!(server.tls_certificate));
+    put("TlsCertificatePrivateKey", json!(server.tls_certificate_private_key));
+    put("TlsCertificatePassword", json!(server.tls_certificate_password));
+    put("SslProtocols", json!(server.ssl_protocols));
+    put("TlsCipherSuites", json!(server.tls_cipher_suites));
+    put("MaxMessageSize", json!(server.max_message_size));
     put("AuthenticationRequired", json!(server.authentication_required));
     put("CredentialsValidationExpression", json!(server.credentials_validation_expression));
     put("SecureConnectionRequired", json!(server.secure_connection_required));

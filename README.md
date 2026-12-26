@@ -52,7 +52,7 @@ smtp4dev supports many advanced features:
 
 ### IMAP
 
-- **TLS:** new `--imaptlsmode=None|StartTls|ImplicitTls` option (also `ServerOptions__ImapTlsMode`, `ServerOptions:ImapTlsMode`, and Settings → IMAP Server → TLS mode). Uses the same TLS certificate settings as SMTP. `STARTTLS` is advertised only in plain mode when enabled and omitted after TLS is established; implicit TLS negotiates before the greeting.
+- **TLS:** new `--imaptlsmode=None|StartTls|ImplicitTls` option (also `ServerOptions__ImapTlsMode`, `ServerOptions:ImapTlsMode`, `/api/Server` `imapTlsMode`, and Settings → IMAP Server → TLS mode). IMAP shares the SMTP TLS certificate/protocol/cipher configuration (`TlsCertificateStoreThumbprint`, `TlsCertificate`, `TlsCertificatePrivateKey`, `TlsCertificatePassword`, `SslProtocols`, `TlsCipherSuites`), all editable from Settings → SMTP Server and `/api/Server` as well as CLI/environment/`appsettings.json`. `STARTTLS` is advertised only in plain mode when enabled and omitted after TLS is established; implicit TLS negotiates before the greeting.
 - **Authentication:** `LOGIN`, plus `AUTHENTICATE PLAIN`, `AUTHENTICATE XOAUTH2` and `AUTHENTICATE OAUTHBEARER` (OAuth mechanisms use the same `OAuth2*` options as SMTP). `CAPABILITY` advertises `AUTH=PLAIN XOAUTH2 OAUTHBEARER`, `SASL-IR` and `STARTTLS` when applicable.
 - **Session/state:** `CAPABILITY`, `NOOP`, `IDLE`, `ENABLE UTF8=ACCEPT`, `LOGOUT`, `LOGIN`, `AUTHENTICATE`, `STARTTLS`.
 - **Mailboxes/folders:** `LIST`, `LSUB`, `STATUS`, `SELECT`, `EXAMINE`, `CREATE`, `RENAME`, `DELETE`, `SUBSCRIBE`, `UNSUBSCRIBE`, `NAMESPACE`, `GETQUOTA`, `GETQUOTAROOT`. Defaults include `INBOX`, `Sent`, `Drafts`, `Trash`, `Junk` and `Archive`; `LIST` reports `\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive` and `SPECIAL-USE` is advertised.
@@ -68,7 +68,7 @@ smtp4dev supports many advanced features:
 
 ### POP3
 
-- **Transport security:** `--pop3tlsmode=None|StartTls|ImplicitTls` with `STLS` advertised in `CAPA` when `StartTls` is enabled.
+- **Transport security:** `--pop3tlsmode=None|StartTls|ImplicitTls` with `STLS` advertised in `CAPA` when `StartTls` is enabled. POP3 shares the TLS certificate/protocol/cipher configuration with SMTP and IMAP. `Pop3SecureConnectionRequired` / `--pop3secureconnectionrequired` rejects `USER`, `PASS`, `APOP` and `AUTH` on plain connections until `STLS`/implicit TLS is established.
 - **Authentication:** `USER`/`PASS`, `APOP` (challenge in greeting), SASL `AUTH PLAIN` and `AUTH XOAUTH2`. When authentication is not required, any credentials are accepted as before; when `--authenticationrequired` is set, configured users are validated (and OAuth tokens when an authority is configured).
 - **Transactions:** `STAT`, `LIST [msg]`, `UIDL [msg]`, `RETR <msg>`, `TOP <msg> <lines>`, `DELE <msg>`, `RSET`, `NOOP`, `QUIT`, `CAPA`.
   - `DELE` marks messages deleted in the current session; `STAT`/`LIST`/`UIDL` hide marked messages, `RSET` restores them, and the deletion commits to the database only on `QUIT`.
@@ -77,16 +77,20 @@ smtp4dev supports many advanced features:
 
 ### REST API and scripting
 
-- All `/api/*` endpoints remain compatible; invalid `/api/Messages` `sortColumn` values now return `400 Bad Request` with the accepted column list instead of the old `500`.
+- All `/api/*` endpoints remain compatible; invalid `/api/Messages` `sortColumn` values now return `400 Bad Request` with the accepted column list instead of the old `500`. `/api/Server` additionally exposes the new IMAP TLS mode (`imapTlsMode`), `maxMessageSize`, and the shared TLS certificate/protocol/cipher settings (`tlsCertificateStoreThumbprint`, `tlsCertificate`, `tlsCertificatePrivateKey`, `tlsCertificatePassword`, `sslProtocols`, `tlsCipherSuites`) so they are editable from the shared Settings UI and persist to `appsettings.json`.
 - Session/flag/port/Docker behavior is exposed through the existing REST DTOs; new IMAP TLS setting is exposed as `imapTlsMode` in `/api/Server` and persists in `appsettings.json` as `ImapTlsMode`.
 
 ## Configuration additions
 
 | Setting | CLI | Environment | `appsettings.json` | Notes |
 | --- | --- | --- | --- | --- |
-| IMAP TLS mode | `--imaptlsmode=StartTls` | `ServerOptions__ImapTlsMode=StartTls` | `ServerOptions.ImapTlsMode` | `None` (default), `StartTls`, `ImplicitTls` |
-| SMTP auth mechanism lists | `--SmtpAuthTypesNotSecure=...`, `--SmtpAuthTypesSecure=...` | `ServerOptions__SmtpEnabledAuthTypesWhenNotSecureConnection`, `...WhenSecureConnection` | same keys under `ServerOptions` | Adds `SCRAM-SHA-256`, `SCRAM-SHA-1`, `ANONYMOUS` alongside existing mechanisms |
-| Message size limit | `--maxmessagesize=<bytes>` | `ServerOptions__MaxMessageSize` | `ServerOptions.MaxMessageSize` | Now enforced against declared `MAIL FROM SIZE` as well as actual `DATA`/`BDAT` size |
+| IMAP TLS mode | `--imaptlsmode=StartTls` | `ServerOptions__ImapTlsMode=StartTls` | `ServerOptions.ImapTlsMode` | `None` (default), `StartTls`, `ImplicitTls`; also editable from Settings UI / `/api/Server` |
+| SMTP auth mechanism lists | `--SmtpAuthTypesNotSecure=...`, `--SmtpAuthTypesSecure=...` | `ServerOptions__SmtpEnabledAuthTypesWhenNotSecureConnection`, `...WhenSecureConnection` | same keys under `ServerOptions` | Adds `SCRAM-SHA-256`, `SCRAM-SHA-1`, `ANONYMOUS` alongside existing mechanisms; Settings UI provides checkbox groups for all supported mechanisms |
+| Message size limit | `--maxmessagesize=<bytes>` | `ServerOptions__MaxMessageSize` | `ServerOptions.MaxMessageSize` | Now enforced against declared `MAIL FROM SIZE`, actual `DATA` and `BDAT` size; exposed as `maxMessageSize` in `/api/Server` and Settings → SMTP Server |
+| TLS certificate and protocol settings | `--tlscertificatestorethumbprint=...`, `--tlscertificate=...`, `--tlscertificateprivatekey=...`, `--tlscertificatepassword=...`, `--sslprotocols=...`, `--tlsciphersuites=...` | `ServerOptions__TlsCertificate*`, `ServerOptions__SslProtocols`, `ServerOptions__TlsCipherSuites` | same keys under `ServerOptions` | Shared by SMTP, IMAP and POP3; exposed in `/api/Server` and Settings → SMTP Server (certificate password masked) |
+| POP3 secure connection requirement | `--pop3secureconnectionrequired` | `ServerOptions__Pop3SecureConnectionRequired` | `ServerOptions.Pop3SecureConnectionRequired` | Rejects POP3 `USER`/`PASS`/`APOP`/`AUTH` until TLS is established; configurable in Settings → POP3 Server |
+| POP3 TLS mode | `--pop3tlsmode=StartTls` | `ServerOptions__Pop3TlsMode=StartTls` | `ServerOptions.Pop3TlsMode` | `None`, `StartTls` (`STLS`), `ImplicitTls`; shares TLS certificate settings with SMTP/IMAP |
+| OAuth2 token validation | `--oauth2authority=...`, `--oauth2audience=...`, `--oauth2issuer=...` | `ServerOptions__OAuth2*` | `ServerOptions.OAuth2*` | Applies to SMTP `XOAUTH2`, IMAP `XOAUTH2`/`OAUTHBEARER` and POP3 `XOAUTH2`; editable in Settings → SMTP Server |
 | Docker detection | — | `DOTNET_RUNNING_IN_CONTAINER=true` | — | All shipped Dockerfiles set this; Linux also auto-detects `/.dockerenv`, `/run/.containerenv` and container cgroups |
 
 ## User interface features
@@ -102,15 +106,16 @@ smtp4dev supports many advanced features:
   - marks itself seen on dismissal or automatically when the first SMTP session starts.
 - **Docker-aware Settings:** when running in Docker, SMTP, IMAP and POP3 port settings show a container-port warning near each port setting; container ports are locked against edits because they must be changed through container port mappings.
 - **Navigation:** Mailboxes, Server (Sessions, Server Log), Settings, API, Help and Issues links.
-- **Settings:** server, SMTP/IMAP/POP3, relay, users, mailboxes, desktop, user settings, dark mode and analysis/spam options, including the new IMAP TLS mode.
+- **Settings:** redesigned Windows 11-style two-pane layout with a vertical section sidebar (General, SMTP/IMAP/POP3, Message Relay, Users, Mailboxes, User Settings and Desktop), grouped setting cards with plain-language descriptions, inline lock/context info, and live dirty/read-only badges. Comma-separated lists were replaced with friendlier controls: radio groups for TLS/transport modes and appearance, checkbox groups for SMTP auth mechanisms and SSL/TLS protocols, removable tag chips plus an add field for TLS cipher suites, and masked secret inputs. Saving updates the running servers immediately and shuts down previous listeners cleanly so new ports, TLS, auth and size limits apply without restarting the process.
 
 ## Intentional differences from .NET 3.21.0
 
 The Rust implementation fixes several compatibility quirks deliberately. See `tests/parity/README.md` for the full list and coverage; highlights:
-- POP3 `TOP` is implemented (reference advertised it but returned `-ERR Unknown command`), `DELE` is deferred until `QUIT`, `RSET` restores deleted messages, and APOP/SASL are available.
+- POP3 `TOP` is implemented (reference advertised it but returned `-ERR Unknown command`), `DELE` is deferred until `QUIT`, `RSET` restores deleted messages, `APOP`/SASL are available, and `Pop3SecureConnectionRequired` is enforced for plain connections.
 - IMAP has TLS (`ImapTlsMode`), live IDLE updates, persistent flags, deferred `\Deleted`/`EXPUNGE`, complete SEARCH criteria, special-use folders, MOVE/UIDPLUS/LITERAL+, AUTHENTICATE mechanisms and NAMESPACE/quota replies.
 - SMTP adds early SIZE checks, PIPELINING/CHUNKING/BDAT/DSN/ENHANCEDSTATUSCODES, SCRAM-SHA-256/SHA-1/ANONYMOUS auth, and VRFY/EXPN/HELP.
 - Invalid `/api/Messages` `sortColumn` returns `400` instead of `500`.
+- `/api/Server` and the Settings UI additionally expose `imapTlsMode`, `maxMessageSize` and the shared TLS certificate/protocol/cipher fields; the TUI preserves a non-default `ImapTlsMode` when saving settings.
 - Docker files set `DOTNET_RUNNING_IN_CONTAINER=true`; container ports show guidance and lock consistently (including `pop3Port`).
 
 *If you're looking for the older v2 Windows only GUI version. [Grab it here](https://github.com/smtp4dev/smtp4dev/releases/tag/v2.0.10).*

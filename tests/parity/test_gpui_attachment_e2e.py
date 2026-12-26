@@ -526,14 +526,12 @@ def main():
                 "3.21.0 Server DTO exposes hostName",
                 isinstance(ref_settings.get("hostName"), str),
             )
-            page.click(90, 338)
-            time.sleep(0.25)
-            page.click(90, 338)
-            time.sleep(0.5)
-            page.click(950, 205)  # Host name in the General settings tab.
+            page.click(90, 472)  # Settings in app sidebar.
+            time.sleep(0.9)
+            page.click(950, 305)  # Hostname input in the General settings page.
             page.key("a", "KeyA", 65, modifiers=2)  # Ctrl+A
             page.type_text(expected_host)
-            page.click(1128, 84)  # Save settings
+            page.click(1146, 84)  # Save changes.
             deadline = time.time() + 15
             rust_updated = {}
             while time.time() < deadline:
@@ -741,23 +739,19 @@ def main():
                 if render_errors:
                     print("GPUI browser console errors:", repr(render_errors[-8:]), flush=True)
 
-            # User Settings tab: local client preferences persisted like the
+            # User Settings page: local client preferences persisted like the
             # reference ClientSettingsManager localStorage key.
-            page.click(90, 338)
-            time.sleep(0.25)
-            page.click(90, 338)
+            page.click(90, 472)  # Settings in app sidebar.
             time.sleep(0.5)
-            page.click(355, 143)  # User Settings tab
+            page.click(250, 486)  # User Settings in the settings navigation.
             time.sleep(0.5)
-            page.click(1028, 204)  # Page size
+            page.click(1030, 330)  # Messages per page
             page.key("a", "KeyA", 65, modifiers=2)
             page.type_text("7")
-            page.click(1142, 258)  # Auto view new messages
-            page.click(1080, 307)  # Dark mode select
+            page.click(1130, 410)  # Auto view new messages
+            page.click(1040, 503)  # Appearance: Dark radio
             time.sleep(0.4)
-            page.click(997, 364)  # Dark
-            time.sleep(0.4)
-            page.click(1146, 84)  # Save
+            page.click(1146, 84)  # Save preferences
             time.sleep(0.7)
             client_prefs_raw = page.evaluate("localStorage.getItem('smtp4dev-client-settings')")
             try:
@@ -788,19 +782,19 @@ def main():
             page.click(1144, 835)  # Dismiss the User Settings toast.
             time.sleep(0.25)
 
-            # Users tab: add a structured user row and persist it through the API.
-            page.click(832, 143)
+            # Users page: add a structured user row and persist it through the API.
+            page.click(250, 389)
             time.sleep(0.4)
-            page.click(300, 234)  # New User
+            page.click(1120, 307)  # New user
             time.sleep(0.5)
             (Path(tempfile.gettempdir()) / "gpui-settings-users-e2e.png").write_bytes(
                 base64.b64decode(page.call("Page.captureScreenshot", {"format": "png"})["data"])
             )
-            page.click(480, 274)  # Username
+            page.click(580, 458)  # Username
             page.type_text("alice")
-            page.click(930, 274)  # Password
+            page.click(840, 458)  # Password
             page.type_text("secret")
-            page.click(1146, 84)  # Save
+            page.click(1146, 84)  # Save changes
             deadline = time.time() + 15
             saved_users = []
             while time.time() < deadline:
@@ -827,11 +821,11 @@ def main():
             page.click(1144, 835)
             time.sleep(0.25)
 
-            # Mailboxes tab: validation blocks an incomplete mailbox, then a
+            # Mailboxes page: validation blocks an incomplete mailbox, then a
             # completed structured mailbox including filters persists.
-            page.click(894, 143)
+            page.click(250, 426)
             time.sleep(0.4)
-            page.click(300, 298)  # New Mailbox
+            page.click(1122, 392)  # New mailbox
             time.sleep(0.5)
             page.click(1146, 84)  # Save with empty required fields
             time.sleep(0.5)
@@ -840,23 +834,23 @@ def main():
             except Exception:
                 rejected_mailboxes = []
             check(
-                "GPUI Mailboxes tab validation rejects an incomplete mailbox",
+                "GPUI Mailboxes page validation rejects an incomplete mailbox",
                 len(rejected_mailboxes) == 0,
                 repr(rejected_mailboxes),
             )
-            page.click(264, 195)  # Switch tabs to clear the validation banner.
+            page.click(250, 181)  # Switch to General to clear the validation banner.
             time.sleep(0.4)
-            page.click(894, 143)  # Mailboxes
+            page.click(250, 426)  # Mailboxes
             time.sleep(0.4)
-            page.click(666, 372)  # Mailbox Name
+            page.click(580, 544)  # Mailbox Name
             page.type_text("Support")
-            page.click(668, 435)  # Recipients
+            page.click(850, 544)  # Recipients
             page.type_text("*@support.test")
-            page.click(666, 524)  # Add Header (full-width button)
+            page.click(1080, 642)  # Add header filter
             time.sleep(0.4)
-            page.click(455, 557)  # Header filter Header field
+            page.click(580, 696)  # Header filter Header field
             page.type_text("X-Support")
-            page.click(866, 557)  # Header filter Pattern field
+            page.click(900, 696)  # Header filter Pattern field
             page.type_text("*ticket*")
             (Path(tempfile.gettempdir()) / "gpui-settings-mailboxes-e2e.png").write_bytes(
                 base64.b64decode(page.call("Page.captureScreenshot", {"format": "png"})["data"])

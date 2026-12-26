@@ -4,7 +4,7 @@ use crate::db::{NewMessage, SessionDb, SpamUpdate};
 use crate::mime;
 use crate::model::*;
 use crate::relay;
-use crate::runtime::AppState;
+use crate::runtime::{AbortOnDrop, AppState};
 use crate::scripting::{AuthResult, CredentialAction, HookAction, ScriptSmtpResponse};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -99,8 +99,8 @@ impl SmtpServer {
             let state = state.clone();
             joins.push(tokio::spawn(async move { accept_loop(listener, inner, state).await; }));
         }
+        let _joins = AbortOnDrop(joins);
         let _ = shutdown.changed().await;
-        for j in joins { j.abort(); }
     }
 }
 

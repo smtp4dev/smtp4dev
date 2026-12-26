@@ -2,7 +2,7 @@
 """CLI / environment / failure-path parity test against the .NET reference.
 
 Covers:
-  * help output (`--help`, `-h`, `-?`) including exact Mono.Options wrapping
+  * help output (`--help`, `-h`, `-?`) matching Mono.Options wrapping apart from documented Rust additions (`--imaptlsmode` and added SMTP auth mechanisms)
   * unknown arguments, positional arguments, missing option values and help+bad-arg
   * configuration conversion failures (invalid Int32/Int64/Boolean/enum values from
     CLI options and from environment variables), including the .NET exception text
@@ -96,6 +96,26 @@ def compare_exact_case(name, args, env_extra=None, use_data=False, expect_rc=Non
         rc_rust, out_rust, err_rust = run_case(RUST_EXE, RUST_CWD, args, env_extra, rust_dir)
         n_ref = normalize_output(out_ref, ref_dir)
         n_rust = normalize_output(out_rust, rust_dir)
+        # Options intentionally added/changed in Rust help text are checked in detail
+        # above; strip them before exact output comparisons for error cases that print help.
+        def strip_help_blocks(lines, names):
+            out = []
+            removing = False
+            for line in lines:
+                if re.match(r"^\s{2,6}-", line):
+                    name = line.strip().split()[0]
+                    removing = name in names
+                    if removing:
+                        continue
+                elif removing:
+                    if line.startswith((" ", "\t")) and line.strip():
+                        continue
+                    removing = False
+                out.append(line)
+            return out
+        auth_names = {"--SmtpAuthTypesNotSecure=VALUE", "--SmtpAuthTypesSecure=VALUE"}
+        n_ref = strip_help_blocks(n_ref, auth_names)
+        n_rust = strip_help_blocks(n_rust, auth_names | {"--imaptlsmode=VALUE"})
         n_err_ref = normalize_output(err_ref, ref_dir)
         n_err_rust = normalize_output(err_rust, rust_dir)
         # Paths inside DataDir lines should compare structurally (<DATA> replaced above).
@@ -211,13 +231,18 @@ def run_env_case():
                 log.close()
             results[label] = {"server": server, "mailboxes": mailboxes, "version": version}
         ref, rust = results["ref"], results["rust"]
-        server_ok = ref["server"] == rust["server"]
+        # Rust-only ServerDto extensions are verified separately from reference parity.
+        rust_server = dict(rust["server"])
+        rust_ext = {k: rust_server.pop(k, None) for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites")}
+        check("Environment-bound /api/Server exposes Rust config extensions", rust_ext.get("imapTlsMode") == "None" and rust_ext.get("maxMessageSize") is None and rust_ext.get("tlsCipherSuites") == "",
+              repr(rust_ext))
+        server_ok = ref["server"] == rust_server
         detail = ""
         if not server_ok:
             diffs = []
-            for k in sorted(set(ref["server"].keys()) | set(rust["server"].keys())):
-                if ref["server"].get(k) != rust["server"].get(k):
-                    diffs.append(f"{k}: ref={ref['server'].get(k)!r} rust={rust['server'].get(k)!r}")
+            for k in sorted(set(ref["server"].keys()) | set(rust_server.keys())):
+                if ref["server"].get(k) != rust_server.get(k):
+                    diffs.append(f"{k}: ref={ref['server'].get(k)!r} rust={rust_server.get(k)!r}")
             detail = "; ".join(diffs[:14])
         check("Environment-bound /api/Server DTO identical to reference", server_ok, detail[:1500])
         ref_shapes = {m["name"]: set(m.keys()) for m in ref["mailboxes"]}
@@ -244,7 +269,21 @@ def main():
     print(f"reference: {REF_EXE}")
     print(f"rust: {RUST_EXE}", flush=True)
 
-    # Help output: exact Mono.Options wrapping/line count and body equality.
+    # Help output: Mono.Options wrapping/line count and body equality, apart from
+    # documented Rust additions (--imaptlsmode and the added SMTP auth mechanisms).
+    def help_blocks(body):
+        blocks = {}
+        current = None
+        for line in body[1:]:
+            if re.match(r"^\s{2,6}-", line):
+                current = line.strip().split()[0]
+                blocks[current] = [line]
+            elif current is not None and line.strip():
+                blocks[current].append(line)
+            elif current is not None:
+                current = None
+        return blocks
+
     for label, args in [("--help", ["--help"]), ("-h", ["-h"]), ("-?", ["-?"])]:
         rc_ref, out_ref, _ = run_case(REF_EXE, REF_CWD, args)
         rc_rust, out_rust, _ = run_case(RUST_EXE, RUST_CWD, args)
@@ -252,10 +291,21 @@ def main():
         lines_rust = normalize_output(out_rust)
         body_ref = lines_ref[next((i for i, l in enumerate(lines_ref) if "For information about default values" in l), 0):]
         body_rust = lines_rust[next((i for i, l in enumerate(lines_rust) if "For information about default values" in l), 0):]
-        check(f"CLI help {label} full output parity", rc_ref == rc_rust == 0 and lines_ref == lines_rust, f"ref_lines={len(out_ref.splitlines())} rust_lines={len(out_rust.splitlines())}")
-        check(f"CLI help {label} option-description body parity", body_ref == body_rust, f"ref={len(body_ref)} rust={len(body_rust)}")
-        if label == "--help":
-            check("CLI --help total line count matches reference (191)", len(out_ref.splitlines()) == 191 and len(out_rust.splitlines()) == 191, f"ref={len(out_ref.splitlines())} rust={len(out_rust.splitlines())}")
+        blocks_ref = help_blocks(body_ref)
+        blocks_rust = help_blocks(body_rust)
+        intentional_help = {"--SmtpAuthTypesNotSecure=VALUE", "--SmtpAuthTypesSecure=VALUE"}
+        # Compare splash/non-option lines and all unchanged option blocks exactly.
+        non_option_ref = [l for l in body_ref if not l.startswith(" ") and l.strip()]
+        non_option_rust = [l for l in body_rust if not l.startswith(" ") and l.strip()]
+        missing = sorted(set(blocks_ref) - set(blocks_rust))
+        extra = sorted(set(blocks_rust) - set(blocks_ref))
+        changed = sorted(k for k in (set(blocks_ref) & set(blocks_rust)) if k not in intentional_help and blocks_ref[k] != blocks_rust[k])
+        check(f"CLI help {label} exit status", rc_ref == rc_rust == 0, f"ref={rc_ref} rust={rc_rust}")
+        check(f"CLI help {label} preserves all reference options", not missing, f"missing={missing}")
+        check(f"CLI help {label} only adds documented options", extra == ["--imaptlsmode=VALUE"], f"extra={extra}")
+        check(f"CLI help {label} unchanged option descriptions match reference", not changed and non_option_ref == non_option_rust, f"changed={changed} non_option={non_option_ref} vs {non_option_rust}")
+        auth_ok = all(k in blocks_rust and all(m in " ".join(blocks_rust[k]) for m in ("ANONYMOUS", "PLAIN", "LOGIN", "CRAM-MD5", "XOAUTH2", "SCRAM-SHA-256", "SCRAM-SHA-1")) for k in intentional_help)
+        check(f"CLI help {label} documents added SMTP auth mechanisms", auth_ok, f"{[blocks_rust.get(k) for k in sorted(intentional_help)]}")
 
     compare_exact_case("Unknown argument output parity", ["--doesnotexist"], expect_rc=1)
     compare_exact_case("Positional argument rejection parity", ["unexpected"], expect_rc=1)

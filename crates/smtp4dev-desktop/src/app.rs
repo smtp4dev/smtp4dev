@@ -196,13 +196,11 @@ pub struct DesktopApp {
     pub settings_editable: bool,
     pub settings_tab: SharedString,
     pub settings_inputs: HashMap<&'static str, Entity<InputState>>,
-    pub settings_selects: HashMap<&'static str, Entity<DropdownState>>,
     pub settings_users: Vec<settings::UserRow>,
     pub settings_mailboxes: Vec<settings::MailboxRow>,
     pub settings_auto_emails: Vec<Entity<InputState>>,
     pub relay_enabled: bool,
     pub client_page_size_input: Entity<InputState>,
-    pub client_dark_mode_select: Entity<DropdownState>,
     pub client_page_size_value: i32,
     pub client_dark_mode: SharedString,
     pub settings_saving: bool,
@@ -288,20 +286,16 @@ impl DesktopApp {
         let (tx, mut rx): (UnboundedSender<Msg>, UnboundedReceiver<Msg>) = tokio::sync::mpsc::unbounded_channel();
 
         let mut settings_inputs = HashMap::new();
-        for def in settings::FIELDS.iter().filter(|d| d.is_text_like()) {
-            let masked = def.key == "relayPassword";
+        for def in settings::FIELDS.iter().filter(|d| d.is_text_like() || matches!(d.kind, settings::FieldKind::TagList)) {
+            let masked = matches!(def.kind, settings::FieldKind::Secret);
+            let placeholder = settings::field_placeholder(def.key);
             let entity = cx.new(|cx| {
-                let mut s = InputState::new(window, cx).placeholder(def.label);
+                let mut s = InputState::new(window, cx).placeholder(if placeholder.is_empty() { def.label } else { placeholder });
                 if masked { s = s.masked(true); }
                 s
             });
             settings_inputs.insert(def.key, entity);
         }
-        let mut settings_selects = HashMap::new();
-        for def in settings::FIELDS.iter().filter(|d| matches!(d.kind, settings::FieldKind::Select(_))) {
-            settings_selects.insert(def.key, cx.new(|cx| DropdownState::new(window, cx)));
-        }
-
         let app = Self {
             api: api.clone(),
             tx: tx.clone(),
@@ -400,13 +394,11 @@ impl DesktopApp {
             settings_editable: false,
             settings_tab: "general".into(),
             settings_inputs,
-            settings_selects,
             settings_users: Vec::new(),
             settings_mailboxes: Vec::new(),
             settings_auto_emails: Vec::new(),
             relay_enabled: false,
             client_page_size_input: cx.new(|cx| InputState::new(window, cx).placeholder("Page size")),
-            client_dark_mode_select: cx.new(|cx| DropdownState::new(window, cx)),
             client_page_size_value: 30,
             client_dark_mode: "follow".into(),
             settings_saving: false,
@@ -858,7 +850,10 @@ impl DesktopApp {
                         self.pending_toast = Some((true, "Settings saved".into(), "Server settings were updated.".into()));
                         self.refresh_messages(cx);
                     }
-                    Err(e) => self.settings_error = Some(e),
+                    Err(e) => {
+                        self.settings_error = Some(e);
+                        self.settings_scroll.set_offset(gpui_fluent_ui::point(px(0.), px(0.)));
+                    }
                 }
             }
             Msg::ServerRunning(res) => match res {

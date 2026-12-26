@@ -71,9 +71,12 @@ def main():
 
     _, _, rserver = jget(REF, "/api/Server")
     _, _, sserver = jget(RUST, "/api/Server")
+    # Rust-only ServerDto extensions (IMAP TLS mode, max message size and shared TLS settings).
+    for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites"):
+        sserver.pop(k, None)
     for k in ("port", "imapPort", "pop3Port"):
         rserver.pop(k, None); sserver.pop(k, None)
-    check("/api/Server identical apart from bound ports", rserver == sserver,
+    check("/api/Server identical apart from bound ports and Rust-only extensions", rserver == sserver,
           f"diff keys={[k for k in set(rserver)|set(sserver) if rserver.get(k)!=sserver.get(k)]}")
 
     _, _, rmb = jget(REF, "/api/Mailboxes")

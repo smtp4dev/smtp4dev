@@ -122,7 +122,7 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
     let editable = !state.all_locked.load(Ordering::SeqCst) && state.is_editable_file.load(Ordering::SeqCst);
     let mut locked = state.locked_settings.read().await.clone();
     if !editable {
-        for key in ["settingsAreEditable", "lockedSettings", "isRunning", "exception", "port", "hostName", "allowRemoteConnections", "bindAddress", "numberOfMessagesToKeep", "numberOfSessionsToKeep", "imapPort", "imapTlsMode", "pop3Port", "pop3TlsMode", "pop3SecureConnectionRequired", "disableMessageSanitisation", "tlsMode", "authenticationRequired", "credentialsValidationExpression", "secureConnectionRequired", "recipientValidationExpression", "messageValidationExpression", "disableIPv6", "users", "mailboxes", "relaySmtpServer", "relaySmtpPort", "relayAutomaticEmails", "relaySenderAddress", "relayLogin", "relayPassword", "relayTlsMode", "relayAutomaticRelayExpression", "webAuthenticationRequired", "deliverMessagesToUsersDefaultMailbox", "desktopMinimiseToTrayIcon", "isDesktopApp", "smtpAllowAnyCredentials", "smtpEnabledAuthTypesWhenSecureConnection", "smtpEnabledAuthTypesWhenNotSecureConnection", "currentUserName", "currentUserDefaultMailboxName", "htmlValidateConfig", "disableHtmlValidation", "disableHtmlCompatibilityCheck", "spamScoringEnabled", "spamScoringConfigPath", "commandValidationExpression", "oAuth2Authority", "oAuth2Audience", "oAuth2Issuer"] {
+        for key in ["settingsAreEditable", "lockedSettings", "isRunning", "exception", "port", "hostName", "allowRemoteConnections", "bindAddress", "numberOfMessagesToKeep", "numberOfSessionsToKeep", "imapPort", "imapTlsMode", "pop3Port", "pop3TlsMode", "pop3SecureConnectionRequired", "disableMessageSanitisation", "tlsMode", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "maxMessageSize", "authenticationRequired", "credentialsValidationExpression", "secureConnectionRequired", "recipientValidationExpression", "messageValidationExpression", "disableIPv6", "users", "mailboxes", "relaySmtpServer", "relaySmtpPort", "relayAutomaticEmails", "relaySenderAddress", "relayLogin", "relayPassword", "relayTlsMode", "relayAutomaticRelayExpression", "webAuthenticationRequired", "deliverMessagesToUsersDefaultMailbox", "desktopMinimiseToTrayIcon", "isDesktopApp", "smtpAllowAnyCredentials", "smtpEnabledAuthTypesWhenSecureConnection", "smtpEnabledAuthTypesWhenNotSecureConnection", "currentUserName", "currentUserDefaultMailboxName", "htmlValidateConfig", "disableHtmlValidation", "disableHtmlCompatibilityCheck", "spamScoringEnabled", "spamScoringConfigPath", "commandValidationExpression", "oAuth2Authority", "oAuth2Audience", "oAuth2Issuer"] {
             let reason = locked
                 .get(key)
                 .filter(|reason| reason.to_ascii_lowercase().contains("running in a container"))
@@ -152,6 +152,13 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
         pop3_secure_connection_required: opts.pop3_secure_connection_required,
         disable_message_sanitisation: opts.disable_message_sanitisation,
         tls_mode: opts.tls_mode.as_str().into(),
+        tls_certificate_store_thumbprint: opts.tls_certificate_store_thumbprint.clone(),
+        tls_certificate: opts.tls_certificate.clone(),
+        tls_certificate_private_key: opts.tls_certificate_private_key.clone(),
+        tls_certificate_password: if editable && !locked.contains_key("tlsCertificatePassword") { Some(opts.tls_certificate_password.clone()) } else { None },
+        ssl_protocols: opts.ssl_protocols.clone(),
+        tls_cipher_suites: opts.tls_cipher_suites.clone(),
+        max_message_size: opts.max_message_size,
         authentication_required: opts.authentication_required,
         credentials_validation_expression: opts.credentials_validation_expression.clone(),
         secure_connection_required: opts.secure_connection_required,
@@ -223,6 +230,13 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     server.pop3_secure_connection_required = update.pop3_secure_connection_required;
     server.disable_message_sanitisation = update.disable_message_sanitisation;
     server.tls_mode = TlsMode::parse(&update.tls_mode).map_err(|e| (400, e.to_string()))?;
+    server.tls_certificate_store_thumbprint = update.tls_certificate_store_thumbprint.clone();
+    server.tls_certificate = update.tls_certificate.clone();
+    server.tls_certificate_private_key = update.tls_certificate_private_key.clone();
+    server.tls_certificate_password = update.tls_certificate_password.clone().unwrap_or_else(|| old_settings.server.tls_certificate_password.clone());
+    server.ssl_protocols = update.ssl_protocols.clone();
+    server.tls_cipher_suites = update.tls_cipher_suites.clone();
+    server.max_message_size = update.max_message_size;
     server.authentication_required = update.authentication_required;
     server.credentials_validation_expression = update.credentials_validation_expression.clone();
     server.secure_connection_required = update.secure_connection_required;

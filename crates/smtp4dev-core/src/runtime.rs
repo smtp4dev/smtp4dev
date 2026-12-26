@@ -54,6 +54,16 @@ pub struct AppState {
 // Re-export for consumers.
 pub use crate::config as config_types;
 
+/// Aborts spawned listener tasks when dropped, including when a server's run
+/// future is cancelled by aborting its outer task during a settings restart.
+pub(crate) struct AbortOnDrop(pub(crate) Vec<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in self.0.drain(..) { handle.abort(); }
+    }
+}
+
 impl AppState {
     pub async fn new(settings: Settings, desktop_app: bool, locked: BTreeMap<String, String>, all_locked: bool, editable_file: bool) -> Arc<Self> {
         let log = Arc::new(ServerLog::new(500));
