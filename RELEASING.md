@@ -168,8 +168,9 @@ Local Docker validation (Docker Engine 29.9.2, Linux amd64 daemon inside WSL):
   `SERVEROPTIONS__URLS=http://*:80`.
 - The Windows images run as `ContainerUser`. The ltsc2022 image creates
   `c:\smtp4dev` with Full Control for `ContainerUser` during the image build,
-  sets `APPDATA=c:\smtp4dev` so the declared volume actually stores the database
-  and user settings, and keeps the upstream `c:\smtp4dev` volume declaration.
+  sets `APPDATA=C:/` so the app's `<APPDATA>/smtp4dev` data path resolves to the
+  declared volume `c:\smtp4dev` (storing the database and user settings there),
+  and keeps the upstream `c:\smtp4dev` volume declaration.
   The ltsc2019 image keeps the upstream Dockerfile layout (no build-time `RUN`)
   because GitHub's `windows-2022` runner cannot execute nanoserver ltsc2019
   containers (OS-version mismatch). The `DockerBuild - Windows` CI job starts
