@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS "Messages" (
     "HasBareLineFeed" INTEGER NOT NULL,
     "ImapUid" INTEGER NOT NULL,
     "IsUnread" INTEGER NOT NULL,
+    "ImapFlags" TEXT NULL,
     "MailboxFolderId" TEXT NULL,
     "MailboxId" TEXT NULL,
     "MimeParseError" TEXT NULL,
@@ -141,6 +142,7 @@ pub struct MessageDb {
     pub mailbox_folder_name: Option<String>,
     pub attachment_count: i32,
     pub is_unread: bool,
+    pub flags: Vec<String>,
     pub relay_error: Option<String>,
     pub secure_connection: bool,
     pub eight_bit_transport: Option<bool>,
@@ -178,6 +180,7 @@ pub struct NewMessage {
     pub mailbox_folder_id: Option<Uuid>,
     pub attachment_count: i32,
     pub is_unread: bool,
+    pub flags: Vec<String>,
     pub relay_error: Option<String>,
     pub secure_connection: bool,
     pub eight_bit_transport: Option<bool>,
@@ -358,6 +361,7 @@ impl Database {
             ("Messages", "HasBareLineFeed INTEGER NOT NULL DEFAULT 0"),
             ("Messages", "ImapUid INTEGER NOT NULL DEFAULT 0"),
             ("Messages", "IsUnread INTEGER NOT NULL DEFAULT 1"),
+            ("Messages", "ImapFlags TEXT NULL"),
             ("Messages", "MailboxFolderId TEXT NULL"),
             ("Messages", "MailboxId TEXT NULL"),
             ("Messages", "MimeParseError TEXT NULL"),
@@ -410,7 +414,7 @@ impl Database {
             tx.execute("INSERT INTO \"Mailboxes\" (\"Id\", \"Name\") VALUES (?1, ?2)", params![guid_to_db(id), name]).unwrap();
             MailboxRecord { id, name: name.to_string(), folders: Vec::new() }
         });
-        for folder in ["INBOX", "Sent"] {
+        for folder in ["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"] {
             if !mb.folders.iter().any(|f| f.name.as_deref().map(|n| n.eq_ignore_ascii_case(folder)).unwrap_or(false)) {
                 let fid = Uuid::new_v4();
                 tx.execute(
@@ -528,7 +532,7 @@ impl Database {
         }
         let status = msg.analysis_status.clone();
         tx.execute(
-            "INSERT INTO \"Messages\" (\"Id\", \"AttachmentCount\", \"Data\", \"DeliveredTo\", \"EightBitTransport\", \"From\", \"HasBareLineFeed\", \"ImapUid\", \"IsUnread\", \"MailboxFolderId\", \"MailboxId\", \"MimeParseError\", \"ReceivedDate\", \"RelayError\", \"SecureConnection\", \"SessionEncoding\", \"SessionId\", \"Subject\", \"To\", \"MimeMetadata\", \"BodyText\", \"AnalysisStatus\", \"AnalysisWarningCount\") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,0)",
+            "INSERT INTO \"Messages\" (\"Id\", \"AttachmentCount\", \"Data\", \"DeliveredTo\", \"EightBitTransport\", \"From\", \"HasBareLineFeed\", \"ImapUid\", \"IsUnread\", \"ImapFlags\", \"MailboxFolderId\", \"MailboxId\", \"MimeParseError\", \"ReceivedDate\", \"RelayError\", \"SecureConnection\", \"SessionEncoding\", \"SessionId\", \"Subject\", \"To\", \"MimeMetadata\", \"BodyText\", \"AnalysisStatus\", \"AnalysisWarningCount\") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,0)",
             params![
                 guid_to_db(msg.id),
                 msg.attachment_count,
@@ -539,6 +543,7 @@ impl Database {
                 msg.has_bare_line_feed as i32,
                 msg.imap_uid,
                 msg.is_unread as i32,
+                flags_to_db(&msg.flags, msg.is_unread),
                 msg.mailbox_folder_id.map(guid_to_db),
                 guid_to_db(msg.mailbox_id),
                 msg.mime_parse_error,
@@ -688,6 +693,7 @@ impl Database {
             .optional()?;
         if mb.is_some() {
             conn.execute("UPDATE \"Messages\" SET \"IsUnread\" = 0 WHERE \"Id\" = ?1", params![guid_to_db(id)])?;
+            conn.execute("UPDATE \"Messages\" SET \"ImapFlags\" = CASE WHEN \"ImapFlags\" IS NULL OR trim(\"ImapFlags\") = '' THEN 'Seen' WHEN lower(\"ImapFlags\") LIKE '%seen%' THEN \"ImapFlags\" ELSE \"ImapFlags\" || ',Seen' END WHERE \"Id\" = ?1", params![guid_to_db(id)])?;
         }
         Ok(mb)
     }
@@ -695,8 +701,18 @@ impl Database {
     pub fn mark_all_read(&self, mailbox: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE \"Messages\" SET \"IsUnread\" = 0 WHERE \"MailboxId\" = (SELECT \"Id\" FROM \"Mailboxes\" WHERE \"Name\" = ?1 COLLATE NOCASE)",
+            "UPDATE \"Messages\" SET \"IsUnread\" = 0, \"ImapFlags\" = CASE WHEN \"ImapFlags\" IS NULL OR trim(\"ImapFlags\") = '' THEN 'Seen' WHEN lower(\"ImapFlags\") LIKE '%seen%' THEN \"ImapFlags\" ELSE \"ImapFlags\" || ',Seen' END WHERE \"MailboxId\" = (SELECT \"Id\" FROM \"Mailboxes\" WHERE \"Name\" = ?1 COLLATE NOCASE)",
             params![mailbox],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_message_flags(&self, id: Uuid, flags: &[String]) -> Result<()> {
+        let conn = self.conn.lock();
+        let seen = flags.iter().any(|f| f.eq_ignore_ascii_case("Seen"));
+        conn.execute(
+            "UPDATE \"Messages\" SET \"ImapFlags\" = ?2, \"IsUnread\" = ?3 WHERE \"Id\" = ?1",
+            params![guid_to_db(id), flags_to_db(flags, seen), if seen { 0 } else { 1 }],
         )?;
         Ok(())
     }
@@ -991,9 +1007,9 @@ impl Database {
         let new_id = Uuid::new_v4();
         let uid = self.next_imap_uid(&tx)?;
         tx.execute(
-            "INSERT INTO \"Messages\" (\"Id\",\"AttachmentCount\",\"Data\",\"DeliveredTo\",\"EightBitTransport\",\"From\",\"HasBareLineFeed\",\"ImapUid\",\"IsUnread\",\"MailboxFolderId\",\"MailboxId\",\"MimeParseError\",\"ReceivedDate\",\"RelayError\",\"SecureConnection\",\"SessionEncoding\",\"SessionId\",\"Subject\",\"To\",\"MimeMetadata\",\"BodyText\",\"SpamIsSpam\",\"SpamRules\",\"SpamScore\",\"SpamThreshold\",\"SpamAction\",\"SpamSymbols\",\"SpamThresholds\",\"AnalysisStatus\",\"AnalysisWarningCount\",\"AnalysisSummaryJson\",\"AnalysisResultsJson\") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
+            "INSERT INTO \"Messages\" (\"Id\",\"AttachmentCount\",\"Data\",\"DeliveredTo\",\"EightBitTransport\",\"From\",\"HasBareLineFeed\",\"ImapUid\",\"IsUnread\",\"ImapFlags\",\"MailboxFolderId\",\"MailboxId\",\"MimeParseError\",\"ReceivedDate\",\"RelayError\",\"SecureConnection\",\"SessionEncoding\",\"SessionId\",\"Subject\",\"To\",\"MimeMetadata\",\"BodyText\",\"SpamIsSpam\",\"SpamRules\",\"SpamScore\",\"SpamThreshold\",\"SpamAction\",\"SpamSymbols\",\"SpamThresholds\",\"AnalysisStatus\",\"AnalysisWarningCount\",\"AnalysisSummaryJson\",\"AnalysisResultsJson\") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33)",
             params![
-                guid_to_db(new_id), src.attachment_count, src.data, src.delivered_to, opt_bool_db(src.eight_bit_transport), src.from, src.has_bare_line_feed as i32, uid, src.is_unread as i32, guid_to_db(target_folder_id), guid_to_db(target_mailbox_id), src.mime_parse_error, date_to_db(src.received_date), src.relay_error, src.secure_connection as i32, src.session_encoding, src.session_id.map(guid_to_db), src.subject, src.to, src.mime_metadata, src.body_text, opt_bool_db(src.spam_is_spam), src.spam_rules, src.spam_score, src.spam_threshold, src.spam_action, src.spam_symbols, src.spam_thresholds, src.analysis_status, src.analysis_warning_count, src.analysis_summary_json, src.analysis_results_json,
+                guid_to_db(new_id), src.attachment_count, src.data, src.delivered_to, opt_bool_db(src.eight_bit_transport), src.from, src.has_bare_line_feed as i32, uid, src.is_unread as i32, flags_to_db(&src.flags, src.is_unread), guid_to_db(target_folder_id), guid_to_db(target_mailbox_id), src.mime_parse_error, date_to_db(src.received_date), src.relay_error, src.secure_connection as i32, src.session_encoding, src.session_id.map(guid_to_db), src.subject, src.to, src.mime_metadata, src.body_text, opt_bool_db(src.spam_is_spam), src.spam_rules, src.spam_score, src.spam_threshold, src.spam_action, src.spam_symbols, src.spam_thresholds, src.analysis_status, src.analysis_warning_count, src.analysis_summary_json, src.analysis_results_json,
             ],
         )?;
         tx.commit()?;
@@ -1114,7 +1130,7 @@ pub struct MailboxFolderRecord {
     pub mailbox_id: Uuid,
 }
 
-const MESSAGE_SELECT: &str = r#"SELECT m."Id", m."ImapUid", m."From", m."To", m."ReceivedDate", m."Subject", m."Data", m."MimeParseError", m."SessionEncoding", m."SessionId", m."MailboxId", mb."Name", m."MailboxFolderId", mf."Name", m."AttachmentCount", m."IsUnread", m."RelayError", m."SecureConnection", m."EightBitTransport", m."HasBareLineFeed", m."DeliveredTo", m."MimeMetadata", m."BodyText", m."SpamScore", m."SpamThreshold", m."SpamIsSpam", m."SpamAction", m."SpamRules", m."SpamSymbols", m."SpamThresholds", m."AnalysisStatus", m."AnalysisWarningCount", m."AnalysisSummaryJson", m."AnalysisResultsJson", (SELECT COUNT(*) FROM "MessageRelays" r WHERE r."MessageId" = m."Id") FROM "Messages" m LEFT JOIN "Mailboxes" mb ON mb."Id" = m."MailboxId" LEFT JOIN "MailboxFolders" mf ON mf."Id" = m."MailboxFolderId""#;
+const MESSAGE_SELECT: &str = r#"SELECT m."Id", m."ImapUid", m."From", m."To", m."ReceivedDate", m."Subject", m."Data", m."MimeParseError", m."SessionEncoding", m."SessionId", m."MailboxId", mb."Name", m."MailboxFolderId", mf."Name", m."AttachmentCount", m."IsUnread", m."RelayError", m."SecureConnection", m."EightBitTransport", m."HasBareLineFeed", m."DeliveredTo", m."MimeMetadata", m."BodyText", m."SpamScore", m."SpamThreshold", m."SpamIsSpam", m."SpamAction", m."SpamRules", m."SpamSymbols", m."SpamThresholds", m."AnalysisStatus", m."AnalysisWarningCount", m."AnalysisSummaryJson", m."AnalysisResultsJson", (SELECT COUNT(*) FROM "MessageRelays" r WHERE r."MessageId" = m."Id"), m."ImapFlags" FROM "Messages" m LEFT JOIN "Mailboxes" mb ON mb."Id" = m."MailboxId" LEFT JOIN "MailboxFolders" mf ON mf."Id" = m."MailboxFolderId""#;
 
 /// Summary/list queries do not need the raw EML blob; selecting NULL for Data
 /// keeps the column layout while avoiding loading potentially huge bodies.
@@ -1133,6 +1149,7 @@ fn map_message_row(row: &Row<'_>) -> rusqlite::Result<Result<MessageDb>> {
         ($i:expr) => { db_to_date(&row.get::<_, String>($i)?) };
     }
     let result: Result<MessageDb> = (|| {
+        let is_unread_value = row.get::<_, i64>(15).map_err(|e| anyhow!(e))? != 0;
         Ok(MessageDb {
             id: get_uuid!(0)?,
             imap_uid: row.get(1).map_err(|e| anyhow!(e))?,
@@ -1149,7 +1166,7 @@ fn map_message_row(row: &Row<'_>) -> rusqlite::Result<Result<MessageDb>> {
             mailbox_folder_id: get_opt_uuid!(12)?,
             mailbox_folder_name: row.get(13).map_err(|e| anyhow!(e))?,
             attachment_count: row.get(14).map_err(|e| anyhow!(e))?,
-            is_unread: row.get::<_, i64>(15).map_err(|e| anyhow!(e))? != 0,
+            is_unread: is_unread_value,
             relay_error: row.get(16).map_err(|e| anyhow!(e))?,
             secure_connection: row.get::<_, i64>(17).map_err(|e| anyhow!(e))? != 0,
             eight_bit_transport: row.get::<_, Option<i64>>(18).map_err(|e| anyhow!(e))?.map(|v| v != 0),
@@ -1169,6 +1186,7 @@ fn map_message_row(row: &Row<'_>) -> rusqlite::Result<Result<MessageDb>> {
             analysis_summary_json: row.get(32).map_err(|e| anyhow!(e))?,
             analysis_results_json: row.get(33).map_err(|e| anyhow!(e))?,
             is_relayed: row.get::<_, i64>(34).map_err(|e| anyhow!(e))? > 0,
+            flags: parse_db_flags(row.get::<_, Option<String>>(35).map_err(|e| anyhow!(e))?.as_deref(), is_unread_value),
         })
     })();
     Ok(result)
@@ -1203,6 +1221,30 @@ fn applied_set(conn: &Connection) -> Result<std::collections::HashSet<String>> {
 
 pub fn guid_to_db(id: Uuid) -> String {
     id.to_string().to_ascii_uppercase()
+}
+
+pub fn parse_db_flags(raw: Option<&str>, is_unread: bool) -> Vec<String> {
+    match raw {
+        Some(text) if !text.trim().is_empty() => {
+            let mut out: Vec<String> = Vec::new();
+            for flag in text.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(flag)) { out.push(flag.to_string()); }
+            }
+            out
+        }
+        Some(_) => Vec::new(),
+        None => if is_unread { Vec::new() } else { vec!["Seen".into()] },
+    }
+}
+
+pub fn flags_to_db(flags: &[String], is_unread: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for flag in flags {
+        let f = flag.trim().trim_start_matches('\\');
+        if !f.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(f)) { out.push(f.to_string()); }
+    }
+    if !is_unread && !out.iter().any(|f| f.eq_ignore_ascii_case("Seen")) { out.push("Seen".into()); }
+    out.join(",")
 }
 
 pub fn db_to_guid(s: &str) -> Result<Uuid> {

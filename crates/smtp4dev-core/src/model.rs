@@ -419,6 +419,7 @@ pub struct ServerDto {
     pub number_of_messages_to_keep: i32,
     pub number_of_sessions_to_keep: i32,
     pub imap_port: Option<i32>,
+    pub imap_tls_mode: String,
     pub pop3_port: Option<i32>,
     pub pop3_tls_mode: String,
     pub pop3_secure_connection_required: bool,

@@ -1,9 +1,9 @@
 //! IMAP4rev1 server reproducing smtp4dev/LumiSoft behaviour, including folders, SEARCH subset,
 //! FETCH, STORE, COPY, APPEND, IDLE and history.
-use crate::config::ServerOptions;
+use crate::config::{ServerOptions, TlsMode};
 use crate::db::{MessageDb, NewMessage};
 use crate::mime;
-use crate::runtime::AppState;
+use crate::runtime::{AppState, HubEvent};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
@@ -14,13 +14,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
 use uuid::Uuid;
 
 pub struct ImapServer {
     listeners: Vec<TcpListener>,
     pub port: u16,
     opts: ServerOptions,
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 fn bind_listener(ip: std::net::IpAddr, port: u16, dual_stack: bool) -> Result<TcpListener> {
@@ -58,15 +60,22 @@ async fn bind_imap_listeners(opts: &ServerOptions, port: i32) -> Result<(Vec<Tcp
 impl ImapServer {
     pub async fn bind(opts: &ServerOptions, port: i32) -> Result<Self> {
         let (listeners, actual) = bind_imap_listeners(opts, port).await?;
-        Ok(Self { listeners, port: actual, opts: opts.clone() })
+        let tls = if opts.imap_tls_mode != TlsMode::None {
+            Some(Arc::new(crate::smtp::build_tls_config(opts)?))
+        } else {
+            None
+        };
+        Ok(Self { listeners, port: actual, opts: opts.clone(), tls })
     }
 
     pub async fn run(self, state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
         let mut joins = Vec::new();
         let opts = Arc::new(self.opts);
+        let tls = self.tls.clone();
         for listener in self.listeners {
             let state = state.clone();
             let opts = opts.clone();
+            let tls = tls.clone();
             joins.push(tokio::spawn(async move {
                 loop {
                     match listener.accept().await {
@@ -74,7 +83,8 @@ impl ImapServer {
                             let _ = stream.set_nodelay(true);
                             let state = state.clone();
                             let opts = opts.clone();
-                            tokio::spawn(async move { let _ = handle_connection(stream, peer, opts, state).await; });
+                            let tls = tls.clone();
+                            tokio::spawn(async move { let _ = handle_connection(stream, peer, opts, tls, state).await; });
                         }
                         Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                     }
@@ -86,36 +96,97 @@ impl ImapServer {
     }
 }
 
+enum ImapStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl ImapStream {
+    async fn read_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ImapStream::Plain(s) => s.read(buf).await,
+            ImapStream::Tls(s) => s.read(buf).await,
+        }
+    }
+    async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            ImapStream::Plain(s) => s.write_all(data).await,
+            ImapStream::Tls(s) => s.write_all(data).await,
+        }
+    }
+}
+
+enum IdleRead {
+    Line(String),
+    Event(Option<HubEvent>),
+}
+
 struct ImapIo {
-    stream: TcpStream,
+    stream: Option<ImapStream>,
     buf: Vec<u8>,
 }
 
 impl ImapIo {
+    fn stream_mut(&mut self) -> &mut ImapStream { self.stream.as_mut().expect("imap stream") }
+    fn take_stream(&mut self) -> ImapStream { self.stream.take().expect("imap stream") }
+    fn set_stream(&mut self, stream: ImapStream) { self.stream = Some(stream); }
+    fn decode_line(line: &[u8]) -> String {
+        String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string()
+    }
     async fn read_line(&mut self) -> Result<String> {
         loop {
             if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=pos).collect();
-                let text = String::from_utf8_lossy(&line[..line.len() - 1]).trim_end_matches('\r').to_string();
-                return Ok(text);
+                return Ok(Self::decode_line(&line));
             }
             let mut chunk = [0u8; 4096];
-            let n = tokio::time::timeout(Duration::from_secs(30 * 60), self.stream.read(&mut chunk)).await.map_err(|_| anyhow!("timeout"))??;
+            let n = tokio::time::timeout(Duration::from_secs(30 * 60), self.stream_mut().read_chunk(&mut chunk)).await.map_err(|_| anyhow!("timeout"))??;
             if n == 0 { bail!("connection closed"); }
             self.buf.extend_from_slice(&chunk[..n]);
         }
     }
-    async fn read_exact(&mut self, n: usize) -> Result<Vec<u8>> {
-        while self.buf.len() < n {
-            let mut chunk = [0u8; 8192];
-            let got = tokio::time::timeout(Duration::from_secs(60), self.stream.read(&mut chunk)).await.map_err(|_| anyhow!("timeout"))??;
-            if got == 0 { bail!("connection closed"); }
-            self.buf.extend_from_slice(&chunk[..got]);
+    async fn read_line_or_event(&mut self, rx: &mut broadcast::Receiver<HubEvent>) -> Result<IdleRead> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                return Ok(IdleRead::Line(Self::decode_line(&line)));
+            }
+            let mut chunk = [0u8; 4096];
+            tokio::select! {
+                res = self.stream_mut().read_chunk(&mut chunk) => {
+                    let n = res?;
+                    if n == 0 { bail!("connection closed"); }
+                    self.buf.extend_from_slice(&chunk[..n]);
+                }
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(event) => return Ok(IdleRead::Event(Some(event))),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return Ok(IdleRead::Event(None)),
+                    }
+                }
+            }
         }
-        Ok(self.buf.drain(..n).collect())
+    }
+    async fn read_exact(&mut self, n: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(n.min(64 * 1024 * 1024));
+        while out.len() < n {
+            if !self.buf.is_empty() {
+                let take = (n - out.len()).min(self.buf.len());
+                out.extend_from_slice(&self.buf[..take]);
+                self.buf.drain(..take);
+                continue;
+            }
+            let mut chunk = [0u8; 8192];
+            let want = (n - out.len()).min(chunk.len());
+            let got = tokio::time::timeout(Duration::from_secs(60), self.stream_mut().read_chunk(&mut chunk[..want])).await.map_err(|_| anyhow!("timeout"))??;
+            if got == 0 { bail!("connection closed"); }
+            out.extend_from_slice(&chunk[..got]);
+        }
+        Ok(out)
     }
     async fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.stream.write_all(data).await?;
+        self.stream_mut().write_all(data).await?;
         Ok(())
     }
     async fn write_str(&mut self, s: &str) -> Result<()> { self.write(s.as_bytes()).await }
@@ -133,10 +204,11 @@ struct ImapSession {
     selected_folder: Option<String>,
     selected_mailbox: String,
     messages: Vec<MessageDb>,
-    local_flags: HashMap<Uuid, Vec<String>>,
     bad_commands: i32,
     finished: bool,
     stalled: bool,
+    secure: bool,
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl ImapSession {
@@ -157,8 +229,19 @@ impl ImapSession {
     }
 
     fn base_flags(m: &MessageDb) -> Vec<String> {
-        if !m.is_unread { vec!["Seen".to_string()] } else { Vec::new() }
+        if !m.flags.is_empty() { m.flags.clone() } else if !m.is_unread { vec!["Seen".to_string()] } else { Vec::new() }
     }
+    fn format_imap_flags(flags: &[String]) -> String {
+        flags.iter().map(|f| match f.to_ascii_lowercase().as_str() {
+            "seen" => "\\Seen".into(),
+            "deleted" => "\\Deleted".into(),
+            "flagged" => "\\Flagged".into(),
+            "answered" => "\\Answered".into(),
+            "draft" => "\\Draft".into(),
+            _ => f.clone(),
+        }).collect::<Vec<_>>().join(" ")
+    }
+    fn uidvalidity(folder: &str) -> u32 { if folder.eq_ignore_ascii_case("INBOX") { 1234 } else { 5678 } }
 
     async fn sync_selected(&mut self) -> Result<()> {
         let Some(folder) = self.selected_folder.clone() else { return Ok(()) };
@@ -181,7 +264,6 @@ impl ImapSession {
             self.write(&format!("* {} EXISTS\r\n", new_msgs.len())).await?;
         }
         self.messages = new_msgs;
-        self.local_flags.clear();
         Ok(())
     }
 
@@ -219,17 +301,17 @@ impl ImapSession {
                     continue;
                 }
                 match parse_append_command(&args) {
-                    AppendCommand::Literal { folder_token, flags, date, size } => {
+                    AppendCommand::Literal { folder_token, flags, date, size, non_sync } => {
                         let folder = normalize_folder(&folder_token);
                         let mailbox = self.mailbox_name();
                         if self.state.db.get_folder(&mailbox, &folder)?.is_none() {
                             self.write(&format!("{tag} NO [TRYCREATE] Folder '{folder}' does not exist\r\n")).await?;
-                            // APPEND does not restart the command reader on this
-                            // early error response (LumiSoft behaviour).
                             self.stalled = true;
                             continue;
                         }
-                        self.write("+ Ready for literal data.\r\n").await?;
+                        if !non_sync {
+                            self.write("+ Ready for literal data.\r\n").await?;
+                        }
                         let literal = match self.io.read_exact(size).await { Ok(v) => v, Err(_) => break };
                         let _ = self.io.read_line().await;
                         self.sync_selected().await.ok();
@@ -265,7 +347,9 @@ impl ImapSession {
     async fn dispatch(&mut self, tag: &str, cmd: &str, args: &str) -> Result<bool> {
         match cmd {
             "CAPABILITY" => {
-                self.write(&format!("* CAPABILITY IMAP4rev1 ACL IDLE ENABLE SASL-IR\r\n{tag} OK CAPABILITY completed.\r\n")).await?;
+                let mut caps = String::from("IMAP4rev1 ACL IDLE ENABLE SASL-IR SPECIAL-USE MOVE UIDPLUS LITERAL+ AUTH=PLAIN XOAUTH2 OAUTHBEARER");
+                if !self.secure && self.opts.imap_tls_mode == TlsMode::StartTls { caps.push_str(" STARTTLS"); }
+                self.write(&format!("* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed.\r\n")).await?;
             }
             "NOOP" => {
                 if !self.rejected && self.authenticated {
@@ -283,26 +367,33 @@ impl ImapSession {
                 self.finished = true;
             }
             "STARTTLS" => {
-                // LumiSoft's STARTTLS handler sets readNextCommand=false
-                // before validating; error paths never restart the reader, so
-                // the session stalls after any STARTTLS error response.
                 if self.rejected { self.write(&format!("{tag} NO Bad sequence of commands: Session rejected.\r\n")).await?; }
-                else if self.authenticated { self.write(&format!("{tag} NO This ommand is only valid in not-authenticated state.\r\n")).await?; }
-                else { self.write(&format!("{tag} NO TLS not available: Server has no SSL certificate.\r\n")).await?; }
-                self.stalled = true;
-            }
-            "LOGIN" => self.cmd_login(tag, args).await?,
-            "AUTHENTICATE" => {
-                if self.authenticated { self.write(&format!("{tag} NO Re-authentication error.\r\n")).await?; }
-                else {
-                    let a = split_quoted(args);
-                    if args.trim().is_empty() {
-                        self.write(&format!("{tag} NO Not supported authentication mechanism.\r\n")).await?;
-                    } else if a.len() < 1 { self.write(&format!("{tag} BAD Error in arguments.\r\n")).await?; }
-                    else if args.split(' ').count() > 2 || (args.contains(' ') && a.is_empty()) { self.write(&format!("{tag} BAD Error in arguments.\r\n")).await?; }
-                    else { self.write(&format!("{tag} NO Not supported authentication mechanism.\r\n")).await?; }
+                else if self.authenticated { self.write(&format!("{tag} NO This command is only valid in not-authenticated state.\r\n")).await?; }
+                else if self.secure { self.write(&format!("{tag} NO Already using TLS.\r\n")).await?; }
+                else if self.opts.imap_tls_mode != TlsMode::StartTls {
+                    self.write(&format!("{tag} NO TLS not available.\r\n")).await?;
+                } else {
+                    let Some(tls_cfg) = self.tls.clone() else {
+                        self.write(&format!("{tag} NO TLS not available: Server has no SSL certificate.\r\n")).await?;
+                        return Ok(true);
+                    };
+                    self.write(&format!("{tag} OK Begin TLS negotiation now.\r\n")).await?;
+                    let plain = match self.io.take_stream() { ImapStream::Plain(s) => s, ImapStream::Tls(_) => return Ok(true) };
+                    match TlsAcceptor::from(tls_cfg).accept(plain).await {
+                        Ok(tls_stream) => {
+                            self.io.set_stream(ImapStream::Tls(Box::new(tls_stream)));
+                            self.io.buf.clear();
+                            self.secure = true;
+                        }
+                        Err(e) => {
+                            let _ = self.write(&format!("{tag} NO TLS handshake failed: {e}\r\n")).await;
+                            self.finished = true;
+                        }
+                    }
                 }
             }
+            "LOGIN" => self.cmd_login(tag, args).await?,
+            "AUTHENTICATE" => self.cmd_authenticate(tag, args).await?,
             "ENABLE" => {
                 if !self.require_auth(tag).await? { return Ok(true); }
                 if args.trim().is_empty() { self.write(&format!("{tag} BAD No arguments, or syntax error in an argument.\r\n")).await?; }
@@ -413,29 +504,46 @@ impl ImapSession {
             }
             "CLOSE" => {
                 if !self.require_auth_selected(tag).await? { return Ok(true); }
-                if !self.read_only { self.sync_selected().await?; }
+                if !self.read_only {
+                    self.expunge_deleted(false).await?;
+                }
                 self.selected_folder = None;
                 self.messages.clear();
                 self.write(&format!("{tag} OK CLOSE completed.\r\n")).await?;
             }
             "EXPUNGE" => {
                 if !self.require_auth_selected(tag).await? { return Ok(true); }
-                self.sync_selected().await?;
+                if !self.read_only { self.expunge_deleted(true).await?; }
+                else { self.sync_selected().await?; }
                 self.write(&format!("{tag} OK EXPUNGE completed in 0.00 seconds.\r\n")).await?;
             }
+            "MOVE" => self.cmd_copy_move(tag, args, false, true).await?,
             "IDLE" => {
                 if !self.require_auth(tag).await? { return Ok(true); }
                 self.write("+ idling\r\n").await?;
+                let mut rx = self.state.subscribe();
                 loop {
-                    let line = match self.io.read_line().await { Ok(l) => l, Err(_) => { self.finished = true; return Ok(true); } };
-                    if line.eq_ignore_ascii_case("DONE") { break; }
+                    match self.io.read_line_or_event(&mut rx).await {
+                        Ok(IdleRead::Line(line)) => {
+                            if line.eq_ignore_ascii_case("DONE") { break; }
+                        }
+                        Ok(IdleRead::Event(Some(event))) => {
+                            if matches!(event.event, "messageschanged" | "folderschanged" | "mailboxeschanged") {
+                                if self.selected_folder.is_some() {
+                                    self.sync_selected().await?;
+                                }
+                            }
+                        }
+                        Ok(IdleRead::Event(None)) => {}
+                        Err(_) => { self.finished = true; return Ok(true); }
+                    }
                 }
                 self.write(&format!("{tag} OK IDLE terminated.\r\n")).await?;
             }
             "FETCH" => self.cmd_fetch(tag, args, false).await?,
             "STORE" => self.cmd_store(tag, args, false).await?,
             "SEARCH" => self.cmd_search(tag, args, false).await?,
-            "COPY" => self.cmd_copy(tag, args, false).await?,
+            "COPY" => self.cmd_copy_move(tag, args, false, false).await?,
             "UID" => {
                 if !self.require_auth_selected(tag).await? { return Ok(true); }
                 let mut it = args.splitn(2, ' ');
@@ -445,17 +553,36 @@ impl ImapSession {
                     "FETCH" => self.cmd_fetch(tag, rest, true).await?,
                     "STORE" => self.cmd_store(tag, rest, true).await?,
                     "SEARCH" => self.cmd_search(tag, rest, true).await?,
-                    "COPY" => self.cmd_copy(tag, rest, true).await?,
+                    "COPY" => self.cmd_copy_move(tag, rest, true, false).await?,
+                    "MOVE" => self.cmd_copy_move(tag, rest, true, true).await?,
+                    "EXPUNGE" => {
+                        let max = self.messages.iter().map(|m| m.imap_uid).max().unwrap_or(0);
+                        if let Ok(set) = SeqSet::parse(rest.trim(), max) {
+                            if !self.read_only {
+                                let ids: Vec<Uuid> = self.messages.iter().filter(|m| set.contains(m.imap_uid) && Self::base_flags(m).iter().any(|f| f.eq_ignore_ascii_case("Deleted"))).map(|m| m.id).collect();
+                                for id in ids { let _ = self.state.db.delete_message(id); }
+                                self.sync_selected().await?;
+                            }
+                        }
+                        self.write(&format!("{tag} OK UID EXPUNGE completed.\r\n")).await?;
+                    }
                     _ => self.write(&format!("{tag} BAD Error in arguments.\r\n")).await?,
                 }
             }
-            "NAMESPACE" | "GETQUOTAROOT" => {
+            "NAMESPACE" => {
                 if !self.require_auth(tag).await? { return Ok(true); }
-                self.write(&format!("{tag} NO Command not supported.\r\n")).await?;
+                self.write(&format!("* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n{tag} OK NAMESPACE completed.\r\n")).await?;
+            }
+            "GETQUOTAROOT" => {
+                if !self.require_auth(tag).await? { return Ok(true); }
+                let mb = normalize_folder(&unquote(args));
+                let count = self.load_messages(&mb).await.map(|m| m.len()).unwrap_or(0);
+                let root = if mb.is_empty() { "\"\"".to_string() } else { format!("\"{mb}\"") };
+                self.write(&format!("* QUOTAROOT {root} \"\"\r\n* QUOTA \"\" (STORAGE 0 1048576 MESSAGE {count} 100000)\r\n{tag} OK GETQUOTAROOT completed.\r\n")).await?;
             }
             "GETQUOTA" => {
                 if !self.require_auth(tag).await? { return Ok(true); }
-                self.write(&format!("{tag} OK QUOTA command completed.\r\n")).await?;
+                self.write(&format!("* QUOTA \"\" (STORAGE 0 1048576 MESSAGE 0 100000)\r\n{tag} OK GETQUOTA completed.\r\n")).await?;
             }
             "GETACL" => {
                 if !self.require_auth(tag).await? { return Ok(true); }
@@ -538,6 +665,80 @@ impl ImapSession {
         Ok(())
     }
 
+    async fn cmd_authenticate(&mut self, tag: &str, args: &str) -> Result<()> {
+        if self.authenticated {
+            self.write(&format!("{tag} NO Re-authentication error.\r\n")).await?;
+            return Ok(());
+        }
+        let mut parts = args.trim().splitn(2, ' ');
+        let mech = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+        let mut initial = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if !matches!(mech.as_str(), "PLAIN" | "XOAUTH2" | "OAUTHBEARER") {
+            self.write(&format!("{tag} NO Not supported authentication mechanism.\r\n")).await?;
+            return Ok(());
+        }
+        if initial.is_none() {
+            self.write("+ \r\n").await?;
+            let line = self.io.read_line().await?;
+            if line.trim() == "*" {
+                self.write(&format!("{tag} BAD Authentication cancelled.\r\n")).await?;
+                return Ok(());
+            }
+            initial = Some(line);
+        }
+        let decoded_bytes = match base64::engine::general_purpose::STANDARD.decode(initial.unwrap_or_default().chars().filter(|c| !c.is_whitespace()).collect::<String>()) {
+            Ok(b) => b,
+            Err(_) => { self.write(&format!("{tag} NO AUTHENTICATE failed.\r\n")).await?; return Ok(()); }
+        };
+        let decoded = String::from_utf8_lossy(&decoded_bytes);
+        let authenticated = match mech.as_str() {
+            "PLAIN" => {
+                let fields: Vec<&str> = decoded.split('\0').collect();
+                if fields.len() == 3 {
+                    let user = fields[1].to_string();
+                    let pass = fields[2];
+                    if self.validate_user_password(&user, pass) { Some(user) } else { None }
+                } else { None }
+            }
+            _ => {
+                let segments: Vec<&str> = decoded.split('\u{1}').collect();
+                let user = if mech == "OAUTHBEARER" {
+                    segments.first().and_then(|s| s.split(',').find_map(|p| p.strip_prefix("a="))).unwrap_or("").to_string()
+                } else {
+                    segments.first().and_then(|s| s.strip_prefix("user=")).unwrap_or("").to_string()
+                };
+                let token = segments.iter().find_map(|s| s.strip_prefix("auth=Bearer ")).unwrap_or("");
+                if user.is_empty() || token.is_empty() {
+                    None
+                } else if let Some(authority) = self.opts.oauth2_authority.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let validation = crate::oauth2::validate_token(token, authority, self.opts.oauth2_audience.as_deref().unwrap_or(""), self.opts.oauth2_issuer.as_deref().unwrap_or(""));
+                    if validation.is_valid
+                        && validation.subject.as_deref().map(|s| s.eq_ignore_ascii_case(&user)).unwrap_or(false)
+                        && self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(&user)) {
+                        Some(user)
+                    } else { None }
+                } else if !self.opts.authentication_required {
+                    Some(user)
+                } else { None }
+            }
+        };
+        if let Some(user) = authenticated {
+            self.authenticated = true;
+            self.username = Some(user);
+            self.write(&format!("{tag} OK AUTHENTICATE completed.\r\n")).await?;
+        } else {
+            self.write(&format!("{tag} NO AUTHENTICATE failed.\r\n")).await?;
+        }
+        Ok(())
+    }
+
+    fn validate_user_password(&self, username: &str, password: &str) -> bool {
+        if !self.opts.authentication_required {
+            return true;
+        }
+        self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && u.password == password)
+    }
+
     async fn cmd_list(&mut self, tag: &str, args: &str, lsub: bool) -> Result<()> {
         if !self.require_auth(tag).await? { return Ok(()); }
         let parts = split_quoted(args);
@@ -567,7 +768,16 @@ impl ImapSession {
             };
             if matched {
                 let attr = if ancestors_set.contains(&folder) { "\\HasChildren" } else { "\\HasNoChildren" };
-                self.write(&format!("* {command_name} ({attr}) \"/\" \"{folder}\"\r\n")).await?;
+                let special = match folder.to_ascii_lowercase().as_str() {
+                    "sent" => " \\Sent",
+                    "drafts" => " \\Drafts",
+                    "trash" => " \\Trash",
+                    "junk" => " \\Junk",
+                    "archive" => " \\Archive",
+                    "all mail" => " \\All",
+                    _ => "",
+                };
+                self.write(&format!("* {command_name} ({attr}{special}) \"/\" \"{folder}\"\r\n")).await?;
             }
         }
         self.write(&format!("{tag} OK {command_name} Completed in 0.00 seconds.\r\n")).await?;
@@ -637,7 +847,6 @@ impl ImapSession {
         self.selected_mailbox = mailbox;
         self.read_only = examine;
         self.messages = self.load_messages(&folder).await?;
-        self.local_flags.clear();
         let n = self.messages.len();
         let uidnext = self.state.db.next_imap_uid_preview()?;
         self.write(&format!("* {n} EXISTS\r\n* 0 RECENT\r\n")).await?;
@@ -646,7 +855,7 @@ impl ImapSession {
         }
         self.write(&format!("* OK [UIDNEXT {uidnext}] Predicted next message UID.\r\n")).await?;
         self.write(&format!("* OK [UIDVALIDITY {}] Folder UID value.\r\n", if folder == "INBOX" { 1234 } else { 5678 })).await?;
-        self.write("* FLAGS (\\Deleted \\Seen)\r\n* OK [PERMANENTFLAGS (\\Deleted \\Seen)] Avaliable permanent flags.\r\n").await?;
+        self.write(&format!("* FLAGS (\\Deleted \\Seen \\Answered \\Flagged \\Draft)\r\n* OK [PERMANENTFLAGS (\\Deleted \\Seen \\Answered \\Flagged \\Draft \\*)] Avaliable permanent flags.\r\n")).await?;
         let mode = if examine { "READ-ONLY" } else { "READ-WRITE" };
         let name = if examine { "EXAMINE" } else { "SELECT" };
         self.write(&format!("{tag} OK [{mode}] {name} completed in 0.00 seconds.\r\n")).await?;
@@ -694,10 +903,8 @@ impl ImapSession {
                 let up = item.to_ascii_uppercase();
                 match up.as_str() {
                     "FLAGS" => {
-                        // LumiSoft's FETCH FLAGS comes from Session_GetMessagesInfo, which only
-                        // exposes DB read state (prefixed with a backslash by FlagsToImapString).
                         let flags = Self::base_flags(m);
-                        let rendered = flags.iter().map(|f| format!("\\{f}")).collect::<Vec<_>>().join(" ");
+                        let rendered = Self::format_imap_flags(&flags);
                         chunks.push(FetchPiece::Text(format!("FLAGS ({rendered})")));
                     }
                     "UID" => chunks.push(FetchPiece::Text(format!("UID {}", m.imap_uid))),
@@ -768,7 +975,12 @@ impl ImapSession {
         // Reload message list state to reflect Seen changes for subsequent FETCH in same command? Next sync does.
         self.write(&format!("{tag} OK FETCH command completed in 0.00 seconds.\r\n")).await?;
         for id in mark_seen {
-            if let Ok(Some(mb)) = self.state.db.mark_read(id) { let _ = mb; }
+            if self.state.db.mark_read(id).is_ok() {
+                if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
+                    msg.is_unread = false;
+                    if !msg.flags.iter().any(|f| f.eq_ignore_ascii_case("Seen")) { msg.flags.push("Seen".into()); }
+                }
+            }
         }
         Ok(())
     }
@@ -789,14 +1001,13 @@ impl ImapSession {
             _ => { self.write(&format!("{tag} BAD Error in arguments.\r\n")).await?; return Ok(()); }
         };
         if !flags_raw.starts_with('(') || !flags_raw.ends_with(')') { self.write(&format!("{tag} BAD Error in arguments.\r\n")).await?; return Ok(()); }
-        // LumiSoft strips the first character of each flag token (normally '\').
+        // Keep system flags with their backslash and allow arbitrary keywords.
         let inner = &flags_raw[1..flags_raw.len() - 1];
         let mut flags_list: Vec<String> = Vec::new();
-        for f in inner.split(' ') {
-            if f.is_empty() { continue; }
-            let stripped: String = f.chars().skip(1).collect();
-            if !flags_list.contains(&stripped) {
-                flags_list.push(stripped);
+        for f in inner.split_whitespace() {
+            let cleaned = f.trim_start_matches('\\').to_string();
+            if !cleaned.is_empty() && !flags_list.iter().any(|x| x.eq_ignore_ascii_case(&cleaned)) {
+                flags_list.push(cleaned);
             }
         }
         let msgs = self.messages.clone();
@@ -804,7 +1015,7 @@ impl ImapSession {
             let seq = idx as i64 + 1;
             let key = if uid_mode { m.imap_uid } else { seq };
             if !set.contains(key) { continue; }
-            let base = self.local_flags.get(&m.id).cloned().unwrap_or_else(|| Self::base_flags(m));
+            let base = if !m.flags.is_empty() { m.flags.clone() } else if !m.is_unread { vec!["Seen".into()] } else { Vec::new() };
             let current: Vec<String> = match mode {
                 "replace" => flags_list.clone(),
                 "add" => {
@@ -816,18 +1027,15 @@ impl ImapSession {
                 }
                 _ => base.into_iter().filter(|x| !flags_list.iter().any(|f| x.eq_ignore_ascii_case(f))).collect(),
             };
-            if mode == "add" || mode == "replace" {
-                if flags_list.iter().any(|f| f.eq_ignore_ascii_case("Seen")) { let _ = self.state.db.mark_read(m.id); }
-                if flags_list.iter().any(|f| f.eq_ignore_ascii_case("Deleted")) { let _ = self.state.db.delete_message(m.id); }
+            let _ = self.state.db.set_message_flags(m.id, &current);
+            if let Some(msg) = self.messages.iter_mut().find(|x| x.id == m.id) {
+                msg.flags = current.clone();
+                msg.is_unread = !current.iter().any(|f| f.eq_ignore_ascii_case("Seen"));
             }
-            self.local_flags.insert(m.id, current.clone());
+            self.state.notify("messageschanged", vec![json!(self.mailbox_name())]);
             if !silent {
-                let display: Vec<String> = if uid_mode {
-                    current.iter().map(|f| format!("\\{f}")).collect()
-                } else {
-                    current.clone()
-                };
-                let mut resp = format!("* {seq} FETCH (FLAGS ({})", display.join(" "));
+                let display = Self::format_imap_flags(&current);
+                let mut resp = format!("* {seq} FETCH (FLAGS ({display})");
                 if uid_mode { resp.push_str(&format!(" UID {}", m.imap_uid)); }
                 resp.push_str(")\r\n");
                 self.write(&resp).await?;
@@ -877,8 +1085,35 @@ impl ImapSession {
         Ok(())
     }
 
-    async fn cmd_copy(&mut self, tag: &str, args: &str, uid_mode: bool) -> Result<()> {
+    async fn expunge_deleted(&mut self, send_responses: bool) -> Result<()> {
+        let Some(folder) = self.selected_folder.clone() else { return Ok(()); };
+        let old = self.messages.clone();
+        let mut removals: Vec<(usize, Uuid)> = Vec::new();
+        for (idx, m) in old.iter().enumerate() {
+            if Self::base_flags(m).iter().any(|f| f.eq_ignore_ascii_case("Deleted")) {
+                removals.push((idx, m.id));
+            }
+        }
+        for (_, id) in &removals { let _ = self.state.db.delete_message(*id); }
+        for (pos, _) in removals.into_iter().rev() {
+            if send_responses {
+                self.write(&format!("* {} EXPUNGE\r\n", pos + 1)).await?;
+            }
+            if pos < self.messages.len() { self.messages.remove(pos); }
+        }
+        if !self.messages.is_empty() || !send_responses {
+            let _ = folder;
+        }
+        self.state.notify("messageschanged", vec![json!(self.mailbox_name())]);
+        Ok(())
+    }
+
+    async fn cmd_copy_move(&mut self, tag: &str, args: &str, uid_mode: bool, moving: bool) -> Result<()> {
         if !self.require_auth_selected(tag).await? { return Ok(()); }
+        if moving && self.read_only {
+            self.write(&format!("{tag} NO [READ-ONLY] Cannot MOVE in read-only mailbox.\r\n")).await?;
+            return Ok(());
+        }
         self.sync_selected().await?;
         let mut parts = args.splitn(2, ' ');
         let seq_raw = parts.next().unwrap_or("");
@@ -893,14 +1128,35 @@ impl ImapSession {
         };
         let mb = self.state.db.ensure_mailbox_and_folders(&mailbox)?;
         let msgs = self.messages.clone();
+        let mut src_uids: Vec<String> = Vec::new();
+        let mut dst_uids: Vec<String> = Vec::new();
+        let mut moved_ids: Vec<Uuid> = Vec::new();
         for (i, m) in msgs.iter().enumerate() {
             let key = if uid_mode { m.imap_uid } else { i as i64 + 1 };
             if set.contains(key) {
-                let _ = self.state.db.copy_message_to_folder(m.id, mb.id, target_folder.id)?;
+                if let Some(new_id) = self.state.db.copy_message_to_folder(m.id, mb.id, target_folder.id)? {
+                    let new_uid = self.state.db.message_by_id(new_id)?.map(|n| n.imap_uid).unwrap_or(0);
+                    src_uids.push(m.imap_uid.to_string());
+                    dst_uids.push(new_uid.to_string());
+                    moved_ids.push(m.id);
+                }
             }
         }
-        self.state.notify("messageschanged", vec![json!(mailbox)]);
-        self.write(&format!("{tag} OK COPY completed.\r\n")).await?;
+        if !src_uids.is_empty() {
+            self.write(&format!("* OK [COPYUID {} {} {}] Moved/Copied UIDs.\r\n", Self::uidvalidity(&target), src_uids.join(","), dst_uids.join(","))).await?;
+        }
+        if moving && !moved_ids.is_empty() {
+            let mut positions: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| moved_ids.contains(&m.id)).map(|(i, _)| i).collect();
+            for id in &moved_ids { let _ = self.state.db.delete_message(*id); }
+            for pos in positions.drain(..).rev() {
+                self.write(&format!("* {} EXPUNGE\r\n", pos + 1)).await?;
+                if pos < self.messages.len() { self.messages.remove(pos); }
+            }
+            self.state.notify("messageschanged", vec![json!(mailbox)]);
+        } else if !moved_ids.is_empty() {
+            self.state.notify("messageschanged", vec![json!(mailbox)]);
+        }
+        self.write(&format!("{tag} OK {} completed.\r\n", if moving { "MOVE" } else { "COPY" })).await?;
         Ok(())
     }
 
@@ -932,18 +1188,29 @@ impl ImapSession {
         msg.to = to;
         msg.subject = Some(subject);
         msg.is_unread = !flags.iter().any(|f| f.eq_ignore_ascii_case("Seen"));
+        msg.flags = flags.to_vec();
         msg.analysis_status = Some("pending".into());
         let inserted = self.state.db.insert_message(msg, self.opts.number_of_messages_to_keep)?;
         self.state.notify("messageschanged", vec![json!(mailbox)]);
         self.state.analysis_queue.enqueue(inserted.id, false);
-        self.write(&format!("{tag} OK APPEND completed\r\n")).await?;
+        self.write(&format!("{tag} OK [APPENDUID {} {}] APPEND completed\r\n", Self::uidvalidity(&folder), inserted.imap_uid)).await?;
         Ok(())
     }
 }
 
-async fn handle_connection(stream: TcpStream, _peer: std::net::SocketAddr, opts: Arc<ServerOptions>, state: Arc<AppState>) -> Result<()> {
+async fn handle_connection(stream: TcpStream, _peer: std::net::SocketAddr, opts: Arc<ServerOptions>, tls_cfg: Option<Arc<rustls::ServerConfig>>, state: Arc<AppState>) -> Result<()> {
+    let mut io = ImapIo { stream: Some(ImapStream::Plain(stream)), buf: Vec::new() };
+    let mut secure = false;
+    if opts.imap_tls_mode == TlsMode::ImplicitTls {
+        let Some(cfg) = tls_cfg.clone() else { return Ok(()); };
+        let plain = match io.take_stream() { ImapStream::Plain(s) => s, ImapStream::Tls(_) => return Ok(()) };
+        match TlsAcceptor::from(cfg).accept(plain).await {
+            Ok(tls_stream) => { io.set_stream(ImapStream::Tls(Box::new(tls_stream))); secure = true; }
+            Err(_) => return Ok(()),
+        }
+    }
     let mut session = ImapSession {
-        io: ImapIo { stream, buf: Vec::new() },
+        io,
         opts,
         state,
         rejected: false,
@@ -954,10 +1221,11 @@ async fn handle_connection(stream: TcpStream, _peer: std::net::SocketAddr, opts:
         selected_folder: None,
         selected_mailbox: "Default".into(),
         messages: Vec::new(),
-        local_flags: HashMap::new(),
         bad_commands: 0,
         finished: false,
         stalled: false,
+        secure,
+        tls: tls_cfg,
     };
     session.run().await
 }
@@ -1091,12 +1359,12 @@ fn folder_pattern_regex(combined: &str) -> String {
 }
 
 enum AppendCommand {
-    Literal { folder_token: String, flags: Vec<String>, date: Option<DateTime<Utc>>, size: usize },
+    Literal { folder_token: String, flags: Vec<String>, date: Option<DateTime<Utc>>, size: usize, non_sync: bool },
     UntaggedBad(String),
     TaggedBad,
 }
 
-fn parse_literal_marker(text: &str) -> std::result::Result<usize, AppendCommand> {
+fn parse_literal_marker(text: &str) -> std::result::Result<(usize, bool), AppendCommand> {
     let t = text.trim_start();
     if !t.starts_with('{') {
         return Err(AppendCommand::UntaggedBad(format!("No parenthesized value '{}' !", t.trim())));
@@ -1106,8 +1374,10 @@ fn parse_literal_marker(text: &str) -> std::result::Result<usize, AppendCommand>
     };
     let inner = &t[1..close];
     if t[close + 1..].trim().is_empty() {
-        match inner.parse::<usize>() {
-            Ok(size) => Ok(size),
+        let (digits, non_sync) = if let Some(stripped) = inner.strip_suffix('+') { (stripped, true) } else { (inner, false) };
+        if digits.is_empty() { return Err(AppendCommand::UntaggedBad(format!("The input string '{}' was not in a correct format.", inner))); }
+        match digits.parse::<usize>() {
+            Ok(size) => Ok((size, non_sync)),
             Err(_) => Err(AppendCommand::UntaggedBad(format!("The input string '{}' was not in a correct format.", inner))),
         }
     } else if inner.chars().all(|c| c.is_ascii_digit()) || inner.is_empty() {
@@ -1138,13 +1408,8 @@ fn parse_append_command(args: &str) -> AppendCommand {
     if rest.starts_with('(') {
         if let Some(end) = rest.find(')') {
             for f in rest[1..end].split_whitespace() {
-                // LumiSoft drops the first character of every flag token
-                // (e.g. "\\Seen" becomes "Seen").
-                if f.len() > 1 {
-                    flags.push(f[1..].to_string());
-                } else if f.len() == 1 {
-                    flags.push(String::new());
-                }
+                let cleaned = f.trim_start_matches('\\').to_string();
+                if !cleaned.is_empty() { flags.push(cleaned); }
             }
             rest = rest[end + 1..].trim_start().to_string();
         }
@@ -1155,7 +1420,7 @@ fn parse_append_command(args: &str) -> AppendCommand {
     // Literal directly (no date specified).
     if rest.starts_with('{') {
         return match parse_literal_marker(&rest) {
-            Ok(size) => AppendCommand::Literal { folder_token, flags, date: None, size },
+            Ok((size, non_sync)) => AppendCommand::Literal { folder_token, flags, date: None, size, non_sync },
             Err(e) => e,
         };
     }
@@ -1183,7 +1448,7 @@ fn parse_append_command(args: &str) -> AppendCommand {
                 return AppendCommand::UntaggedBad("No parenthesized value '' !".into());
             }
             return match parse_literal_marker(after_ltrim) {
-                Ok(size) => AppendCommand::Literal { folder_token, flags, date: rfc, size },
+                Ok((size, non_sync)) => AppendCommand::Literal { folder_token, flags, date: rfc, size, non_sync },
                 Err(e) => e,
             };
         }
@@ -1194,7 +1459,7 @@ fn parse_append_command(args: &str) -> AppendCommand {
         return AppendCommand::UntaggedBad("No parenthesized value '' !".into());
     }
     match parse_literal_marker(after_ltrim) {
-        Ok(size) => AppendCommand::Literal { folder_token, flags, date, size },
+        Ok((size, non_sync)) => AppendCommand::Literal { folder_token, flags, date, size, non_sync },
         Err(e) => e,
     }
 }
@@ -1936,9 +2201,20 @@ enum SearchExpr {
     And(Vec<SearchExpr>),
     Or(Box<SearchExpr>, Box<SearchExpr>),
     Not(Box<SearchExpr>),
-    Unseen, Seen,
-    ContainsFrom(String), ContainsTo(String), ContainsSubject(String), ContainsBody(String),
-    Since(DateTime<Utc>), Younger(i64), Older(i64), Uid(SeqSet),
+    Unseen, Seen, Flag(String), NotFlag(String),
+    New, Old, Recent,
+    ContainsFrom(String), ContainsTo(String), ContainsCc(String), ContainsBcc(String),
+    ContainsSubject(String), ContainsBody(String), ContainsText(String), ContainsHeader(String, String),
+    DateBefore(DateTime<Utc>), DateOn(DateTime<Utc>), DateSince(DateTime<Utc>),
+    SentBefore(DateTime<Utc>), SentOn(DateTime<Utc>), SentSince(DateTime<Utc>),
+    Larger(usize), Smaller(usize),
+    Younger(i64), Older(i64), Uid(SeqSet),
+}
+
+fn message_has_flag(m: &MessageDb, flag: &str) -> bool {
+    if flag.eq_ignore_ascii_case("seen") { return !m.is_unread || m.flags.iter().any(|f| f.eq_ignore_ascii_case("Seen")); }
+    if flag.eq_ignore_ascii_case("recent") { return false; }
+    m.flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
 }
 
 impl SearchExpr {
@@ -1951,16 +2227,52 @@ impl SearchExpr {
             SearchExpr::Not(a) => !a.matches(m),
             SearchExpr::Unseen => m.is_unread,
             SearchExpr::Seen => !m.is_unread,
+            SearchExpr::Flag(f) => message_has_flag(m, f),
+            SearchExpr::NotFlag(f) => !message_has_flag(m, f),
+            SearchExpr::New => m.is_unread && message_has_flag(m, "Recent"),
+            SearchExpr::Old => !message_has_flag(m, "Recent"),
+            SearchExpr::Recent => message_has_flag(m, "Recent"),
             SearchExpr::ContainsFrom(s) => m.from.as_deref().unwrap_or("").to_lowercase().contains(&s.to_lowercase()),
             SearchExpr::ContainsTo(s) => m.to.as_deref().unwrap_or("").to_lowercase().contains(&s.to_lowercase()),
+            SearchExpr::ContainsCc(s) => email_header(m, "Cc").to_lowercase().contains(&s.to_lowercase()),
+            SearchExpr::ContainsBcc(s) => email_header(m, "Bcc").to_lowercase().contains(&s.to_lowercase()),
             SearchExpr::ContainsSubject(s) => m.subject.as_deref().unwrap_or("").to_lowercase().contains(&s.to_lowercase()),
-            SearchExpr::ContainsBody(s) => m.body_text.as_deref().unwrap_or("").to_lowercase().contains(&s.to_lowercase()),
-            SearchExpr::Since(d) => m.received_date.date_naive() >= d.date_naive(),
+            SearchExpr::ContainsBody(s) => email_body_text(m).to_lowercase().contains(&s.to_lowercase()),
+            SearchExpr::ContainsText(s) => raw_text(m).to_lowercase().contains(&s.to_lowercase()),
+            SearchExpr::ContainsHeader(field, value) => if value.trim().is_empty() { true } else if field.trim().is_empty() { email_header(m, "Subject").to_lowercase().contains(&value.to_lowercase()) } else { email_header(m, field).to_lowercase().contains(&value.to_lowercase()) },
+            SearchExpr::DateBefore(d) => m.received_date.date_naive() < d.date_naive(),
+            SearchExpr::DateOn(d) => m.received_date.date_naive() == d.date_naive(),
+            SearchExpr::DateSince(d) => m.received_date.date_naive() >= d.date_naive(),
+            SearchExpr::SentBefore(d) => sent_date(m).date_naive() < d.date_naive(),
+            SearchExpr::SentOn(d) => sent_date(m).date_naive() == d.date_naive(),
+            SearchExpr::SentSince(d) => sent_date(m).date_naive() >= d.date_naive(),
+            SearchExpr::Larger(n) => m.data.len() > *n,
+            SearchExpr::Smaller(n) => m.data.len() < *n,
             SearchExpr::Younger(sec) => m.received_date >= Utc::now() - chrono::Duration::seconds(*sec),
             SearchExpr::Older(sec) => m.received_date < Utc::now() - chrono::Duration::seconds(*sec),
             SearchExpr::Uid(set) => set.contains(m.imap_uid),
         }
     }
+}
+
+fn email_header(m: &MessageDb, field: &str) -> String {
+    if let Ok(parsed) = mailparse::parse_mail(&m.data) {
+        for h in &parsed.headers {
+            if h.get_key().eq_ignore_ascii_case(field) { return h.get_value(); }
+        }
+    }
+    String::new()
+}
+fn email_body_text(m: &MessageDb) -> String {
+    m.body_text.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| raw_text(m))
+}
+fn raw_text(m: &MessageDb) -> String {
+    String::from_utf8_lossy(&m.data).into_owned()
+}
+fn sent_date(m: &MessageDb) -> DateTime<Utc> {
+    let raw = email_header(m, "Date");
+    if raw.trim().is_empty() { return m.received_date; }
+    DateTime::parse_from_rfc2822(raw.trim()).map(|d| d.with_timezone(&Utc)).unwrap_or(m.received_date)
 }
 
 fn parse_search_group(tokens: &[SearchToken], idx: &mut usize, all_msgs: &[MessageDb]) -> std::result::Result<SearchExpr, SearchError> {
@@ -2001,7 +2313,7 @@ fn parse_search_key(tokens: &[SearchToken], idx: &mut usize, all_msgs: &[Message
         "HEADER" => {
             let field = next_string(tokens, idx)?;
             let value = next_string(tokens, idx)?;
-            if value.trim().is_empty() { Ok(SearchExpr::All) } else { let _ = field; Ok(SearchExpr::ContainsBody(value)) }
+            if value.trim().is_empty() { Ok(SearchExpr::All) } else { Ok(SearchExpr::ContainsHeader(field, value)) }
         }
         "NOT" => {
             if *idx < tokens.len() && tokens[*idx].lparen {
@@ -2020,8 +2332,15 @@ fn parse_search_key(tokens: &[SearchToken], idx: &mut usize, all_msgs: &[Message
         "SINCE" | "BEFORE" | "ON" | "SENTBEFORE" | "SENTON" | "SENTSINCE" => {
             let s = next_string(tokens, idx)?;
             let d = parse_imap_date(&s).map_err(|_| SearchError::BadArgs)?;
-            if key == "SINCE" { Ok(SearchExpr::Since(d)) }
-            else { Err(SearchError::Unsupported(unsupported_criteria(&format!("{key} {}", format_imap_date(&d))))) }
+            let dt = d;
+            match key.as_str() {
+                "SINCE" => Ok(SearchExpr::DateSince(dt)),
+                "BEFORE" => Ok(SearchExpr::DateBefore(dt)),
+                "ON" => Ok(SearchExpr::DateOn(dt)),
+                "SENTSINCE" => Ok(SearchExpr::SentSince(dt)),
+                "SENTBEFORE" => Ok(SearchExpr::SentBefore(dt)),
+                _ => Ok(SearchExpr::SentOn(dt)),
+            }
         }
         "YOUNGER" => { let s = next_string(tokens, idx)?; let n: i64 = s.parse().map_err(|_| SearchError::BadArgs)?; Ok(SearchExpr::Younger(n)) }
         "OLDER" => { let s = next_string(tokens, idx)?; let n: i64 = s.parse().map_err(|_| SearchError::BadArgs)?; Ok(SearchExpr::Older(n)) }
@@ -2031,23 +2350,25 @@ fn parse_search_key(tokens: &[SearchToken], idx: &mut usize, all_msgs: &[Message
             let set = SeqSet::parse(&s, max).map_err(|_| SearchError::BadArgs)?;
             Ok(SearchExpr::Uid(set))
         }
-        "DRAFT" | "FLAGGED" | "DELETED" => Ok(SearchExpr::None),
-        "BCC" | "CC" | "BODY" | "TEXT" => {
-            let s = next_string(tokens, idx)?;
-            Err(SearchError::Unsupported(unsupported_criteria(&format!("{key} {}", quote_string(&s)))))
-        }
-        "KEYWORD" | "UNKEYWORD" => {
-            let s = next_string(tokens, idx)?;
-            Err(SearchError::Unsupported(unsupported_criteria(&format!("{key} {s}"))))
-        }
-        "LARGER" | "SMALLER" => {
-            let s = next_string(tokens, idx)?;
-            let n: i64 = s.parse().map_err(|_| SearchError::BadArgs)?;
-            Err(SearchError::Unsupported(unsupported_criteria(&format!("{key} {n}"))))
-        }
-        "ANSWERED" | "UNANSWERED" | "UNDELETED" | "UNDRAFT" | "UNFLAGGED" | "NEW" | "OLD" | "RECENT" => {
-            Err(SearchError::Unsupported(unsupported_criteria(&key)))
-        }
+        "ANSWERED" => Ok(SearchExpr::Flag("Answered".into())),
+        "UNANSWERED" => Ok(SearchExpr::NotFlag("Answered".into())),
+        "FLAGGED" => Ok(SearchExpr::Flag("Flagged".into())),
+        "UNFLAGGED" => Ok(SearchExpr::NotFlag("Flagged".into())),
+        "DELETED" => Ok(SearchExpr::Flag("Deleted".into())),
+        "UNDELETED" => Ok(SearchExpr::NotFlag("Deleted".into())),
+        "DRAFT" => Ok(SearchExpr::Flag("Draft".into())),
+        "UNDRAFT" => Ok(SearchExpr::NotFlag("Draft".into())),
+        "NEW" => Ok(SearchExpr::New),
+        "OLD" => Ok(SearchExpr::Old),
+        "RECENT" => Ok(SearchExpr::Recent),
+        "BCC" => Ok(SearchExpr::ContainsBcc(next_string(tokens, idx)?)),
+        "CC" => Ok(SearchExpr::ContainsCc(next_string(tokens, idx)?)),
+        "BODY" => Ok(SearchExpr::ContainsBody(next_string(tokens, idx)?)),
+        "TEXT" => Ok(SearchExpr::ContainsText(next_string(tokens, idx)?)),
+        "KEYWORD" => Ok(SearchExpr::Flag(next_string(tokens, idx)?)),
+        "UNKEYWORD" => Ok(SearchExpr::NotFlag(next_string(tokens, idx)?)),
+        "LARGER" => { let s = next_string(tokens, idx)?; let n: usize = s.parse().map_err(|_| SearchError::BadArgs)?; Ok(SearchExpr::Larger(n)) }
+        "SMALLER" => { let s = next_string(tokens, idx)?; let n: usize = s.parse().map_err(|_| SearchError::BadArgs)?; Ok(SearchExpr::Smaller(n)) }
         _ => Err(SearchError::BadArgs),
     }
 }

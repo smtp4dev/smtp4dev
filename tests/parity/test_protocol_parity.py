@@ -366,7 +366,6 @@ def run_smtp_pop3():
             "UIDL 99",
             "RETR 1",
             "RETR 2",
-            "TOP 1 1",
             "NOOP",
             "RSET",
             "DELE 2",
@@ -378,7 +377,35 @@ def run_smtp_pop3():
         ]
         a = session(ref_ports["pop3"], pop3_steps, wait=0.8)
         b = session(rust_ports["pop3"], pop3_steps, wait=0.8)
-        compare("POP3 successful CAPA/USER/PASS/STAT/LIST/UIDL/RETR/TOP/NOOP/RSET/DELE/QUIT flow", a, b)
+        compare("POP3 successful CAPA/USER/PASS/STAT/LIST/UIDL/RETR/NOOP/RSET/DELE/QUIT flow", a, b)
+
+        # Intentional deviation from 3.21.0: the reference advertises TOP in CAPA
+        # but returns -ERR Unknown command; Rust implements TOP.
+        rust_top = session(rust_ports["pop3"], [
+            "USER alice@example.com", "PASS secret", "TOP 1 0", "TOP 1 7", "TOP 1 8",
+            "TOP 0 0", "TOP 999 0", "TOP", "TOP 1 abc", "TOP 1 1 extra", "QUIT",
+        ], wait=0.8)
+        top0, top7, top8 = rust_top[3], rust_top[4], rust_top[5]
+        check(
+            "Rust POP3 TOP 1 0 returns headers only",
+            top0.startswith("+OK") and "Subject: Protocol parity message one" in top0 and "--proto-boundary" not in top0,
+            repr(top0[:300]),
+        )
+        check(
+            "Rust POP3 TOP returns headers plus requested body lines with dot-stuffing",
+            top7.startswith("+OK") and "Hello protocol parity plain body." in top7
+            and top8.startswith("+OK") and "\r\n...leading dot line\r\n" in top8,
+            f"top7={top7[-250:]!r} top8={top8[-300:]!r}",
+        )
+        check(
+            "Rust POP3 TOP validates message id, line count and arguments",
+            rust_top[6].startswith("-ERR No such message")
+            and rust_top[7].startswith("-ERR No such message")
+            and rust_top[8].startswith("-ERR Invalid arguments")
+            and rust_top[9].startswith("-ERR Invalid line count")
+            and rust_top[10].startswith("-ERR Invalid arguments"),
+            repr(rust_top[6:11]),
+        )
 
         # After DELE the message is deleted immediately in both implementations.
         for base, label in ((pair.ref_url, "ref"), (pair.rust_url, "rust")):

@@ -87,6 +87,7 @@ pub(crate) const FIELDS: &[SettingsField] = &[
     SettingsField { key: "commandValidationExpression", label: "Command validation expression", kind: FieldKind::NullableText, category: "smtp" },
     // IMAP
     SettingsField { key: "imapPort", label: "Port Number (0=auto assign)", kind: FieldKind::NullableNumber, category: "imap" },
+    SettingsField { key: "imapTlsMode", label: "TLS mode", kind: FieldKind::Select(TLS_MODES), category: "imap" },
     // POP3
     SettingsField { key: "pop3Port", label: "Port Number (0=auto assign)", kind: FieldKind::NullableNumber, category: "pop3" },
     SettingsField { key: "pop3TlsMode", label: "TLS mode", kind: FieldKind::Select(TLS_MODES), category: "pop3" },

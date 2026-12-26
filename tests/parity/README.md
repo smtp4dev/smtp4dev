@@ -2,6 +2,12 @@
 
 The source-of-truth is the upstream `3.21.0` release tag at commit `53b660a27c80de2d8d11bd755a566eec1fd5a41e`. That tag includes the merged PR-stage features #2199 (Harper grammar), #2200 (Rspamd scoring) and #2201 (unified background analysis). The parity scripts default to the official Windows x64 release extracted under `%TEMP%\smtp4dev-3.21.0-release`; this package includes the Harper and Rspamd WASI assets needed for analysis parity. Do not silently substitute the older `3.20.1` PR-branch binary.
 
+Intentional Rust improvements over 3.21.0 (deliberate non-parity fixes):
+- SMTP: early `SIZE` rejection, `PIPELINING`, `CHUNKING`/`BDAT`, `DSN` parameters, `ENHANCEDSTATUSCODES`, `SCRAM-SHA-256`/`SCRAM-SHA-1`/`ANONYMOUS` auth, and `VRFY`/`EXPN`/`HELP`.
+- IMAP: `ImapTlsMode` (`None`/`StartTls`/`ImplicitTls`) TLS support, live `IDLE` mailbox/flag updates, persistent message flags, deferred `\Deleted` with working `EXPUNGE`, full `SEARCH` criteria coverage, default special-use folders (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`), `MOVE`/`UID MOVE`, `UIDPLUS` (`COPYUID`/`APPENDUID`/`UID EXPUNGE`), `LITERAL+`, `AUTHENTICATE PLAIN`/`XOAUTH2`/`OAUTHBEARER`, and working `NAMESPACE`/`GETQUOTA`/`GETQUOTAROOT`.
+- POP3: `TOP`, deferred `DELE` committed on `QUIT`, working `RSET`, `APOP`, SASL `AUTH PLAIN`/`XOAUTH2`, and `SASL`/`PIPELINING`/`IMPLEMENTATION`/`EXPIRE NEVER` capabilities.
+- API: invalid `/api/Messages` `sortColumn` values return `400 Bad Request` with the valid columns instead of the reference's `500`.
+
 ```powershell
 $zip = Join-Path $env:TEMP "Rnwood.Smtp4dev-win-x64-3.21.0.zip"
 Invoke-WebRequest "https://github.com/smtp4dev/smtp4dev/releases/download/3.21.0/Rnwood.Smtp4dev-win-x64-3.21.0.zip" -OutFile $zip
@@ -41,7 +47,7 @@ python tests/parity/test_api_parity.py
 python tests/parity/test_api_operations_parity.py
 ```
 
-Starts an isolated pair (including local SMTP capture relay servers) and compares `/api/Messages/new` paging/ETag/last-seen behavior, list search/sort/paging metadata, message-detail part trees and every part `/content` (inline and download), `/source` and `/raw` response including headers, Content-Disposition formatting, charset/session decoding and .NET `MemoryStream.GetBuffer()` capacity padding; mark-read/mark-all-read state; EML `PUT` import and empty/invalid media errors; analysis queue POST; send/reply/relay SMTP wire headers and envelope recipients; session detail (including `errorType: "None"`), log, delete and delete-all; ServerLog filtering/clear; message delete/delete-all; and locked `/api/Server` property rejection. A successful reference `/api/Server` update is intentionally not exercised with `--baseappdatapath` because the 3.21.0 reference helper writes that update to the real `%APPDATA%\smtp4dev\appsettings.json` instead of the isolated data path.
+Starts an isolated pair (including local SMTP capture relay servers) and compares `/api/Messages/new` paging/ETag/last-seen behavior, list search/sort/paging metadata (plus Rust's `400` response for an invalid `sortColumn`), message-detail part trees and every part `/content` (inline and download), `/source` and `/raw` response including headers, Content-Disposition formatting, charset/session decoding and .NET `MemoryStream.GetBuffer()` capacity padding; mark-read/mark-all-read state; EML `PUT` import and empty/invalid media errors; analysis queue POST; send/reply/relay SMTP wire headers and envelope recipients; session detail (including `errorType: "None"`), log, delete and delete-all; ServerLog filtering/clear; message delete/delete-all; and locked `/api/Server` property rejection. A successful reference `/api/Server` update is intentionally not exercised with `--baseappdatapath` because the 3.21.0 reference helper writes that update to the real `%APPDATA%\smtp4dev\appsettings.json` instead of the isolated data path.
 
 ## OAuth2 / XOAUTH2 parity (`test_oauth2_parity.py`)
 
@@ -119,7 +125,7 @@ The unit tests verify reference sanitisation rules, raw/sanitised serialisation,
 python tests/parity/test_protocol_parity.py
 ```
 
-Compares successful protocol flows against the reference with exact transcripts (normalizing only IMAP completion timings, UIDs, internal dates and POP3 UID values): multipart/related and 8BITMIME SMTP deliveries, raw stored bodies and summary fields; POP3 CAPA/USER/PASS/STAT/LIST/UIDL/RETR/TOP/NOOP/RSET/DELE/QUIT and immediate deletion; IMAP LOGIN/LIST/LSUB/STATUS/SELECT/FETCH (envelope, body structure, header/body sections, UID), SEARCH, STORE/EXPUNGE flag semantics, COPY, APPEND, CREATE/RENAME/DELETE/SUBSCRIBE, CLOSE/EXAMINE and final folder/read-state checks through the REST API; and SMTP mailbox routing for recipient/header/source filters.
+Compares successful protocol flows against the reference with exact transcripts (normalizing only IMAP completion timings, UIDs, internal dates and POP3 UID values): multipart/related and 8BITMIME SMTP deliveries, raw stored bodies and summary fields; POP3 CAPA/USER/PASS/STAT/LIST/UIDL/RETR/NOOP/RSET/DELE/QUIT and immediate deletion (plus Rust-specific `TOP` checks for the intentional deviation above); IMAP LOGIN/LIST/LSUB/STATUS/SELECT/FETCH (envelope, body structure, header/body sections, UID), SEARCH, STORE/EXPUNGE flag semantics, COPY, APPEND, CREATE/RENAME/DELETE/SUBSCRIBE, CLOSE/EXAMINE and final folder/read-state checks through the REST API; and SMTP mailbox routing for recipient/header/source filters.
 
 ## SMTP/IMAP/POP3 failure-path parity (`test_protocol_failures.py`)
 
@@ -131,7 +137,7 @@ Starts both binaries in three scenarios (default, `--authenticationrequired --sm
 
 - SMTP: unknown/malformed/sequence errors, RCPT syntax, `MAIL FROM` `SIZE`/`BODY`/`SMTPUTF8`/`AUTH`/unknown parameter handling (the reference advertises `SIZE` but ignores its value), STARTTLS when TLS mode is None, bad-command close after 10, DATA delivery and max-message-size `552` + close.
 - IMAP: unauthenticated commands and login argument errors, SEARCH (empty, `ALL`, `CHARSET`, bad charset `BADCHARSET`, `SEEN`/`UNSEEN`/`FROM`/`SUBJECT`/`HEADER ""`), FETCH data items (`BODY[HEADER.FIELDS (...)]`, `BODY.PEEK`, `BODY[]`, `BODY[1]`, `BODY[1.MIME]`, `RFC822*`, invalid item/sequence-set wording), STORE add/remove/replace flags and response shapes, COPY/SELECT/CLOSE/EXPUNGE errors, QUOTA/NAMESPACE/ACL commands, 18 APPEND variants including parse-validation wording, TRYCREATE early error, literal completion and LumiSoft stalled-connection behaviour after APPEND/STARTTLS failure, and the 31-bad-command limit.
-- POP3: pre-auth errors, seeded `LIST`/`UIDL`/`RETR`/`TOP`/`DELE`/`RSET`/`STAT` flow, missing-argument and extra-token cases, unknown commands.
+- POP3: pre-auth errors, seeded `LIST`/`UIDL`/`RETR`/`DELE`/`RSET`/`STAT` flow, missing-argument and extra-token cases, unknown commands, plus Rust-specific `TOP` validation/body checks for the intentional deviation above.
 - Authentication-required scenarios: SMTP AUTH PLAIN/LOGIN/CRAM-MD5/XOAUTH2 malformed/wrong/cancel/success paths + authenticated DATA delivery, IMAP LOGIN failures/success, POP3 USER/PASS failures/success.
 
 ## Expression editor and validation (`smtp4dev-expr-help`, `smtp4dev-core` unit tests)

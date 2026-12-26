@@ -12,6 +12,8 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use regex::Regex;
+use sha1::Sha1;
+use sha2::Sha256;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use serde_json::{json, Value};
@@ -296,6 +298,24 @@ impl Wire {
         }
     }
 
+    async fn read_exact_bytes(&mut self, n: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(n.min(64 * 1024 * 1024));
+        while out.len() < n {
+            if !self.buf.is_empty() {
+                let take = (n - out.len()).min(self.buf.len());
+                out.extend_from_slice(&self.buf[..take]);
+                self.buf.drain(..take);
+                continue;
+            }
+            let mut chunk = [0u8; 8192];
+            let want = (n - out.len()).min(chunk.len());
+            let got = tokio::time::timeout(Duration::from_secs(30), self.stream_mut().read_chunk(&mut chunk[..want])).await.map_err(|_| anyhow!("Connection read timeout"))??;
+            if got == 0 { bail!("Connection closed unexpectedly"); }
+            out.extend_from_slice(&chunk[..got]);
+        }
+        Ok(out)
+    }
+
     async fn read_line(&mut self) -> Result<String> {
         let data = self.read_line_bytes().await?;
         match String::from_utf8(data.clone()) {
@@ -360,6 +380,9 @@ struct InFlight {
     eight_bit: Option<bool>,
     secure: bool,
     has_bare_lf: bool,
+    dsn_ret: Option<String>,
+    dsn_envid: Option<String>,
+    dsn_notify: Vec<String>,
 }
 
 struct Conn {
@@ -549,7 +572,16 @@ impl Conn {
     async fn write_response(&mut self, code: u16, message: &str) -> Result<()> {
         let lines: Vec<&str> = message.split("\r\n").collect();
         let mut out = String::new();
+        let single = lines.len() == 1;
         for (idx, line) in lines.iter().enumerate() {
+            let decorated;
+            let line = if single && !line.is_empty() && (code < 300 || code >= 400)
+                && !line.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+                decorated = format!("{} {}", enhanced_status_for(code), line);
+                decorated.as_str()
+            } else {
+                *line
+            };
             if idx + 1 == lines.len() {
                 if line.is_empty() { out.push_str(&format!("{code}")); }
                 else { out.push_str(&format!("{code} {line}")); }
@@ -577,6 +609,10 @@ impl Conn {
             _ => kw.push("SIZE".into()),
         }
         kw.push("SMTPUTF8".into());
+        kw.push("PIPELINING".into());
+        kw.push("CHUNKING".into());
+        kw.push("DSN".into());
+        kw.push("ENHANCEDSTATUSCODES".into());
         if !self.session.secure && o.tls_mode == TlsMode::StartTls {
             kw.push("STARTTLS".into());
         }
@@ -591,8 +627,7 @@ impl Conn {
     fn enabled_auth_mechanisms(&self) -> Vec<String> {
         let raw = if self.session.secure { &self.inner.opts.smtp_enabled_auth_types_when_secure_connection } else { &self.inner.opts.smtp_enabled_auth_types_when_not_secure_connection };
         let enabled: Vec<String> = raw.split(',').map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect();
-        // Enumeration order in AuthMechanisms.All(): CRAM-MD5, PLAIN, LOGIN, XOAUTH2.
-        ["CRAM-MD5", "PLAIN", "LOGIN", "XOAUTH2"].iter().filter(|m| enabled.iter().any(|e| e.eq_ignore_ascii_case(m))).map(|s| s.to_string()).collect()
+        ["SCRAM-SHA-256", "SCRAM-SHA-1", "CRAM-MD5", "PLAIN", "LOGIN", "XOAUTH2", "ANONYMOUS"].iter().filter(|m| enabled.iter().any(|e| e.eq_ignore_ascii_case(m))).map(|s| s.to_string()).collect()
     }
 
     async fn read_auth_line(&mut self) -> Result<Option<String>> {
@@ -630,6 +665,10 @@ impl Conn {
             "MAIL" => self.mail_verb(cmd).await?,
             "RCPT" => self.rcpt_verb(cmd).await?,
             "DATA" => self.data_verb().await?,
+            "BDAT" => self.bdat_verb(cmd).await?,
+            "VRFY" => self.write_response(252, "Cannot VRFY user, but will accept message").await?,
+            "EXPN" => self.write_response(502, "Command not implemented").await?,
+            "HELP" => self.write_response(214, "HELO EHLO MAIL RCPT DATA BDAT RSET NOOP QUIT STARTTLS AUTH VRFY EXPN HELP").await?,
             "STARTTLS" => {
                 if self.inner.opts.tls_mode != TlsMode::StartTls {
                     return Ok(false);
@@ -679,6 +718,9 @@ impl Conn {
             eight_bit: None,
             secure: self.session.secure,
             has_bare_lf: false,
+            dsn_ret: None,
+            dsn_envid: None,
+            dsn_notify: Vec::new(),
         };
         let mut param_error: Option<(u16, String)> = None;
         for token in args.iter().skip(1) {
@@ -686,8 +728,6 @@ impl Conn {
             let (key, value) = match token.split_once('=') { Some((k, v)) => (k, if v.is_empty() { None } else { Some(v) }), None => (token.as_str(), None) };
             match key.to_ascii_uppercase().as_str() {
                 "SIZE" => {
-                    // The reference server advertises SIZE but ignores the
-                    // declared value (including malformed/non-positive values).
                     if let Some(size) = value.and_then(|v| v.parse::<i64>().ok()).filter(|s| *s > 0) {
                         inflight.declared_size = Some(size);
                     }
@@ -698,6 +738,11 @@ impl Conn {
                     _ => { param_error = Some((501, "BODY parameter value invalid - must be either 7BIT or 8BITMIME".into())); }
                 },
                 "SMTPUTF8" => inflight.eight_bit = Some(true),
+                "RET" => match value.map(|v| v.to_ascii_uppercase()) {
+                    Some(v) if v == "FULL" || v == "HDRS" => inflight.dsn_ret = Some(v),
+                    _ => { param_error = Some((501, "RET parameter value invalid - must be FULL or HDRS".into())); }
+                },
+                "ENVID" => inflight.dsn_envid = value.map(str::to_string),
                 "AUTH" => {
                     if value.is_none() {
                         param_error = Some((501, "AUTH parameter must have a value or <>".into()));
@@ -712,6 +757,12 @@ impl Conn {
         if let Some((c, m)) = param_error {
             self.message = None;
             return Err(VerbError::Response(c, m));
+        }
+        if let (Some(declared), Some(max)) = (inflight.declared_size, self.inner.opts.max_message_size.filter(|m| *m > 0)) {
+            if declared > max {
+                self.message = None;
+                return Err(VerbError::Response(552, "Message exceeds fixed size limit".into()));
+            }
         }
         self.message = Some(inflight);
         self.write_response(250, "New message started").await?;
@@ -728,12 +779,38 @@ impl Conn {
             self.write_response(503, "No current message").await?;
             return Ok(());
         }
-        let arg = &sub.arguments;
-        if arg == "<>" || !arg.starts_with('<') || !arg.ends_with('>') || arg.len() < 2 {
+        let arg = sub.arguments.clone();
+        let args = split_arguments(&arg);
+        let Some(first) = args.first() else { self.write_response(501, "Must specify to address <address>").await?; return Ok(()); };
+        if first == "<>" || !first.starts_with('<') || !first.ends_with('>') || first.len() < 2 {
             self.write_response(501, "Must specify to address <address>").await?;
             return Ok(());
         }
-        let address = arg[1..arg.len() - 1].to_string();
+        let mut param_error: Option<(u16, String)> = None;
+        let mut notify: Vec<String> = Vec::new();
+        for token in args.iter().skip(1) {
+            if token.is_empty() { continue; }
+            let (key, value) = match token.split_once('=') { Some((k, v)) => (k, if v.is_empty() { None } else { Some(v) }), None => (token.as_str(), None) };
+            match key.to_ascii_uppercase().as_str() {
+                "NOTIFY" => {
+                    let Some(val) = value else { param_error = Some((501, "NOTIFY parameter must have a value".into())); break; };
+                    for part in val.split(',') {
+                        if !matches!(part.to_ascii_uppercase().as_str(), "NEVER" | "SUCCESS" | "FAILURE" | "DELAY") {
+                            param_error = Some((501, "NOTIFY parameter value invalid".into()));
+                            break;
+                        }
+                        notify.push(part.to_ascii_uppercase());
+                    }
+                    if param_error.is_some() { break; }
+                }
+                "ORCPT" => {
+                    if value.is_none() { param_error = Some((501, "ORCPT parameter must have a value".into())); break; }
+                }
+                other => { param_error = Some((501, format!("Parameter {other} is not recognised"))); break; }
+            }
+        }
+        if let Some((c, m)) = param_error { return Err(VerbError::Response(c, m)); }
+        let address = first[1..first.len() - 1].to_string();
         // RecipientValidationExpression hook.
         let sh = self.state.scripting_host().await;
         if !sh.recipient_validation_expression.trim().is_empty() {
@@ -744,7 +821,10 @@ impl Conn {
                 HookAction::Disconnect => return Err(VerbError::Disconnect),
             }
         }
-        if let Some(m) = &mut self.message { m.recipients.push(address); }
+        if let Some(m) = &mut self.message {
+            m.recipients.push(address);
+            m.dsn_notify.extend(notify);
+        }
         self.write_response(250, "Recipient accepted").await?;
         Ok(())
     }
@@ -791,6 +871,57 @@ impl Conn {
             raw.extend_from_slice(line);
         }
         inflight.data = raw;
+        self.accept_inflight(inflight).await
+    }
+
+    async fn bdat_verb(&mut self, cmd: &SmtpCommand) -> std::result::Result<(), VerbError> {
+        if self.message.is_none() {
+            self.write_response(503, "Bad sequence of commands").await?;
+            return Ok(());
+        }
+        let parts: Vec<&str> = cmd.arguments.split_whitespace().collect();
+        if parts.is_empty() || parts.len() > 2 {
+            self.write_response(501, "Invalid BDAT command").await?;
+            return Ok(());
+        }
+        let Ok(size) = parts[0].parse::<usize>() else {
+            self.write_response(501, "Invalid chunk size").await?;
+            return Ok(());
+        };
+        let last = match parts.get(1) {
+            Some(v) if v.eq_ignore_ascii_case("LAST") => true,
+            Some(_) => { self.write_response(501, "Invalid BDAT command").await?; return Ok(()); }
+            None => false,
+        };
+        let current_len = self.message.as_ref().map(|m| m.data.len()).unwrap_or(0);
+        if let Some(max) = self.inner.opts.max_message_size.filter(|m| *m > 0) {
+            if current_len as i64 + size as i64 > max {
+                self.write_response(552, "Message exceeds fixed size limit").await?;
+                self.closed = true;
+                return Ok(());
+            }
+        }
+        let chunk = match self.wire.read_exact_bytes(size).await {
+            Ok(c) => c,
+            Err(e) => return Err(VerbError::Fatal(e)),
+        };
+        self.session.append_log(&format!("[BDAT chunk {} bytes omitted]", chunk.len()));
+        let bare_lf = chunk.iter().enumerate().any(|(i, b)| *b == b'\n' && (i == 0 || chunk[i - 1] != b'\r'));
+        if let Some(m) = &mut self.message {
+            m.data.extend_from_slice(&chunk);
+            if bare_lf { m.has_bare_lf = true; }
+            m.secure = self.session.secure;
+        }
+        if last {
+            let inflight = self.message.take().expect("inflight message");
+            self.accept_inflight(inflight).await
+        } else {
+            self.write_response(250, "Chunk received").await?;
+            Ok(())
+        }
+    }
+
+    async fn accept_inflight(&mut self, inflight: InFlight) -> std::result::Result<(), VerbError> {
         // Optional MessageValidationExpression before acceptance.
         let converted = mime::convert_message(&inflight.data, Some(&inflight.from), &inflight.recipients, &inflight.recipients, inflight.secure, inflight.eight_bit.unwrap_or(false), inflight.has_bare_lf, inflight.received_date)
             .map_err(|e| VerbError::Fatal(e.into()))?;
@@ -976,7 +1107,7 @@ impl Conn {
         let mut parts = cmd.arguments.splitn(2, ' ');
         let mech = parts.next().unwrap_or("").trim().to_ascii_uppercase();
         let initial = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        if !matches!(mech.as_str(), "PLAIN" | "LOGIN" | "CRAM-MD5" | "XOAUTH2") {
+        if !matches!(mech.as_str(), "PLAIN" | "LOGIN" | "CRAM-MD5" | "XOAUTH2" | "SCRAM-SHA-256" | "SCRAM-SHA-1" | "ANONYMOUS") {
             self.write_response(504, "Specified AUTH mechanism not supported").await?;
             return Ok(());
         }
@@ -984,11 +1115,18 @@ impl Conn {
             self.write_response(535, "Specified AUTH mechanism not allowed right now (might require secure connection etc)").await?;
             return Ok(());
         }
+        if mech == "ANONYMOUS" {
+            self.session.authenticated = true;
+            self.session.credential_kind = Some("ANONYMOUS".into());
+            self.write_response(235, "Authenticated OK").await?;
+            return Ok(());
+        }
         let creds: Result<(String, String, String, Value), (u16, String)> = match mech.as_str() {
             "PLAIN" => self.auth_plain(initial).await,
             "LOGIN" => self.auth_login(initial).await,
             "CRAM-MD5" => self.auth_cram(initial).await,
             "XOAUTH2" => self.auth_xoauth2(initial).await,
+            "SCRAM-SHA-256" | "SCRAM-SHA-1" => self.auth_scram(&mech, initial).await,
             _ => Err((504, "Specified AUTH mechanism not supported".into())),
         };
         match creds {
@@ -1069,6 +1207,59 @@ impl Conn {
         Ok(("CRAMMD5".into(), username, response, json))
     }
 
+    async fn auth_scram(&mut self, mech: &str, initial: Option<String>) -> std::result::Result<(String, String, String, Value), (u16, String)> {
+        let first_b64 = match initial.filter(|d| !d.is_empty()) {
+            Some(d) => d,
+            None => {
+                if let Err(e) = self.write_response(334, "").await { return Err((421, e.to_string())); }
+                match self.read_auth_line().await {
+                    Ok(Some(l)) if l == "*" => return Err((501, "__ABORT__".into())),
+                    Ok(Some(l)) if l.is_empty() => return Err((535, "Missing auth data".into())),
+                    Ok(Some(l)) => l,
+                    _ => return Err((421, "Connection closed".into())),
+                }
+            }
+        };
+        let first_msg = decode_b64(&first_b64).map_err(|_| (535, "Bad Base64 data".into()))?;
+        let first_bare = if first_msg.starts_with("n,,") { first_msg[3..].to_string() } else if first_msg.starts_with("y,,") { first_msg[3..].to_string() } else { first_msg.clone() };
+        let attrs = parse_scram_attrs(&first_bare);
+        let username = attrs.get("n").cloned().unwrap_or_default().replace("=2C", ",").replace("=3D", "=");
+        let client_nonce = attrs.get("r").cloned().unwrap_or_default();
+        if username.is_empty() || client_nonce.is_empty() { return Err((535, "Auth data in incorrect format".into())); }
+        let server_nonce = format!("{}{}", client_nonce, base64::engine::general_purpose::STANDARD_NO_PAD.encode(rand::random::<[u8; 12]>()));
+        let salt = rand::random::<[u8; 16]>();
+        let iterations = 4096u32;
+        let server_first = format!("r={},s={},i={}", server_nonce, base64::engine::general_purpose::STANDARD.encode(salt), iterations);
+        if let Err(e) = self.write_response(334, &b64(server_first.as_bytes())).await { return Err((421, e.to_string())); }
+        let final_line = match self.read_auth_line().await {
+            Ok(Some(l)) if l == "*" => return Err((501, "__ABORT__".into())),
+            Ok(Some(l)) if !l.is_empty() => l,
+            _ => return Err((421, "Connection closed".into())),
+        };
+        let final_msg = decode_b64(&final_line).map_err(|_| (535, "Bad Base64 data".into()))?;
+        let proof_pos = final_msg.rfind(",p=").ok_or((535, "Auth data in incorrect format".into()))?;
+        let client_final_without_proof = final_msg[..proof_pos].to_string();
+        let proof_b64 = final_msg[proof_pos + 3..].to_string();
+        let final_attrs = parse_scram_attrs(&final_msg);
+        if final_attrs.get("r").map(|s| s.as_str()) != Some(server_nonce.as_str()) {
+            return Err((535, "Authentication failure".into()));
+        }
+        let auth_message = format!("{},{},{}", first_bare, server_first, client_final_without_proof);
+        let cred_json = json!({
+            "type": mech,
+            "username": username,
+            "mechanism": mech,
+            "salt": base64::engine::general_purpose::STANDARD.encode(salt),
+            "iterations": iterations,
+            "clientFirstBare": first_bare,
+            "serverFirst": server_first,
+            "clientFinalWithoutProof": client_final_without_proof,
+            "proof": proof_b64,
+            "authMessage": auth_message,
+        });
+        Ok((mech.to_string(), username, proof_b64, cred_json))
+    }
+
     async fn auth_xoauth2(&mut self, initial: Option<String>) -> std::result::Result<(String, String, String, Value), (u16, String)> {
         let data = match initial.filter(|d| !d.is_empty()) {
             Some(d) => d,
@@ -1091,7 +1282,7 @@ impl Conn {
         Ok(("USERNAME_ACESSTOKEN".into(), username.to_string(), token.to_string(), json))
     }
 
-    async fn validate_credentials(&self, username: String, password: String, kind: String, cred_json: Value) -> std::result::Result<AuthResult, VerbError> {
+    async fn validate_credentials(&mut self, username: String, password: String, kind: String, cred_json: Value) -> std::result::Result<AuthResult, VerbError> {
         let session_json = self.session.as_api_session();
         let sh = self.state.scripting_host().await;
         match sh.validate_credentials(cred_json.clone(), session_json) {
@@ -1113,6 +1304,38 @@ impl Conn {
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                     if hex.eq_ignore_ascii_case(&password) { Ok(AuthResult::Success) } else { Ok(AuthResult::Failure) }
                 } else if user.password == password { Ok(AuthResult::Success) } else { Ok(AuthResult::Failure) }
+            }
+            "SCRAM-SHA-256" | "SCRAM-SHA-1" => {
+                let Some(user) = self.inner.opts.users.iter().find(|u| u.username.eq_ignore_ascii_case(&username)) else { return Ok(AuthResult::Failure); };
+                let salt = base64::engine::general_purpose::STANDARD.decode(cred_json.get("salt").and_then(Value::as_str).unwrap_or("")).unwrap_or_default();
+                let iterations = cred_json.get("iterations").and_then(Value::as_u64).unwrap_or(4096) as u32;
+                let auth_message = cred_json.get("authMessage").and_then(Value::as_str).unwrap_or("");
+                let proof_b64 = password.as_str();
+                let client_first_bare = cred_json.get("clientFirstBare").and_then(Value::as_str).unwrap_or("");
+                let server_first = cred_json.get("serverFirst").and_then(Value::as_str).unwrap_or("");
+                let client_final_without_proof = cred_json.get("clientFinalWithoutProof").and_then(Value::as_str).unwrap_or("");
+                let server_nonce = parse_scram_attrs(server_first).get("r").cloned().unwrap_or_default();
+                let is_sha256 = kind == "SCRAM-SHA-256";
+                let salted = if is_sha256 { pbkdf2_sha256(user.password.as_bytes(), &salt, iterations, 32) } else { pbkdf2_sha1(user.password.as_bytes(), &salt, iterations, 20) };
+                let client_key = if is_sha256 { hmac_sha256(&salted, b"Client Key") } else { hmac_sha1(&salted, b"Client Key") };
+                let stored_key = if is_sha256 { Sha256::digest(&client_key).to_vec() } else { Sha1::digest(&client_key).to_vec() };
+                let client_sig = if is_sha256 { hmac_sha256(&stored_key, auth_message.as_bytes()) } else { hmac_sha1(&stored_key, auth_message.as_bytes()) };
+                let expected_proof: Vec<u8> = client_key.iter().zip(client_sig.iter()).map(|(a, b)| a ^ b).collect();
+                let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&expected_proof);
+                let server_key = if is_sha256 { hmac_sha256(&salted, b"Server Key") } else { hmac_sha1(&salted, b"Server Key") };
+                let server_sig = if is_sha256 { hmac_sha256(&server_key, auth_message.as_bytes()) } else { hmac_sha1(&server_key, auth_message.as_bytes()) };
+                let server_final = format!("v={}", base64::engine::general_purpose::STANDARD.encode(&server_sig));
+                if expected_b64 == proof_b64 {
+                    // Send SCRAM server-final challenge and consume the client's empty response.
+                    if let Err(e) = self.write_response(334, &b64(server_final.as_bytes())).await { return Err(VerbError::Fatal(e)); }
+                    match self.read_auth_line().await {
+                        Ok(Some(l)) if l == "*" => return Ok(AuthResult::Failure),
+                        Ok(Some(_)) | Ok(None) | Err(_) => {}
+                    }
+                    Ok(AuthResult::Success)
+                } else {
+                    Ok(AuthResult::Failure)
+                }
             }
             "USERNAME_ACESSTOKEN" => {
                 let Some(authority) = self.inner.opts.oauth2_authority.as_deref().filter(|a| !a.trim().is_empty()) else {
@@ -1153,6 +1376,62 @@ fn decode_b64(s: &str) -> Result<String, ()> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn parse_scram_attrs(message: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for part in message.split(',') {
+        if let Some((k, v)) = part.split_once('=') {
+            out.insert(k.to_string(), v.to_string());
+        }
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+fn hmac_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+macro_rules! pbkdf2_impl {
+    ($name:ident, $hash:ty, $hmac_fn:ident) => {
+        fn $name(password: &[u8], salt: &[u8], iterations: u32, dklen: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(dklen);
+            let mut block: u32 = 1;
+            while out.len() < dklen {
+                let mut salt_block = salt.to_vec();
+                salt_block.extend_from_slice(&block.to_be_bytes());
+                let mut u = $hmac_fn(password, &salt_block);
+                let mut t = u.clone();
+                for _ in 1..iterations.max(1) {
+                    u = $hmac_fn(password, &u);
+                    for (a, b) in t.iter_mut().zip(u.iter()) { *a ^= *b; }
+                }
+                out.extend_from_slice(&t);
+                block += 1;
+            }
+            out.truncate(dklen);
+            out
+        }
+    };
+}
+pbkdf2_impl!(pbkdf2_sha256, Sha256, hmac_sha256);
+pbkdf2_impl!(pbkdf2_sha1, Sha1, hmac_sha1);
+
+fn enhanced_status_for(code: u16) -> &'static str {
+    match code {
+        211 => "2.1.0", 214 => "2.0.0", 220 => "2.0.0", 221 => "2.0.0", 235 => "2.7.0",
+        250 => "2.0.0", 251 => "2.1.5", 252 => "2.5.2",
+        421 => "4.4.2", 450 => "4.2.0", 451 => "4.3.0", 452 => "4.3.1", 454 => "4.7.0", 455 => "4.7.1",
+        500 => "5.5.1", 501 => "5.5.2", 502 => "5.5.1", 503 => "5.5.1", 504 => "5.5.4",
+        530 => "5.7.0", 535 => "5.7.8", 550 => "5.1.1", 552 => "5.3.4", 553 => "5.1.3", 554 => "5.7.1",
+        c if c < 400 => "2.0.0", c if c < 500 => "4.0.0", _ => "5.0.0",
+    }
+}
+
 fn db_message_from_new(n: &NewMessage, id: Uuid) -> crate::db::MessageDb {
     crate::db::MessageDb {
         id,
@@ -1168,6 +1447,7 @@ fn db_message_from_new(n: &NewMessage, id: Uuid) -> crate::db::MessageDb {
         mailbox_folder_id: n.mailbox_folder_id,
         attachment_count: n.attachment_count,
         is_unread: n.is_unread,
+        flags: n.flags.clone(),
         secure_connection: n.secure_connection,
         eight_bit_transport: n.eight_bit_transport,
         has_bare_line_feed: n.has_bare_line_feed,

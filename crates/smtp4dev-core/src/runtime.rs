@@ -226,8 +226,8 @@ impl AppState {
 
         self.log.info_detailed(
             "Rnwood.Smtp4dev.Server.Smtp4devServer",
-            format!("TLS mode: {} Pop3TlsMode: {}", opts.tls_mode.as_str(), opts.pop3_tls_mode.as_str()),
-            format!("TLS mode: \"{}\" Pop3TlsMode: \"{}\"", opts.tls_mode.as_str(), opts.pop3_tls_mode.as_str()),
+            format!("TLS mode: {} ImapTlsMode: {} Pop3TlsMode: {}", opts.tls_mode.as_str(), opts.imap_tls_mode.as_str(), opts.pop3_tls_mode.as_str()),
+            format!("TLS mode: \"{}\" ImapTlsMode: \"{}\" Pop3TlsMode: \"{}\"", opts.tls_mode.as_str(), opts.imap_tls_mode.as_str(), opts.pop3_tls_mode.as_str()),
         );
 
         // SMTP
@@ -279,8 +279,8 @@ impl AppState {
                     for addr in advertised_addrs(&opts) {
                         self.log.info_detailed(
                             "Rnwood.Smtp4dev.Server.ImapServer",
-                            format!("IMAP Server is listening on port {} (\"{addr}\")", server.port),
-                            format!("IMAP Server is listening on port {} ({addr})", server.port),
+                            format!("IMAP Server is listening on port {} (\"{addr}\") with TLS mode {}", server.port, opts.imap_tls_mode.as_str()),
+                            format!("IMAP Server is listening on port {} ({addr}) with TLS mode {}", server.port, opts.imap_tls_mode.as_str()),
                         );
                     }
                     let state = self.clone();

@@ -394,17 +394,46 @@ def run_default():
         # POP3 default flows.
         pop_flow = [
             "USER alice", "PASS secret", "STAT", "LIST", "UIDL", "LIST 1", "UIDL 1", "RETR 1",
-            "TOP 1 5", "TOP 1 0", "TOP 0 0", "TOP 999 0", "RETR 2", "UIDL 2", "LIST 2", "DELE 1",
+            "RETR 2", "UIDL 2", "LIST 2", "DELE 1",
             "STAT", "LIST", "UIDL", "RETR 1", "DELE 2", "RSET", "STAT", "LIST", "RETR 1", "NOOP", "QUIT",
         ]
         a, b = pair.both_proto("pop3", pop_flow, 0.35)
-        compare("POP3 seeded LIST/UIDL/RETR/TOP/DELE/RSET flow", a, b)
+        compare("POP3 seeded LIST/UIDL/RETR/DELE/RSET flow", a, b)
         pop_errors = [
-            "USER", "PASS x", "STAT", "LIST", "UIDL", "RETR 1", "DELE 1", "NOOP", "RSET", "TOP 1 0",
+            "USER", "PASS x", "STAT", "LIST", "UIDL", "RETR 1", "DELE 1", "NOOP", "RSET",
             "CAPA", "STLS", "BOGUS", "QUIT",
         ]
         a, b = pair.both_proto("pop3", pop_errors, 0.35)
         compare("POP3 pre-auth and unknown command errors", a, b)
+        # Intentional deviation from 3.21.0: Rust implements POP3 TOP (reference
+        # advertises TOP in CAPA but returns -ERR Unknown command).
+        rust_top_pre = session(rust_ports["pop3"], ["TOP 1 0", "QUIT"], 0.35)
+        check(
+            "Rust POP3 TOP requires authentication",
+            rust_top_pre[1].startswith("-ERR Not authenticated"),
+            repr(rust_top_pre[1]),
+        )
+        rust_top = session(rust_ports["pop3"], [
+            "USER alice", "PASS secret", "TOP 1 5", "TOP 1 0", "TOP 0 0", "TOP 999 0",
+            "TOP", "TOP 1", "TOP 1 abc", "TOP 1 -1", "TOP 1 0 extra", "QUIT",
+        ], 0.35)
+        check(
+            "Rust POP3 TOP returns headers and requested body lines",
+            rust_top[3].startswith("+OK") and "Subject: Seed subject" in rust_top[3] and "hello seed" in rust_top[3]
+            and rust_top[4].startswith("+OK") and "Subject: Seed subject" in rust_top[4] and "hello seed" not in rust_top[4],
+            f"top5={rust_top[3]!r} top0={rust_top[4]!r}",
+        )
+        check(
+            "Rust POP3 TOP validation errors",
+            rust_top[5].startswith("-ERR No such message")
+            and rust_top[6].startswith("-ERR No such message")
+            and rust_top[7].startswith("-ERR Invalid arguments")
+            and rust_top[8].startswith("-ERR Invalid arguments")
+            and rust_top[9].startswith("-ERR Invalid line count")
+            and rust_top[10].startswith("-ERR Invalid line count")
+            and rust_top[11].startswith("-ERR Invalid arguments"),
+            repr(rust_top[5:12]),
+        )
         pop_missing = [
             "USER alice", "PASS", "STAT extra", "LIST abc", "UIDL abc", "RETR", "RETR abc", "DELE",
             "DELE abc", "CAPA extra", "NOOP extra", "QUIT extra",

@@ -7,7 +7,7 @@ A dummy SMTP server for Windows, Linux, macOS and Docker. Lets you test your app
 
 ## v4: Rust rewrite
 
-smtp4dev v4 is a feature-matched, drop-in Rust rewrite of the original .NET implementation. It keeps the same APIs, CLI options, environment variables, `appsettings.json` settings, SQLite database schema/migrations and SMTP/IMAP/POP3 behaviour, so existing v3 installations can upgrade without changing their data or configuration. The original .NET implementation is preserved on the [`V3` branch](https://github.com/smtp4dev/smtp4dev/tree/V3).
+smtp4dev v4 is a feature-matched, drop-in Rust rewrite of the original .NET implementation. It keeps the same APIs, CLI options, environment variables, `appsettings.json` settings, SQLite database schema/migrations and SMTP/IMAP/POP3 behaviour plus a set of intentional protocol/UI improvements documented below, so existing v3 installations can upgrade without changing their data or configuration. The original .NET implementation is preserved on the [`V3` branch](https://github.com/smtp4dev/smtp4dev/tree/V3).
 
 Why the move to Rust:
 - **Fast and lightweight:** native binaries start quickly and use less memory, with no .NET runtime needed for standalone downloads.
@@ -16,21 +16,102 @@ Why the move to Rust:
 
 See [RELEASING.md](RELEASING.md) for release channels and upgrade details, and [tests/parity/README.md](tests/parity/README.md) for parity coverage and known limitations.
 
-smtp4dev support many advanced features:
-- OpenAPI/Swagger API
-- IMAP and POP3 access to retrieve and delete messages
-- SMTP session logging
+smtp4dev supports many advanced features:
+- OpenAPI/Swagger API and SignalR notifications
+- SMTP with TLS (`StartTls`/`ImplicitTls`), `AUTH PLAIN`/`LOGIN`/`CRAM-MD5`/`XOAUTH2`/`SCRAM-SHA-256`/`SCRAM-SHA-1`/`ANONYMOUS`, `8BITMIME`, `SMTPUTF8`, early `SIZE` enforcement, `PIPELINING`, `CHUNKING`/`BDAT`, `DSN`, `ENHANCEDSTATUSCODES`, and `VRFY`/`EXPN`/`HELP`
+- IMAP4rev1 with configurable TLS (`None`/`StartTls`/`ImplicitTls`), persistent message flags, deferred `\Deleted`/`EXPUNGE`, full `SEARCH` criteria, `IDLE` live updates, special-use folders, `MOVE`/`UID MOVE`, `UIDPLUS` (`COPYUID`/`APPENDUID`/`UID EXPUNGE`), `LITERAL+`, `AUTHENTICATE PLAIN`/`XOAUTH2`/`OAUTHBEARER`, and `NAMESPACE`/`GETQUOTA`/`GETQUOTAROOT`
+- POP3 with TLS (`StartTls`/`ImplicitTls`), `USER`/`PASS`, `APOP`, SASL `AUTH PLAIN`/`XOAUTH2`, `TOP`, transactional `DELE` (committed on `QUIT`), working `RSET`, `UIDL`, `LIST`, `RETR`, `NOOP`, and extended `CAPA`
+- SMTP, IMAP, POP3 and web session logging
 - Terminal User Interface (TUI) mode for terminal and SSH environments
 - UTF8 support
-- Viewport size switcher to simulate mobile etc
+- Viewport size switcher to simulate mobile etc, dark-mode preview, zoom and rotation
 - Multipart MIME inspector
 - HTML compatibility report and HTML validation
 - TLS/SSL with implicit and STARTTLS modes and auto self-signed cert generation
-- Authentication
+- Authentication for SMTP, IMAP, POP3, web and API
 - Multiple mailboxes along with rules to control what message goes where
 - Reply, compose and relay messages (requires a configured relay SMTP server), including automatic-relay rules
 - Scripting expressions including error simulation
 - Background message analysis (spam, grammar, HTML compatibility and HTML validation) with rolled-up warnings in the message list and Analysis tab, exposed through the REST API
+- Shared Fluent 2 UI for native desktop and browser/WASM with resizable split panes, compact 3-row lists, browser/native new-message notifications, first-run Getting Started dialog, API/Help/Issues links, and Docker-aware port guidance
+- Docker support with container port detection, welcome/settings guidance, published-port hiding and configuration for exposed ports
+
+## Protocol features and extensions (Rust 4.x)
+
+### SMTP
+
+- **Transport security:** `--tlsmode=None|StartTls|ImplicitTls` with user-supplied certificates, certificate store thumbprints or auto-generated self-signed certificates.
+- **Authentication:** configurable per transport security through `--SmtpAuthTypesNotSecure` / `--SmtpAuthTypesSecure` (also `ServerOptions__SmtpEnabledAuthTypesWhenNotSecureConnection` / `WhenSecureConnection`). Supported mechanisms: `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`, `SCRAM-SHA-256`, `SCRAM-SHA-1` and `ANONYMOUS`. `XOAUTH2` uses `OAuth2Authority`/`OAuth2Audience`/`OAuth2Issuer`.
+- **EHLO extensions:** `8BITMIME`, `SIZE`/`SIZE=<limit>`, `SMTPUTF8`, `PIPELINING`, `CHUNKING`, `DSN`, `ENHANCEDSTATUSCODES`, `STARTTLS` when enabled, and `AUTH=...`/`AUTH ...` for enabled mechanisms.
+- **Early size checks:** `MAIL FROM:... SIZE=<n>` is rejected with `552` before `DATA` when it exceeds `--maxmessagesize`; actual message size is also enforced during `DATA` and `BDAT`.
+- **Extended message transfers:** `BDAT <n> [LAST]` chunked message delivery with `CHUNKING`; pipelined `MAIL`/`RCPT`/`DATA` commands with `PIPELINING`.
+- **Delivery status notifications:** `MAIL FROM` accepts `RET=FULL|HDRS` and `ENVID=...`; `RCPT TO` accepts `NOTIFY=SUCCESS,FAILURE,DELAY,NEVER` and `ORCPT=...`.
+- **Enhanced replies:** single-line command replies include enhanced status codes (for example `250 2.0.0`, `552 5.3.4`) when `ENHANCEDSTATUSCODES` is advertised.
+- **Utility verbs:** `HELP` (`214`), `VRFY` (`252`), `EXPN` (`502`).
+- **Standard commands:** `HELO`, `EHLO`, `MAIL`, `RCPT`, `DATA`, `BDAT`, `RSET`, `NOOP`, `STARTTLS`, `AUTH`, `QUIT`.
+
+### IMAP
+
+- **TLS:** new `--imaptlsmode=None|StartTls|ImplicitTls` option (also `ServerOptions__ImapTlsMode`, `ServerOptions:ImapTlsMode`, and Settings → IMAP Server → TLS mode). Uses the same TLS certificate settings as SMTP. `STARTTLS` is advertised only in plain mode when enabled and omitted after TLS is established; implicit TLS negotiates before the greeting.
+- **Authentication:** `LOGIN`, plus `AUTHENTICATE PLAIN`, `AUTHENTICATE XOAUTH2` and `AUTHENTICATE OAUTHBEARER` (OAuth mechanisms use the same `OAuth2*` options as SMTP). `CAPABILITY` advertises `AUTH=PLAIN XOAUTH2 OAUTHBEARER`, `SASL-IR` and `STARTTLS` when applicable.
+- **Session/state:** `CAPABILITY`, `NOOP`, `IDLE`, `ENABLE UTF8=ACCEPT`, `LOGOUT`, `LOGIN`, `AUTHENTICATE`, `STARTTLS`.
+- **Mailboxes/folders:** `LIST`, `LSUB`, `STATUS`, `SELECT`, `EXAMINE`, `CREATE`, `RENAME`, `DELETE`, `SUBSCRIBE`, `UNSUBSCRIBE`, `NAMESPACE`, `GETQUOTA`, `GETQUOTAROOT`. Defaults include `INBOX`, `Sent`, `Drafts`, `Trash`, `Junk` and `Archive`; `LIST` reports `\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive` and `SPECIAL-USE` is advertised.
+- **Live updates:** `IDLE` subscribes to server change events and pushes `EXISTS` / `EXPUNGE` updates while idling, in addition to `NOOP`/`CHECK` synchronisation.
+- **Messages/flags:** `SELECT`, `FETCH`, `UID FETCH`, `STORE`, `UID STORE`, `SEARCH`, `UID SEARCH`, `COPY`, `UID COPY`, `MOVE`, `UID MOVE`, `UID EXPUNGE`, `EXPUNGE`, `CLOSE`, `CHECK`.
+  - Persistent flags stored per message: `\Seen`, `\Deleted`, `\Flagged`, `\Answered`, `\Draft` and keywords.
+  - `STORE \Deleted` marks messages until `EXPUNGE` or `CLOSE` (commits on expunge/close), and `UID EXPUNGE` expunges only matching UIDs.
+  - `MOVE`/`UID MOVE` copies and removes source messages in one operation, with `COPYUID` responses.
+- **FETCH data items:** `FLAGS`, `UID`, `INTERNALDATE`, `RFC822.SIZE`, `ENVELOPE`, `BODY`, `BODYSTRUCTURE`, `RFC822`, `RFC822.HEADER`, `RFC822.TEXT`, `BODY[...]`/`BODY.PEEK[...]` (including `HEADER`, `TEXT`, `MIME`, `HEADER.FIELDS`/`HEADER.FIELDS.NOT` and partial `<offset.count>` ranges).
+- **SEARCH:** `ALL`, `SEEN`, `UNSEEN`, `ANSWERED`, `UNANSWERED`, `FLAGGED`, `UNFLAGGED`, `DELETED`, `UNDELETED`, `DRAFT`, `UNDRAFT`, `NEW`, `OLD`, `RECENT`, `FROM`, `TO`, `CC`, `BCC`, `SUBJECT`, `BODY`, `TEXT`, `HEADER`, `KEYWORD`, `UNKEYWORD`, `BEFORE`, `ON`, `SINCE`, `SENTBEFORE`, `SENTON`, `SENTSINCE`, `LARGER`, `SMALLER`, `YOUNGER`, `OLDER`, `UID`, `NOT`, `OR`, and parenthesized groups, with `CHARSET US-ASCII|UTF-8`.
+- **APPEND/literals:** synchronizing literals `{n}` and `LITERAL+` non-synchronizing literals `{n+}`, with `APPENDUID` responses and persistent flags from the `APPEND` flags list.
+- **UIDPLUS/MOVE:** capabilities `UIDPLUS`, `MOVE`, `LITERAL+`; `COPYUID` and `APPENDUID` responses; `UID EXPUNGE` and message moves.
+
+### POP3
+
+- **Transport security:** `--pop3tlsmode=None|StartTls|ImplicitTls` with `STLS` advertised in `CAPA` when `StartTls` is enabled.
+- **Authentication:** `USER`/`PASS`, `APOP` (challenge in greeting), SASL `AUTH PLAIN` and `AUTH XOAUTH2`. When authentication is not required, any credentials are accepted as before; when `--authenticationrequired` is set, configured users are validated (and OAuth tokens when an authority is configured).
+- **Transactions:** `STAT`, `LIST [msg]`, `UIDL [msg]`, `RETR <msg>`, `TOP <msg> <lines>`, `DELE <msg>`, `RSET`, `NOOP`, `QUIT`, `CAPA`.
+  - `DELE` marks messages deleted in the current session; `STAT`/`LIST`/`UIDL` hide marked messages, `RSET` restores them, and the deletion commits to the database only on `QUIT`.
+  - `TOP` returns headers plus the requested number of body lines with dot-stuffing and all validation errors (`Not authenticated`, `Invalid arguments`, `Invalid message id`, `Invalid line count`, `No such message`).
+- **CAPA:** advertises `USER`, `TOP`, `UIDL`, `SASL PLAIN XOAUTH2`, `PIPELINING`, `EXPIRE NEVER`, `IMPLEMENTATION smtp4dev`, and `STLS` when configured.
+
+### REST API and scripting
+
+- All `/api/*` endpoints remain compatible; invalid `/api/Messages` `sortColumn` values now return `400 Bad Request` with the accepted column list instead of the old `500`.
+- Session/flag/port/Docker behavior is exposed through the existing REST DTOs; new IMAP TLS setting is exposed as `imapTlsMode` in `/api/Server` and persists in `appsettings.json` as `ImapTlsMode`.
+
+## Configuration additions
+
+| Setting | CLI | Environment | `appsettings.json` | Notes |
+| --- | --- | --- | --- | --- |
+| IMAP TLS mode | `--imaptlsmode=StartTls` | `ServerOptions__ImapTlsMode=StartTls` | `ServerOptions.ImapTlsMode` | `None` (default), `StartTls`, `ImplicitTls` |
+| SMTP auth mechanism lists | `--SmtpAuthTypesNotSecure=...`, `--SmtpAuthTypesSecure=...` | `ServerOptions__SmtpEnabledAuthTypesWhenNotSecureConnection`, `...WhenSecureConnection` | same keys under `ServerOptions` | Adds `SCRAM-SHA-256`, `SCRAM-SHA-1`, `ANONYMOUS` alongside existing mechanisms |
+| Message size limit | `--maxmessagesize=<bytes>` | `ServerOptions__MaxMessageSize` | `ServerOptions.MaxMessageSize` | Now enforced against declared `MAIL FROM SIZE` as well as actual `DATA`/`BDAT` size |
+| Docker detection | — | `DOTNET_RUNNING_IN_CONTAINER=true` | — | All shipped Dockerfiles set this; Linux also auto-detects `/.dockerenv`, `/run/.containerenv` and container cgroups |
+
+## User interface features
+
+- **Shared Fluent 2 UI:** the same GPUI Fluent interface runs natively on Windows, Linux and macOS and in the browser via WebAssembly.
+- **Resizable split layout:** message list/details and sessions list/details can be resized and switched between side-by-side (left/right) and stacked (top/bottom). Percentages are saved under `messagelist-panelsize` and `sessionlist-panelsize`; orientation is saved under `listdetail-orientation` and both orientations share the saved sizes.
+- **Compact narrow lists:** message and session lists use compact 3-row entries in narrow panes, with 3-line ellipsis behavior; wider layouts use full table columns.
+- **New-message notifications:** browser builds use the Web Notifications API (permission requested on first use) and native builds use GPUI `SystemNotification`; new messages are tracked through `/api/Messages/new`, with sender/subject details, click-to-open behavior and notification close handling.
+- **Getting Started dialog:** shown only on a fresh local installation with `getting-started-seen` unset and an empty server (zero sessions/messages). It:
+  - shows SMTP host/port/TLS/auth, Web interface address/encryption/auth, optional IMAP/POP3 host/port/TLS/auth;
+  - hides container ports and displays a Docker notice advising users to check container configuration for exposed ports when running in Docker;
+  - provides a single **Configure your application** CTA linking to the applications guides index, a **Documentation** link, **API information** link in the Web interface tile, **Settings** action (closes the dialog and opens Settings), and **Get started** primary action;
+  - marks itself seen on dismissal or automatically when the first SMTP session starts.
+- **Docker-aware Settings:** when running in Docker, SMTP, IMAP and POP3 port settings show a container-port warning near each port setting; container ports are locked against edits because they must be changed through container port mappings.
+- **Navigation:** Mailboxes, Server (Sessions, Server Log), Settings, API, Help and Issues links.
+- **Settings:** server, SMTP/IMAP/POP3, relay, users, mailboxes, desktop, user settings, dark mode and analysis/spam options, including the new IMAP TLS mode.
+
+## Intentional differences from .NET 3.21.0
+
+The Rust implementation fixes several compatibility quirks deliberately. See `tests/parity/README.md` for the full list and coverage; highlights:
+- POP3 `TOP` is implemented (reference advertised it but returned `-ERR Unknown command`), `DELE` is deferred until `QUIT`, `RSET` restores deleted messages, and APOP/SASL are available.
+- IMAP has TLS (`ImapTlsMode`), live IDLE updates, persistent flags, deferred `\Deleted`/`EXPUNGE`, complete SEARCH criteria, special-use folders, MOVE/UIDPLUS/LITERAL+, AUTHENTICATE mechanisms and NAMESPACE/quota replies.
+- SMTP adds early SIZE checks, PIPELINING/CHUNKING/BDAT/DSN/ENHANCEDSTATUSCODES, SCRAM-SHA-256/SHA-1/ANONYMOUS auth, and VRFY/EXPN/HELP.
+- Invalid `/api/Messages` `sortColumn` returns `400` instead of `500`.
+- Docker files set `DOTNET_RUNNING_IN_CONTAINER=true`; container ports show guidance and lock consistently (including `pop3Port`).
 
 *If you're looking for the older v2 Windows only GUI version. [Grab it here](https://github.com/smtp4dev/smtp4dev/releases/tag/v2.0.10).*
 

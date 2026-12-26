@@ -465,6 +465,16 @@ def run_operations():
                   sa == sb == 200 and ja2 == jb2,
                   f"ref={json.dumps(ja2, default=str)[:400]} rust={json.dumps(jb2, default=str)[:400]}")
 
+        # Intentional deviation from 3.21.0: invalid sortColumn is a clean 400
+        # instead of the reference's 500.
+        bad_sort = "mailboxName=Default&folderName=INBOX&page=1&pageSize=10&sortColumn=doesNotExist&sortIsDescending=false"
+        rs, _, rb = http_req(pair.rust_url, "/api/Messages?" + bad_sort)
+        check(
+            "Rust rejects invalid /api/Messages sortColumn with 400",
+            rs == 400 and b"Invalid sortColumn" in rb,
+            f"rust={rs} body={rb[:300]!r}",
+        )
+
         # Message detail and part endpoints.
         for label, ref_m, rust_m in (("alpha", ref_alpha, rust_alpha), ("beta", ref_beta, rust_beta)):
             ra = http_req(pair.ref_url, f"/api/Messages/{ref_m['id']}")

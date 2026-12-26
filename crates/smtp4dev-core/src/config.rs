@@ -55,6 +55,7 @@ pub struct ServerOptions {
     pub number_of_sessions_to_keep: i32,
     pub base_path: String,
     pub tls_mode: TlsMode,
+    pub imap_tls_mode: TlsMode,
     pub pop3_tls_mode: TlsMode,
     pub ssl_protocols: Option<String>,
     pub tls_cipher_suites: String,
@@ -109,6 +110,7 @@ impl Default for ServerOptions {
             number_of_sessions_to_keep: 100,
             base_path: "/".into(),
             tls_mode: TlsMode::None,
+            imap_tls_mode: TlsMode::None,
             pop3_tls_mode: TlsMode::None,
             ssl_protocols: None,
             tls_cipher_suites: String::new(),
@@ -275,6 +277,7 @@ const VALUE_OPTIONS: &[(&str, &str)] = &[
     ("relaypassword", "RelayOptions.Password"),
     ("relaytlsmode", "RelayOptions.TlsMode"),
     ("imapport", "ServerOptions.ImapPort"),
+    ("imaptlsmode", "ServerOptions.ImapTlsMode"),
     ("pop3port", "ServerOptions.Pop3Port"),
     ("pop3tlsmode", "ServerOptions.Pop3TlsMode"),
     ("urls", "Urls"),
@@ -504,6 +507,7 @@ pub fn help_text(is_desktop: bool) -> String {
         ("--relaypassword=", "The password for the SMTP server used to relay messages"),
         ("--relaytlsmode=", "Sets the TLS mode when connecting to relay SMTP server. See: http://www.mimekit.net/docs/html/T_MailKit_Security_SecureSocketOptions.htm"),
         ("--imapport=", "Specifies the port the IMAP server will listen on - allows standard email clients to view/retrieve messages. Specify --imapport=\"\" to disable the IMAP server."),
+        ("--imaptlsmode=", "Specifies the TLS mode for IMAP (None|StartTls|ImplicitTls)."),
         ("--pop3port=", "Specifies the port the POP3 server will listen on - allows standard email clients to retrieve messages. Specify --pop3port=\"\" to disable the POP3 server."),
         ("--pop3tlsmode=", "Specifies the TLS mode for POP3 (None|StartTls|ImplicitTls)."),
         ("--pop3secureconnectionrequired", "Require secure connection (TLS) for POP3 clients"),
@@ -848,6 +852,7 @@ fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cl
         number_of_sessions_to_keep: opt_i32(&s, "NumberOfSessionsToKeep")?.unwrap_or(def.number_of_sessions_to_keep),
         base_path: opt_string(&s, "BasePath").unwrap_or(def.base_path),
         tls_mode: parse_server_tls_mode(&s, "TlsMode")?.unwrap_or(TlsMode::None),
+        imap_tls_mode: parse_server_tls_mode(&s, "ImapTlsMode")?.unwrap_or(TlsMode::None),
         pop3_tls_mode: parse_server_tls_mode(&s, "Pop3TlsMode")?.unwrap_or(TlsMode::None),
         ssl_protocols: opt_string(&s, "SslProtocols"),
         tls_cipher_suites: opt_string(&s, "TlsCipherSuites").unwrap_or(def.tls_cipher_suites),
@@ -1329,6 +1334,7 @@ pub fn persist_settings(settings: &Settings, server: &ServerDto) -> Result<()> {
     put("NumberOfMessagesToKeep", json!(server.number_of_messages_to_keep));
     put("NumberOfSessionsToKeep", json!(server.number_of_sessions_to_keep));
     put("ImapPort", json!(server.imap_port));
+    put("ImapTlsMode", json!(server.imap_tls_mode));
     put("Pop3Port", json!(server.pop3_port));
     put("Pop3TlsMode", json!(server.pop3_tls_mode));
     put("Pop3SecureConnectionRequired", json!(server.pop3_secure_connection_required));

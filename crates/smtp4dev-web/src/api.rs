@@ -126,7 +126,10 @@ pub async fn messages_list(State(state): State<Arc<AppState>>, Query(q): Query<H
     let sort_col = qget(&q, "sortColumn", "receivedDate").to_string();
     let known = ["receivedDate", "subject", "from", "to", "attachmentCount", "isUnread", "deliveredTo"];
     if !known.iter().any(|k| k.eq_ignore_ascii_case(&sort_col)) {
-        return status_text(StatusCode::INTERNAL_SERVER_ERROR, format!("No property or field '{sort_col}' exists in type 'MessageSummaryProjection'"));
+        return status_text(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid sortColumn '{sort_col}'. Expected one of: receivedDate, subject, from, to, attachmentCount, isUnread, deliveredTo."),
+        );
     }
     let query = MessageQuery {
         mailbox_name: qget(&q, "mailboxName", "Default").to_string(),
