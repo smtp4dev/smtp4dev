@@ -722,7 +722,7 @@ jobs:
         run: |
           $image = "${{ env.DOCKER_REPO }}:windows-ltsc2022-amd64-${{ needs.init.outputs.tag }}"
           docker rm -f smtp4dev-verify 2>$null | Out-Null
-          docker run -d --name smtp4dev-verify -p 127.0.0.1:18080:80 -p 127.0.0.1:18025:25 $image
+          docker run -d --name smtp4dev-verify -p 18080:80 -p 18025:25 $image
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           try {
             $ok = $false
