@@ -166,14 +166,17 @@ Local Docker validation (Docker Engine 29.9.2, Linux amd64 daemon inside WSL):
 - `/smtp4dev` is owned by `1654:1654` (matching upstream's `app` uid); the
   Linux image sets `XDG_CONFIG_HOME=/`, `ASPNETCORE_HTTP_PORTS=80` and
   `SERVEROPTIONS__URLS=http://*:80`.
-- The Windows images run as `ContainerUser`, create `c:\smtp4dev` with Full
-  Control for `ContainerUser` during the image build, set `APPDATA=c:\smtp4dev`
-  so the declared volume actually stores the database and user settings, and
-  keep the upstream `c:\smtp4dev` volume declaration. The `DockerBuild - Windows`
-  CI job now starts the ltsc2022 image, waits for `/api/Version`, checks the
-  GPUI index, and verifies `c:\smtp4dev\database.db` was written by
-  `ContainerUser` (local validation of Windows containers is unavailable on the
-  WSL/Linux Docker daemon used for development).
+- The Windows images run as `ContainerUser`. The ltsc2022 image creates
+  `c:\smtp4dev` with Full Control for `ContainerUser` during the image build,
+  sets `APPDATA=c:\smtp4dev` so the declared volume actually stores the database
+  and user settings, and keeps the upstream `c:\smtp4dev` volume declaration.
+  The ltsc2019 image keeps the upstream Dockerfile layout (no build-time `RUN`)
+  because GitHub's `windows-2022` runner cannot execute nanoserver ltsc2019
+  containers (OS-version mismatch). The `DockerBuild - Windows` CI job starts
+  the ltsc2022 image, waits for `/api/Version`, checks the GPUI index, and
+  verifies `c:\smtp4dev\database.db` was written by `ContainerUser` (local
+  validation of Windows containers is unavailable on the WSL/Linux Docker
+  daemon used for development).
 - `docker buildx imagetools create` successfully created and pushed a
   four-platform index and moving tags (`latest`, `v4`, `v4.0`, `prerelease`)
   to a local registry, exercising the same command shape used by the release

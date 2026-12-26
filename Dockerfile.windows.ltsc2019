@@ -8,9 +8,6 @@ EXPOSE 110
 ENV DOTNET_RUNNING_IN_CONTAINER=true
 ENV ASPNETCORE_HTTP_PORTS=80
 ENV SERVEROPTIONS__URLS=http://*:80
-USER ContainerAdministrator
-RUN mkdir c:\smtp4dev && icacls c:\smtp4dev /grant "ContainerUser:(OI)(CI)F"
-ENV APPDATA=c:\smtp4dev
 VOLUME c:\smtp4dev
 WORKDIR c:\
 USER ContainerUser
