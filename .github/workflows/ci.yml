@@ -235,6 +235,23 @@ jobs:
           $wasm = "${{ runner.temp }}/publish/${{ matrix.platformName }}/harper-wasi/harper-wasi-scan.wasm"
           if (-not (Test-Path $wasm)) { throw "Bundled Harper WASI module missing from ${{ matrix.platformName }} publish output: $wasm" }
           Write-Host "Bundled Harper WASI runtime present in ${{ matrix.platformName }} publish output"
+      - name: Verify bundled Wasmtime native libraries in publish output
+        shell: pwsh
+        run: |
+          $publishDir = "${{ runner.temp }}/publish/${{ matrix.platformName }}"
+          $rid = "${{ matrix.platformName }}"
+          $required = @()
+          if ($rid -eq 'linux-musl-x64') { $required += 'libwasmtime.so' }
+          if ($rid -eq 'linux-arm') { $required += 'libwasmtime.so' }
+          if ($rid -eq 'noruntime') {
+            $required += 'runtimes/linux-musl-x64/native/libwasmtime.so'
+            $required += 'runtimes/linux-arm/native/libwasmtime.so'
+          }
+          foreach ($relative in $required) {
+            $path = Join-Path $publishDir $relative
+            if (-not (Test-Path $path)) { throw "Bundled Wasmtime native library missing from $rid publish output: $path" }
+          }
+          if ($required.Count -gt 0) { Write-Host "Bundled Wasmtime native libraries present in $rid publish output" }
 
       - name: Package ${{ matrix.platformName }}
         shell: pwsh
@@ -646,8 +663,68 @@ jobs:
           restore-keys: |
             npm-${{ runner.os }}-
 
+      - name: Prepare bundled Rspamd WASI runtime
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:GITHUB_WORKSPACE "rspamd-wasi"
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $asset = Join-Path $env:RUNNER_TEMP "rspamd-wasi-runtime.tar.gz"
+          Invoke-WebRequest -Uri "https://github.com/smtp4dev/rspamd-wasm/releases/download/wasi-runtime-4.3.5-dev-1/rspamd-wasi-runtime.tar.gz" -OutFile $asset
+          tar -xzf $asset -C $dest
+          Remove-Item -Recurse -Force (Join-Path $dest "host") -ErrorAction SilentlyContinue
+          Write-Host "Prepared Rspamd WASI runtime at $dest"
+
+      - name: Prepare bundled Harper WASI runtime
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:GITHUB_WORKSPACE "harper-wasi"
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $asset = Join-Path $env:RUNNER_TEMP "harper-wasi-runtime.tar.gz"
+          Invoke-WebRequest -Uri "https://github.com/smtp4dev/harper-wasi/releases/download/harper-wasi-runtime-3.4.0-1/harper-wasi-runtime.tar.gz" -OutFile $asset
+          tar -xzf $asset -C $dest
+          Write-Host "Prepared Harper WASI runtime at $dest"
+
       - name: Build .NET Core Global Tool
         run: dotnet pack -c Release -p:PackAsTool=true -p:version=${{ needs.init.outputs.version }} -o "${{ github.workspace }}/artifact-staging/dotnetglobaltool" Rnwood.Smtp4dev/Rnwood.Smtp4dev.csproj
+
+      - name: Verify bundled WASI runtimes in .NET tool packages
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem "${{ github.workspace }}/artifact-staging/dotnetglobaltool" -File -Filter '*.nupkg')
+          if ($packages.Count -eq 0) { throw "No .NET tool packages were produced" }
+          $missing = @()
+          $verified = 0
+          foreach ($package in $packages) {
+            $extract = Join-Path $env:RUNNER_TEMP ("toolverify-" + [guid]::NewGuid().ToString("N"))
+            Expand-Archive -Path $package.FullName -DestinationPath $extract -Force
+            try {
+              $implementation = @(Get-ChildItem $extract -Recurse -File -Filter 'smtp4dev.dll')
+              if ($implementation.Count -gt 0) {
+                $verified++
+                $rspamd = @(Get-ChildItem $extract -Recurse -File -Filter 'rspamd-wasi-scan.wasm')
+                $rspamdConfig = @(Get-ChildItem $extract -Recurse -File -Filter 'rspamd.conf' | Where-Object { $_.FullName -match 'rspamd-wasi' })
+                $harper = @(Get-ChildItem $extract -Recurse -File -Filter 'harper-wasi-scan.wasm')
+                if ($rspamd.Count -eq 0) { $missing += "$($package.Name): rspamd-wasi-scan.wasm" }
+                if ($rspamdConfig.Count -eq 0) { $missing += "$($package.Name): rspamd-wasi/runtime rspamd.conf" }
+                if ($harper.Count -eq 0) { $missing += "$($package.Name): harper-wasi-scan.wasm" }
+
+                $requiredNative = @()
+                if ($package.Name -match '\.linux-musl-x64\.') { $requiredNative += 'linux-musl-x64' }
+                if ($package.Name -match '\.linux-arm\.') { $requiredNative += 'linux-arm' }
+                if ($package.Name -match '\.any\.') { $requiredNative += @('linux-musl-x64', 'linux-arm') }
+                foreach ($rid in $requiredNative) {
+                  $native = @(Get-ChildItem $extract -Recurse -File -Filter 'libwasmtime.so' | Where-Object { $_.FullName -match "[/\\]$rid([/\\]native)?[/\\]libwasmtime\.so$" })
+                  if ($native.Count -eq 0) { $missing += "$($package.Name): $rid libwasmtime.so" }
+                }
+              }
+            }
+            finally {
+              Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+            }
+          }
+          if ($verified -eq 0) { throw "No .NET tool package with an implementation was found" }
+          if ($missing.Count -gt 0) { throw "Bundled runtime assets missing from .NET tool package(s):`n$($missing -join "`n")" }
+          Write-Host "Bundled Rspamd, Harper and Wasmtime runtimes present in $verified .NET tool package(s)"
 
       - name: Publish dotnetglobaltool artifact
         uses: actions/upload-artifact@v4
@@ -713,6 +790,16 @@ jobs:
 
       - name: Build .NET Core - win-x64-desktop
         run: dotnet publish "Rnwood.Smtp4dev.Desktop/Rnwood.Smtp4dev.Desktop.csproj" -c Release -r win-x64 -p:version=${{ needs.init.outputs.version }} --self-contained -p:PublishSingleFile=true -o "${{ runner.temp }}/publish/win-x64-desktop"
+
+      - name: Verify bundled Rspamd WASI runtime in Desktop publish output
+        shell: pwsh
+        run: |
+          $publishDir = "${{ runner.temp }}/publish/win-x64-desktop"
+          $wasm = Join-Path $publishDir 'rspamd-wasi/rspamd-wasi-scan.wasm'
+          $config = Join-Path $publishDir 'rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf'
+          if (-not (Test-Path $wasm)) { throw "Bundled Rspamd WASI module missing from Desktop publish output: $wasm" }
+          if (-not (Test-Path $config)) { throw "Bundled Rspamd WASI runtime tree missing from Desktop publish output: $config" }
+          Write-Host "Bundled Rspamd WASI runtime present in Desktop publish output"
 
       - name: Verify bundled Harper WASI runtime in Desktop publish output
         shell: pwsh
@@ -829,12 +916,30 @@ jobs:
       - name: Publish
         run: dotnet publish Rnwood.Smtp4dev/Rnwood.Smtp4dev.csproj -c Release -p:version=${{ needs.init.outputs.version }} -o out
 
+      - name: Verify bundled Rspamd WASI runtime in publish output
+        shell: pwsh
+        run: |
+          $wasm = "out/rspamd-wasi/rspamd-wasi-scan.wasm"
+          $config = "out/rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf"
+          if (-not (Test-Path $wasm)) { throw "Bundled Rspamd WASI module missing from Linux Docker publish output: $wasm" }
+          if (-not (Test-Path $config)) { throw "Bundled Rspamd WASI runtime tree missing from Linux Docker publish output: $config" }
+          Write-Host "Bundled Rspamd WASI runtime present in Linux Docker publish output"
+
       - name: Verify bundled Harper WASI runtime in publish output
         shell: pwsh
         run: |
           $wasm = "out/harper-wasi/harper-wasi-scan.wasm"
           if (-not (Test-Path $wasm)) { throw "Bundled Harper WASI module missing from Linux Docker publish output: $wasm" }
           Write-Host "Bundled Harper WASI runtime present in Linux Docker publish output"
+
+      - name: Verify bundled Wasmtime native libraries in publish output
+        shell: pwsh
+        run: |
+          foreach ($rid in @('linux-musl-x64', 'linux-arm')) {
+            $path = "out/runtimes/$rid/native/libwasmtime.so"
+            if (-not (Test-Path $path)) { throw "Bundled Wasmtime native library missing from Linux Docker publish output: $path" }
+          }
+          Write-Host "Bundled Wasmtime native libraries present in Linux Docker publish output"
 
       - name: Build image
         run: docker build -f Dockerfile.linux --build-arg version=${{ needs.init.outputs.version }} -t ${{ env.DOCKER_REPO }}:linux-amd64-${{ needs.init.outputs.tag }} .
@@ -1052,23 +1157,30 @@ jobs:
       - name: Publish
         run: dotnet publish Rnwood.Smtp4dev/Rnwood.Smtp4dev.csproj -c Release -p:version=${{ needs.init.outputs.version }} -o out
 
-      - name: Verify bundled Harper WASI runtime in ARM64 publish output
-        run: |
-          test -f out/harper-wasi/harper-wasi-scan.wasm
-          echo "Bundled Harper WASI runtime present in ARM64 publish output"
-
-      - name: Install emulator
-        run: sudo apt-get update && sudo apt-get install -y qemu qemu-user-static
-
-      - name: Build image
-        run: docker build --platform linux/arm64 -f Dockerfile.linux.arm64 --build-arg version=${{ needs.init.outputs.version }} -t ${{ env.DOCKER_REPO }}:linux-arm64-${{ needs.init.outputs.tag }} .
-
       - name: Verify bundled Rspamd WASI runtime in ARM64 publish output
         shell: bash
         run: |
           test -f out/rspamd-wasi/rspamd-wasi-scan.wasm
           test -f out/rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf
           echo "Bundled Rspamd WASI runtime present in ARM64 publish output"
+
+      - name: Verify bundled Harper WASI runtime in ARM64 publish output
+        run: |
+          test -f out/harper-wasi/harper-wasi-scan.wasm
+          echo "Bundled Harper WASI runtime present in ARM64 publish output"
+
+      - name: Verify bundled Wasmtime native libraries in ARM64 publish output
+        shell: bash
+        run: |
+          test -f out/runtimes/linux-musl-x64/native/libwasmtime.so
+          test -f out/runtimes/linux-arm/native/libwasmtime.so
+          echo "Bundled Wasmtime native libraries present in ARM64 publish output"
+
+      - name: Install emulator
+        run: sudo apt-get update && sudo apt-get install -y qemu qemu-user-static
+
+      - name: Build image
+        run: docker build --platform linux/arm64 -f Dockerfile.linux.arm64 --build-arg version=${{ needs.init.outputs.version }} -t ${{ env.DOCKER_REPO }}:linux-arm64-${{ needs.init.outputs.tag }} .
 
       - name: Login to Docker Hub
         if: ${{ success() && (needs.init.outputs.is_release_build == 'true' || needs.init.outputs.is_ci_build == 'true') }}
