@@ -364,16 +364,24 @@ pub struct SourceFilterOptions {
     pub pattern: String,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MailboxOptions {
     pub name: String,
     pub recipients: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub header_filters: Vec<HeaderFilterOptions>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub source_filters: Vec<SourceFilterOptions>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub authenticated_users: Vec<String>,
 }
 
@@ -547,4 +555,21 @@ pub struct HarperScanResult {
     pub error: Option<String>,
     pub lints: Vec<HarperLint>,
     pub count: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MailboxOptions;
+
+    #[test]
+    fn mailbox_options_accepts_null_filter_arrays() {
+        let mailbox: MailboxOptions = serde_json::from_str(
+            r#"{"name":"Sales","recipients":"sales@example.com","headerFilters":null,"sourceFilters":null,"authenticatedUsers":null}"#,
+        )
+        .expect("reference-compatible null filter arrays should deserialize");
+        assert_eq!(mailbox.name, "Sales");
+        assert!(mailbox.header_filters.is_empty());
+        assert!(mailbox.source_filters.is_empty());
+        assert!(mailbox.authenticated_users.is_empty());
+    }
 }
