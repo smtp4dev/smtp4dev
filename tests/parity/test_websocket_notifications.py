@@ -13,6 +13,10 @@ import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -209,7 +213,7 @@ def main():
                     f"--urls=http://127.0.0.1:{web}",
                     f"--smtpport={smtp}", f"--imapport={imap}", f"--pop3port={pop3}",
                 ]
-                process = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT)
+                process = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, env=clean_env(temp / f"appdata-{label}"))
                 servers.append((process, log, log_path))
                 endpoints[label] = {"url": f"http://127.0.0.1:{web}", "smtp": smtp, "web": web}
 

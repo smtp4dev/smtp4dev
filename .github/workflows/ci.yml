@@ -256,24 +256,40 @@ jobs:
 
       - name: Run review regression and parity suites
         shell: pwsh
+        timeout-minutes: 120
         run: |
           $ErrorActionPreference = 'Stop'
-          python tests/parity/test_review_regressions.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/parity/test_settings_parity.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/parity/test_api_operations_parity.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/parity/test_protocol_parity.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/parity/test_db_upgrade.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/parity/test_gpui_attachment_e2e.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/parity/test_gpui_webgl2_fallback_e2e.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/parity/test_gpui_basepath_e2e.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $suites = @(
+            'test_review_regressions.py',
+            'test_settings_parity.py',
+            'test_basepath_parity.py',
+            'test_api_operations_parity.py',
+            'test_api_parity_auto.py',
+            'test_protocol_parity.py',
+            'test_protocol_failures.py',
+            'test_scripting_parity.py',
+            'test_serverlog_parity.py',
+            'test_websocket_notifications.py',
+            'test_cli_parity.py',
+            'test_https_parity.py',
+            'test_oauth2_parity.py',
+            'test_tls_protocol_parity.py',
+            'test_db_upgrade.py',
+            'test_tui_parity.py',
+            'test_gpui_attachment_e2e.py',
+            'test_gpui_ui_regressions_e2e.py',
+            'test_gpui_html_preview_e2e.py',
+            'test_gpui_notifications_welcome_e2e.py',
+            'test_gpui_webgl2_fallback_e2e.py',
+            'test_gpui_basepath_e2e.py'
+          )
+          foreach ($suite in $suites) {
+            Write-Host "::group::Parity suite $suite"
+            python "tests/parity/$suite"
+            $code = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($code -ne 0) { exit $code }
+          }
 
   build_server:
     name: Build and test - ${{ matrix.name }}
@@ -542,6 +558,48 @@ jobs:
 
       - name: Build desktop app
         run: cargo build --locked --release -p smtp4dev-desktop --bin smtp4dev-desktop --target ${{ matrix.target }}
+
+      - name: Verify macOS native Metal/tray startup path
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          work="$(mktemp -d)"
+          mkdir -p "$work/data" "$work/config"
+          XDG_CONFIG_HOME="$work/config" "$exe" --baseappdatapath "$work/data" >"$work/desktop.log" 2>&1 &
+          pid=$!
+          ok=0
+          for _ in $(seq 1 90); do
+            if grep -q '\[ui\] Fluent window opened' "$work/desktop.log"; then
+              echo "Native Fluent window opened on macOS (Metal path)."
+              ok=1
+              break
+            fi
+            if grep -q 'No Metal-capable GPU' "$work/desktop.log"; then
+              echo "Native macOS Metal probe detected headless/virtual GPU and exercised browser fallback."
+              ok=1
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "Desktop process exited before reporting window/Metal outcome."
+              break
+            fi
+            sleep 1
+          done
+          cat "$work/desktop.log" | tail -80
+          url="$(grep -oE 'Now listening on: http://[^ ]+' "$work/desktop.log" | tail -1 | sed 's/^Now listening on: //' || true)"
+          if [ "$ok" -ne 1 ]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            exit 1
+          fi
+          if [ -n "$url" ]; then
+            curl -fsS "$url/api/Version"
+            echo
+          fi
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
 
       - name: Stage desktop release archive
         shell: pwsh

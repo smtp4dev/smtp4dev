@@ -23,6 +23,10 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -305,7 +309,8 @@ class Pair:
         for d in (self.tmp_ref, self.tmp_rust):
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d)
-        env = os.environ.copy()
+        ref_env = clean_env(self.tmp_ref / "appdata")
+        rust_env = clean_env(self.tmp_rust / "appdata")
         ref_args = [
             str(REF_EXE), "--baseappdatapath", str(self.tmp_ref),
             "--urls=" + self.ref_url,
@@ -320,8 +325,8 @@ class Pair:
             f"--imapport={self.rust_ports['imap']}",
             f"--pop3port={self.rust_ports['pop3']}",
         ] + self.extra_args
-        rp = subprocess.Popen(ref_args, cwd=str(REF_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        sp = subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rp = subprocess.Popen(ref_args, cwd=str(REF_CWD), env=ref_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sp = subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=rust_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs = [rp, sp]
         check(f"{self.label}: reference server starts", wait_up(self.ref_url))
         check(f"{self.label}: Rust server starts", wait_up(self.rust_url))

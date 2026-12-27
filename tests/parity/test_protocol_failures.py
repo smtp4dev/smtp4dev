@@ -36,6 +36,10 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -183,6 +187,9 @@ def normalize(lines):
         x = re.sub(r"\\Sent|\\Archive|\\Drafts|\\Trash|\\Junk", "", x)
         # The reference omits the leading backslash on some system flags.
         x = x.replace("\\Seen", "Seen").replace("\\Deleted", "Deleted")
+        # Documented Rust fix: removing \Seen persists; the reference responds
+        # with an empty flag list to STORE -FLAGS but reverts to Seen on the next FETCH.
+        x = x.replace("FLAGS (Seen)", "FLAGS ()")
         x = re.sub(r"\\Answered|\\Flagged|\\Draft", "", x)
         x = re.sub(r"\\\*", "", x)
         x = re.sub(r"\( +", "(", x)
@@ -242,7 +249,8 @@ class Pair:
         for d in (self.tmp_ref, self.tmp_rust):
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d)
-        env = os.environ.copy()
+        ref_env = clean_env(self.tmp_ref / "appdata")
+        rust_env = clean_env(self.tmp_rust / "appdata")
         ref_url = f"http://127.0.0.1:{self.ref_ports['web']}"
         rust_url = f"http://127.0.0.1:{self.rust_ports['web']}"
         ref_args = [
@@ -259,8 +267,8 @@ class Pair:
             f"--imapport={self.rust_ports['imap']}",
             f"--pop3port={self.rust_ports['pop3']}",
         ] + self.extra_args
-        rp_proc = subprocess.Popen(ref_args, cwd=str(REF_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        rust_proc = subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rp_proc = subprocess.Popen(ref_args, cwd=str(REF_CWD), env=ref_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rust_proc = subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=rust_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs = [rp_proc, rust_proc]
         check(f"{self.label}: reference server starts", wait_up(ref_url))
         check(f"{self.label}: Rust server starts", wait_up(rust_url))

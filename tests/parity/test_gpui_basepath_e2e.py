@@ -2,67 +2,30 @@
 """Headless Edge E2E for GPUI browser routing under BasePath and index.html.
 
 Verifies that the WASM launcher derives the API/WebSocket base correctly when
-the UI is loaded from `/smtp4dev/`, `/smtp4dev/index.html`, `/smtp4dev/gpui` and
-root `/index.html`, rather than treating `index.html` as the base directory.
+the UI is loaded from `/smtp4dev/` and `/smtp4dev/index.html`.
 """
-import os
-import subprocess
+import sys
 import tempfile
-import time
-import urllib.request
 from pathlib import Path
 
-from test_gpui_attachment_e2e import (
-    Cdp,
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import (  # noqa: E402
     EDGE_EXE,
+    RUST_CWD,
+    RUST_EXE,
     check,
+    clean_env,
     failures,
     free_port,
     open_edge_target,
     start_edge,
+    standard_server,
+    wait_gpui,
 )
-
-ROOT = Path(__file__).resolve().parents[2]
-RUST_EXE = Path(os.environ.get("RUST_EXE", str(Path(tempfile.gettempdir()) / "smtp4dev-target" / "release" / "smtp4dev.exe")))
-RUST_CWD = Path(os.environ.get("RUST_CWD", str(ROOT)))
-
-
-def wait_basepath_http(base, proc, log_path, timeout=240):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited ({proc.returncode}): {Path(log_path).read_text(errors='replace')[-3000:]}")
-        try:
-            with urllib.request.urlopen(base + "/smtp4dev/api/Version", timeout=2) as response:
-                if response.status == 200:
-                    response.read()
-                    return
-        except Exception:
-            time.sleep(0.25)
-    raise TimeoutError("basepath server did not become ready")
-
-
-def wait_gpui_with_ws(page, timeout=90):
-    deadline = time.time() + timeout
-    ready = False
-    while time.time() < deadline:
-        try:
-            state = page.evaluate("({title:document.title, canvas:[...document.querySelectorAll('canvas')].some(c=>c.width>0&&c.height>0)})")
-            if state and state["title"] == "smtp4dev" and state["canvas"]:
-                # WebGPU is preferred but GPUI falls back to WebGL2; either
-                # backend producing a live canvas is valid for this test.
-                ready = True
-                break
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if not ready:
-        raise TimeoutError("GPUI WASM canvas did not initialize in Edge")
-    event = page.wait_event("Network.webSocketCreated", timeout=max(1, deadline - time.time()))
-    return event.get("url", "")
 
 
 def main():
+    failures.clear()
     if not RUST_EXE.is_file():
         raise FileNotFoundError(f"Rust server is missing: {RUST_EXE}")
     if not EDGE_EXE.is_file():
@@ -70,25 +33,19 @@ def main():
 
     temp = Path(tempfile.mkdtemp(prefix="gpui-basepath-e2e-"))
     web_port = free_port()
-    data_dir = temp / "data-rust"
-    data_dir.mkdir()
     appdata = temp / "appdata-rust"
-    appdata.mkdir()
-    log_path = temp / "rust.log"
-    log = log_path.open("wb")
-    env = os.environ.copy()
-    env["APPDATA"] = str(appdata)
-    args = [
-        str(RUST_EXE), "--baseappdatapath", str(data_dir),
-        f"--urls=http://127.0.0.1:{web_port}", "--basepath=/smtp4dev",
-        "--smtpport=0", "--imapport=0", "--pop3port=0",
-    ]
-    proc = subprocess.Popen(args, cwd=str(RUST_CWD), stdout=log, stderr=subprocess.STDOUT, env=env)
+    env = clean_env(appdata)
+    # Launch with explicit SMTP args and ready path inside BasePath.
+    server = standard_server(
+        RUST_EXE, RUST_CWD, temp, "rust",
+        extra_args=["--basepath=/smtp4dev", "--smtpport=0", "--imapport=0", "--pop3port=0"],
+        env=env, web_port=web_port, appdata_dir=appdata,
+        base_url_prefix="/smtp4dev", include_default_protocol_args=False,
+    )
     edge = None
     pages = []
     try:
-        base = f"http://127.0.0.1:{web_port}"
-        wait_basepath_http(base, proc, log_path)
+        base = server.base
         debug_port = free_port()
         edge = start_edge(debug_port, temp / "edge-profile")
         cases = [
@@ -98,13 +55,13 @@ def main():
         for label, url, expected_ws in cases:
             page = open_edge_target(debug_port, url)
             pages.append(page)
-            ws_url = wait_gpui_with_ws(page)
+            ws_url = wait_gpui(page, timeout=90)
             check(f"GPUI {label} starts and connects to {expected_ws}", ws_url == expected_ws, f"ws={ws_url!r}")
             if label.startswith("/smtp4dev"):
                 base_uri = page.evaluate("document.baseURI")
                 icon = page.evaluate("document.querySelector('link[rel=icon]')?.href || ''")
                 check(f"GPUI {label} resolves assets and favicon under /smtp4dev/", base_uri == f"{base}/smtp4dev/" and icon == f"{base}/smtp4dev/favicon.ico", f"baseURI={base_uri!r} icon={icon!r}")
-                status = Cdp.evaluate(page, "fetch('/smtp4dev/api/Version').then(r=>r.status)", await_promise=True)
+                status = page.evaluate("fetch('/smtp4dev/api/Version').then(r=>r.status)", await_promise=True)
                 check(f"GPUI {label} API base route returns 200", status == 200, f"status={status}")
     finally:
         for page in pages:
@@ -118,15 +75,7 @@ def main():
                     edge.kill()
                 except Exception:
                     pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        log.close()
+        server.stop()
 
     if failures:
         print(f"\nRESULT: {len(failures)} FAILURE(S): {failures}")

@@ -24,6 +24,10 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -442,7 +446,7 @@ def launch_tui(exe, cwd, data_dir):
         "--relaytlsmode=None",
     ]
     # Do not redirect stdout/stderr: both Terminal.Gui and the Rust TUI require a real console.
-    proc = subprocess.Popen(args, cwd=str(cwd), creationflags=CREATE_NEW_CONSOLE)
+    proc = subprocess.Popen(args, cwd=str(cwd), creationflags=CREATE_NEW_CONSOLE, env=clean_env(Path(data_dir) / "appdata"))
     cs = ConsoleSession(proc)
     return proc, cs
 

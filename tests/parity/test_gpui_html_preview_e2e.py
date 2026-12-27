@@ -8,31 +8,35 @@ It also asserts the iframe is hidden for the plain-text tab.
 """
 import base64
 import json
-import os
 import smtplib
 import struct
-import subprocess
+import sys
 import tempfile
-import time
-import urllib.parse
 import urllib.request
 import zlib
-from email.message import EmailMessage
 from pathlib import Path
 
-from test_gpui_attachment_e2e import (
-    Cdp,
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import (  # noqa: E402
     EDGE_EXE,
+    RUST_CWD,
+    RUST_EXE,
     check,
+    clean_env,
+    e2e_command,
+    e2e_state,
     failures,
     free_port,
+    json_request,
     open_edge_target,
     start_edge,
+    standard_server,
+    wait_e2e,
+    wait_e2e_ready,
+    wait_for_js,
+    wait_gpui,
+    wait_until,
 )
-
-ROOT = Path(__file__).resolve().parents[2]
-RUST_EXE = Path(os.environ.get("RUST_EXE", str(Path(tempfile.gettempdir()) / "smtp4dev-target" / "debug" / "smtp4dev.exe")))
-RUST_CWD = Path(os.environ.get("RUST_CWD", str(ROOT)))
 
 
 def make_png(w, h, rgb):
@@ -47,48 +51,6 @@ def make_png(w, h, rgb):
         + chunk(b"IDAT", zlib.compress(raw))
         + chunk(b"IEND", b"")
     )
-
-
-def wait_server(base, process, log_path, timeout=120):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"server exited ({process.returncode}): {Path(log_path).read_text(errors='replace')[-2000:]}")
-        try:
-            with urllib.request.urlopen(base + "/api/Version", timeout=2) as response:
-                response.read()
-                return
-        except Exception:
-            time.sleep(0.25)
-    raise TimeoutError("server did not become ready")
-
-
-def wait_for(page, expression, timeout=40, await_promise=False):
-    deadline = time.time() + timeout
-    last = None
-    while time.time() < deadline:
-        try:
-            last = page.evaluate(expression, await_promise=await_promise)
-            if last:
-                return last
-        except Exception as error:
-            last = str(error)
-        time.sleep(0.25)
-    raise TimeoutError(f"timed out waiting for {expression}; last={last!r}")
-
-
-def wait_gpui(page, timeout=90):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            state = page.evaluate("({title:document.title, canvas:[...document.querySelectorAll('canvas')].some(c=>c.width>0&&c.height>0)})")
-            if state and state["title"] == "smtp4dev" and state["canvas"]:
-                event = page.wait_event("Network.webSocketCreated", timeout=max(1, deadline - time.time()))
-                return event.get("url", "")
-        except Exception:
-            pass
-        time.sleep(0.4)
-    raise TimeoutError("GPUI WASM canvas did not initialize in Edge")
 
 
 def build_message():
@@ -130,45 +92,56 @@ h1 {{ color: #cc0000; font-size: 22px; margin: 0 0 8px 0; }}
 
 
 def main():
+    failures.clear()
     if not RUST_EXE.is_file():
         raise FileNotFoundError(f"Rust server is missing: {RUST_EXE}")
     if not EDGE_EXE.is_file():
         raise FileNotFoundError(f"Microsoft Edge is missing: {EDGE_EXE}")
 
     temp = Path(tempfile.mkdtemp(prefix="gpui-html-preview-e2e-"))
-    data_dir = temp / "data"
-    data_dir.mkdir()
-    appdata = temp / "appdata"
-    appdata.mkdir()
     web_port = free_port()
     smtp_port = free_port()
-    log_path = temp / "rust.log"
-    log = log_path.open("wb")
-    env = os.environ.copy()
-    env["APPDATA"] = str(appdata)
-    args = [
-        str(RUST_EXE), "--baseappdatapath", str(data_dir),
-        f"--urls=http://127.0.0.1:{web_port}",
-        f"--smtpport={smtp_port}", "--imapport=0", "--pop3port=0",
-        "--allowremoteconnections-",
-    ]
-    proc = subprocess.Popen(args, cwd=str(RUST_CWD), stdout=log, stderr=subprocess.STDOUT, env=env)
+    appdata = temp / "appdata"
+    env = clean_env(appdata)
+    server = standard_server(
+        RUST_EXE, RUST_CWD, temp, "rust",
+        extra_args=[f"--smtpport={smtp_port}", "--imapport=0", "--pop3port=0", "--allowremoteconnections-"],
+        env=env, web_port=web_port, appdata_dir=appdata, include_default_protocol_args=False,
+    )
     edge = None
     pages = []
     try:
-        base = f"http://127.0.0.1:{web_port}"
-        wait_server(base, proc, log_path)
+        base = server.base
         with smtplib.SMTP("127.0.0.1", smtp_port, timeout=20) as smtp:
             smtp.sendmail("alice@example.com", ["bob@example.com"], build_message())
 
+        def find_message():
+            status, _, payload = json_request(base, "/api/Messages?page=1&pageSize=10")
+            if status != 200 or not payload.get("results"):
+                return None
+            return next((m for m in payload["results"] if m.get("subject") == "Real browser HTML preview E2E"), None)
+
+        message = wait_until(find_message, timeout=20, interval=0.15, description="preview message in API")
+        message_id = message["id"]
+
         debug_port = free_port()
         edge = start_edge(debug_port, temp / "edge-profile")
-        page = open_edge_target(debug_port, base + "/")
+        page = open_edge_target(debug_port, base + "/", scripts=["localStorage.setItem('smtp4dev-e2e-mode','1')"])
         pages.append(page)
         wait_gpui(page)
-        time.sleep(0.8)
-        # Select the message row in the GPUI canvas.
-        page.click(450, 245)
+        wait_e2e_ready(page)
+        e2e_command(page, {"cmd": "dismiss_getting_started"})
+        wait_e2e(page, lambda s: s.get("messagesCount", 0) >= 1, timeout=20, description="preview message list")
+
+        def open_preview():
+            e2e_command(page, {"cmd": "open_message", "id": message_id})
+            wait_e2e(page, lambda s: s.get("selectedMessage") == message_id and s.get("detailLoaded") is True, timeout=30, description="preview detail loaded")
+            e2e_command(page, {"cmd": "preview_tab", "tab": "html"})
+            wait_for_js(
+                page,
+                "(() => { const w=document.querySelector('#smtp4dev-browser-preview'); const f=w&&w.querySelector('iframe'); return !!(f&&f.contentDocument&&f.contentDocument.getElementById('heading')); })()",
+                timeout=45,
+            )
 
         def surface_state():
             return page.evaluate(
@@ -207,11 +180,7 @@ def main():
                 })()"""
             )
 
-        state = wait_for(
-            page,
-            "(() => { const w=document.querySelector('#smtp4dev-browser-preview'); const f=w&&w.querySelector('iframe'); return !!(f&&f.contentDocument&&f.contentDocument.getElementById('heading')); })()",
-            timeout=45,
-        )
+        open_preview()
         state = surface_state()
         check("Browser UI uses a real iframe browser preview surface", state.get("exists") and state.get("srcdoc"), repr(state))
         check("Browser preview document keeps sanitized markup and base target", state.get("srcdocHasBaseTarget") and not state.get("srcdocHasScript") and not state.get("srcdocHasOnclick"), repr(state))
@@ -231,22 +200,18 @@ def main():
         check("Browser preview iframe is positioned over the GPUI preview pane", wrap.get("w", 0) > 100 and frame.get("w", 0) > 100 and abs(frame.get("x", 0) - wrap.get("x", 0)) <= 1 and abs(frame.get("y", 0) - wrap.get("y", 0)) <= 1, f"wrap={wrap} frame={frame}")
 
         # Switching to the plain-text tab must hide the browser iframe.
-        page.click(782, 350)
-        time.sleep(0.8)
-        hidden_display = page.evaluate("document.querySelector('#smtp4dev-browser-preview')?.style.display")
+        e2e_command(page, {"cmd": "preview_tab", "tab": "plain"})
+        hidden_display = wait_for_js(page, "document.querySelector('#smtp4dev-browser-preview')?.style.display === 'none' ? 'none' : ''", timeout=15)
         check("Browser preview iframe hides on the plain-text tab", hidden_display == "none", repr(hidden_display))
 
         # Force dark mode via the persisted preview colour-scheme preference.
         page.evaluate("localStorage.setItem('smtp4dev-preview-color-scheme','dark')")
         page.call("Page.reload")
         wait_gpui(page)
-        time.sleep(0.8)
-        page.click(450, 245)
-        wait_for(
-            page,
-            "(() => { const w=document.querySelector('#smtp4dev-browser-preview'); const f=w&&w.querySelector('iframe'); return !!(f&&f.contentDocument&&f.contentDocument.getElementById('heading')); })()",
-            timeout=45,
-        )
+        wait_e2e_ready(page)
+        e2e_command(page, {"cmd": "dismiss_getting_started"})
+        wait_e2e(page, lambda s: s.get("messagesCount", 0) >= 1, timeout=25, description="reloaded message list")
+        open_preview()
         dark_state = surface_state()
         check("Forced dark mode inverts the real browser iframe", "invert(1)" in (dark_state.get("filter") or ""), repr(dark_state.get("filter")))
         check("Forced dark mode document still renders", dark_state.get("heading") == "Browser Preview", repr(dark_state.get("heading")))
@@ -262,15 +227,7 @@ def main():
                     edge.kill()
                 except Exception:
                     pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        log.close()
+        server.stop()
 
     if failures:
         print(f"\nRESULT: {len(failures)} FAILURE(S): {failures}")

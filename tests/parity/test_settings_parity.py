@@ -10,6 +10,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -74,14 +78,13 @@ def start_server(exe, cwd, label, temp, extra_args):
         f"--urls=http://127.0.0.1:{web_port}",
         "--smtpport=0", "--imapport=0", "--pop3port=0",
     ] + extra_args
-    env = os.environ.copy()
-    # APPDATA isolates the Rust server (it persists under --baseappdatapath,
-    # or under APPDATA without it). On Windows the .NET reference resolves
-    # SpecialFolder.ApplicationData via the known-folder API and ignores this
-    # override, so main() backs up/restores the real appsettings.json too.
+    # APPDATA/XDG_CONFIG_HOME isolate the Rust server (it persists under
+    # --baseappdatapath, or under APPDATA without it). On Windows the .NET
+    # reference resolves SpecialFolder.ApplicationData via the known-folder API
+    # and ignores this override, so main() backs up/restores the real
+    # appsettings.json too.
     appdata = temp / f"appdata-{label}"
-    appdata.mkdir(exist_ok=True)
-    env["APPDATA"] = str(appdata)
+    env = clean_env(appdata)
     process = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, env=env)
     url = f"http://127.0.0.1:{web_port}"
     wait_ready(url, process, log_path)

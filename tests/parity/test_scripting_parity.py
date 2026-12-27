@@ -13,6 +13,7 @@ Usage:
 """
 import base64
 import json
+import re
 import os
 import shutil
 import socket
@@ -24,6 +25,10 @@ import urllib.request
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
@@ -105,6 +110,25 @@ def normalize_cram(out):
     return [("334 <CHALLENGE>\r\n" if x.startswith("334 ") else x) for x in out]
 
 
+def normalize_smtp(out):
+    """Normalize the documented Rust SMTP extensions (enhanced codes/EHLO caps)."""
+    extra_caps = {"PIPELINING", "CHUNKING", "DSN", "ENHANCEDSTATUSCODES"}
+    normalized = []
+    for item in out:
+        text = item.replace("\r\n", "\n")
+        text = "\n".join(
+            line for line in text.split("\n")
+            if not (line.startswith("250-") and line[4:].strip() in extra_caps)
+        )
+        text = re.sub(r"(?m)^(\d{3}) [245]\.\d+\.\d+ ", r"\1 ", text)
+        normalized.append(text.replace("\n", "\r\n"))
+    return normalized
+
+
+def same_smtp(a, b):
+    return normalize_smtp(a) == normalize_smtp(b)
+
+
 def smtp_data_case(port, subject, body="hello", from_header=None):
     s = socket.create_connection(("127.0.0.1", port), timeout=5)
     out = [recv_reply(s, 0.3)]
@@ -151,7 +175,8 @@ class Pair:
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d)
             (d / "appsettings.json").write_text(json.dumps({"ServerOptions": self.server_options}), encoding="utf-8")
-        env = os.environ.copy()
+        ref_env = clean_env(self.tmp_ref / "appdata")
+        rust_env = clean_env(self.tmp_rust / "appdata")
         ref_url = f"http://127.0.0.1:{self.ref_ports['web']}"
         rust_url = f"http://127.0.0.1:{self.rust_ports['web']}"
         ref_args = [str(REF_EXE), "--baseappdatapath", str(self.tmp_ref), "--urls=" + ref_url,
@@ -159,8 +184,8 @@ class Pair:
         rust_args = [str(RUST_EXE), "--baseappdatapath", str(self.tmp_rust), "--urls=" + rust_url,
                      f"--smtpport={self.rust_ports['smtp']}", f"--imapport={self.rust_ports['imap']}", f"--pop3port={self.rust_ports['pop3']}"]
         self.procs = [
-            subprocess.Popen(ref_args, cwd=str(REF_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-            subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            subprocess.Popen(ref_args, cwd=str(REF_CWD), env=ref_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=rust_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
         ]
         check(f"{self.label}: reference server starts", wait_up(ref_url))
         check(f"{self.label}: Rust server starts", wait_up(rust_url))
@@ -221,7 +246,7 @@ def run_hooks():
     with Pair("hooks", {"web": 6011, "smtp": 6012, "imap": 6013, "pop3": 6014},
               {"web": 6021, "smtp": 6022, "imap": 6023, "pop3": 6024}, opts) as pair:
         a, b = pair.both_session(["EHLO t", "NOOP num", "NOOP str", "NOOP false", "NOOP err", "NOOP run", "NOOP props", "NOOP disconnect"])
-        check("Command hook response variants match reference", a == b, f"ref={a!r} rust={b!r}")
+        check("Command hook response variants match reference", same_smtp(a, b), f"ref={a!r} rust={b!r}")
         check("Command hook numeric/string/false/error/runtime responses present",
               any(x.startswith("441 Command rejected by CommandValidationExpression") for x in a)
               and any("554 custom command reject" in x for x in a)
@@ -243,7 +268,7 @@ def run_hooks():
         ]:
             steps = ["EHLO t", "MAIL FROM:<a@b>", f"RCPT TO:<{rcpt}>"]
             a, b = pair.both_session(steps)
-            check(f"Recipient hook {label} matches reference", a == b, f"ref={a!r} rust={b!r}")
+            check(f"Recipient hook {label} matches reference", same_smtp(a, b), f"ref={a!r} rust={b!r}")
             check(f"Recipient hook {label} yields {expect}", a[-1].strip() == expect, f"ref={a!r}")
 
         for subj, expect in [
@@ -258,7 +283,7 @@ def run_hooks():
         ]:
             header = "a@b.test" if subj == "props" else None
             a, b = pair.both_connect(lambda port, s=subj, h=header: smtp_data_case(port, s, from_header=h))
-            check(f"Message hook {subj} matches reference", a == b, f"ref={a!r} rust={b!r}")
+            check(f"Message hook {subj} matches reference", same_smtp(a, b), f"ref={a!r} rust={b!r}")
             check(f"Message hook {subj} yields {expect}", a[5].strip() == expect, f"ref={a!r}")
 
 
@@ -289,20 +314,20 @@ def run_credentials():
             ("disconnect", "disc", "<EOF>"),
         ]:
             a, b = pair.both_session(plain(user))
-            check(f"Credentials hook {label} matches reference", a == b, f"ref={a!r} rust={b!r}")
+            check(f"Credentials hook {label} matches reference", same_smtp(a, b), f"ref={a!r} rust={b!r}")
             check(f"Credentials hook {label} yields {expect}", a[-1].strip() == expect, f"ref={a!r}")
 
         # CRAM-MD5 exposes Challenge/ChallengeResponse/Username and Type=CRAMMD5.
         cram_resp = base64.b64encode(b"cramuser 00112233445566778899aabbccddeeff").decode()
         a, b = pair.both_session(["EHLO t", "AUTH CRAM-MD5", cram_resp])
-        check("Credentials hook CRAM-MD5 object properties match reference", normalize_cram(a) == normalize_cram(b), f"ref={a!r} rust={b!r}")
+        check("Credentials hook CRAM-MD5 object properties match reference", normalize_cram(normalize_smtp(a)) == normalize_cram(normalize_smtp(b)), f"ref={a!r} rust={b!r}")
         check("Credentials hook CRAM-MD5 sees CRAMMD5 type and challenge fields",
               a[-1].strip() == "555 cramuser|true|true", f"ref={a!r}")
 
         # XOAUTH2 exposes Username/AccessToken and Type=USERNAME_ACESSTOKEN.
         xo = base64.b64encode(b"user=xuser\x01auth=Bearer tok123\x01\x01").decode()
         a, b = pair.both_session(["EHLO t", "AUTH XOAUTH2 " + xo])
-        check("Credentials hook XOAUTH2 object properties match reference", a == b, f"ref={a!r} rust={b!r}")
+        check("Credentials hook XOAUTH2 object properties match reference", same_smtp(a, b), f"ref={a!r} rust={b!r}")
         check("Credentials hook XOAUTH2 sees token credential type/fields",
               a[-1].strip() == "555 xuser|tok123|tok123", f"ref={a!r}")
 
@@ -322,7 +347,6 @@ def run_invalid_scripts():
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
         (d / "appsettings.json").write_text(json.dumps({"ServerOptions": opts}), encoding="utf-8")
-    env = os.environ.copy()
     logs = []
     procs = []
     for label, exe, cwd, d, web, smtp in [
@@ -333,7 +357,7 @@ def run_invalid_scripts():
         log = open(log_path, "wb")
         p = subprocess.Popen([str(exe), "--baseappdatapath", str(d), "--urls=f" + "http://127.0.0.1:%d" % web,
                               f"--smtpport={smtp}", "--imapport=0", "--pop3port=0"],
-                             cwd=str(cwd), env=env, stdout=log, stderr=subprocess.STDOUT)
+                             cwd=str(cwd), env=clean_env(d / "appdata"), stdout=log, stderr=subprocess.STDOUT)
         procs.append(p); logs.append((label, log, log_path))
     codes = {}
     for (label, log, log_path), p in zip(logs, procs):

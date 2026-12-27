@@ -23,6 +23,10 @@ import time
 import urllib.request
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -63,7 +67,8 @@ def start_server(exe, cwd, data_dir, web_port, smtp_port, imap_port, pop3_port, 
     args = [str(exe), "--baseappdatapath", str(data_dir), f"--urls=http://127.0.0.1:{web_port}",
             f"--smtpport={smtp_port}", f"--imapport={imap_port}", f"--pop3port={pop3_port}"]
     log = open(log_path, "wb")
-    proc = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT)
+    appdata = Path(data_dir).parent / f"appdata-{Path(data_dir).name}-{Path(log_path).stem}"
+    proc = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, env=clean_env(appdata))
     return proc, log
 
 

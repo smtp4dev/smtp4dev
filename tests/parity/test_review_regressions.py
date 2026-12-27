@@ -252,6 +252,49 @@ def test_settings_paths():
             stop(proc, log)
 
 
+def test_api_compatibility_edges():
+    with tempfile.TemporaryDirectory(prefix="smtp4dev-review-edges-") as temp_name:
+        temp = Path(temp_name)
+        data = temp / "data"; data.mkdir()
+        appdata = temp / "appdata"; appdata.mkdir()
+        env = clean_env(appdata)
+        proc, log, base, _ = start_server(RUST_CWD, data, ["--baseappdatapath", str(data)], env, temp / "rust.log")
+        try:
+            missing = "00000000-0000-0000-0000-000000000001"
+            st, headers, body = request(base, "/api/Version", method="HEAD")
+            check("HEAD /api/Version matches MVC 405 with Allow: GET",
+                  st == 405 and headers.get("allow") == "GET" and body == b"",
+                  f"status={st} allow={headers.get('allow')!r} body={body[:80]!r}")
+            st, headers, body = request(base, "/api/Messages/send")
+            problem = json.loads(body) if body else {}
+            check("GET /api/Messages/send falls through to {id} validation problem",
+                  st == 400 and "application/problem+json" in headers.get("content-type", "")
+                  and problem.get("status") == 400
+                  and problem.get("errors", {}).get("id") == ["The value 'send' is not valid."],
+                  f"status={st} ct={headers.get('content-type')!r} body={body[:200]!r}")
+            for path in (f"/api/Sessions/{missing}", f"/api/Sessions/{missing}/log"):
+                st, headers, body = request(base, path)
+                problem = json.loads(body) if body else {}
+                check(f"{path} returns ProblemDetails 404",
+                      st == 404 and "application/problem+json" in headers.get("content-type", "")
+                      and problem.get("status") == 404 and problem.get("title") == "Not Found"
+                      and problem.get("type") == "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+                      f"status={st} ct={headers.get('content-type')!r} body={body[:200]!r}")
+            for suffix in ("plaintext", "html"):
+                st, headers, body = request(base, f"/api/Messages/{missing}/{suffix}")
+                check(f"/api/Messages/{{id}}/{suffix} 404 carries no-store cache headers",
+                      st == 404
+                      and headers.get("cache-control") == "no-store,no-cache"
+                      and headers.get("pragma") == "no-cache"
+                      and b"was not found" in body,
+                      f"status={st} cache={headers.get('cache-control')!r} pragma={headers.get('pragma')!r} body={body[:120]!r}")
+            st, headers, body = request(base, "/hubs/notifications/negotiate")
+            check("GET /hubs/notifications/negotiate matches MVC 405", st == 405 and body == b"",
+                  f"status={st} ct={headers.get('content-type')!r} body={body[:120]!r}")
+        finally:
+            stop(proc, log)
+
+
 def test_auth_basepath_and_ipv6():
     with tempfile.TemporaryDirectory(prefix="smtp4dev-review-auth-") as temp_name:
         temp = Path(temp_name)
@@ -309,13 +352,17 @@ def test_auth_basepath_and_ipv6():
                   f"paths={sorted(set(spec.get('paths', {}).keys()) ^ expected_paths)}")
             schemas = (spec.get("components") or {}).get("schemas", {})
             required_schemas = {
-                "MessageSummary", "Message", "MessageAnalysisDetails", "Server", "Session",
+                "MessageSummary", "Message2", "MessageAnalysisDetails", "Server", "Session2",
                 "SessionSummary", "Mailbox", "MailboxOptions", "LogEntry", "VersionInfo",
-                "ClientSettings", "PagedResult_MessageSummary", "PagedResult_SessionSummary",
+                "ClientSettings", "PagedResultOfMessageSummary", "PagedResultOfSessionSummary",
                 "ProblemDetails", "MessageRelayOptions",
             }
             check("OpenAPI exposes typed component schemas", required_schemas <= set(schemas.keys()),
                   f"missing={sorted(required_schemas - set(schemas.keys()))}")
+            check("OpenAPI uses reference detail and paged-result schema names and refs",
+                  spec.get("paths", {}).get("/api/Messages", {}).get("get", {}).get("responses", {}).get("200", {}).get("content", {}).get("application/json", {}).get("schema", {}).get("$ref") == "#/components/schemas/PagedResultOfMessageSummary"
+                  and spec.get("paths", {}).get("/api/Messages/{id}", {}).get("get", {}).get("responses", {}).get("200", {}).get("content", {}).get("application/json", {}).get("schema", {}).get("$ref") == "#/components/schemas/Message2"
+                  and spec.get("paths", {}).get("/api/Sessions/{id}", {}).get("get", {}).get("responses", {}).get("200", {}).get("content", {}).get("application/json", {}).get("schema", {}).get("$ref") == "#/components/schemas/Session2")
             check("OpenAPI schemas use field properties and OpenAPI 3.0 nullability",
                   {"id", "subject", "analysis", "spamSymbols"} <= set(schemas.get("MessageSummary", {}).get("properties", {}).keys())
                   and schemas.get("MessageSummary", {}).get("properties", {}).get("from", {}).get("nullable") is True,
@@ -392,6 +439,7 @@ def main():
     test_api_contract_and_persistence()
     test_settings_paths()
     test_auth_basepath_and_ipv6()
+    test_api_compatibility_edges()
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
     return 1 if failures else 0
 

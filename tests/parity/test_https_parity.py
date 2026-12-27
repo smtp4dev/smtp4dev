@@ -26,6 +26,10 @@ import tempfile
 import time
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -126,7 +130,7 @@ def version_bodies_match(ref_body, rust_body):
 
 
 def start_server(exe, cwd, data_dir, args, env_extra, log_path):
-    env = os.environ.copy()
+    env = clean_env(Path(data_dir) / "appdata")
     env.update(env_extra)
     log = open(log_path, "wb")
     proc = subprocess.Popen([str(exe)] + args, cwd=str(cwd), env=env, stdout=log, stderr=subprocess.STDOUT)

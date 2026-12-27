@@ -26,6 +26,10 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -305,7 +309,8 @@ class Pair:
             th = threading.Thread(target=server.serve_forever, daemon=True)
             th.start()
             self.relay_threads.append(th)
-        env = os.environ.copy()
+        ref_env = clean_env(self.tmp_ref / "appdata")
+        rust_env = clean_env(self.tmp_rust / "appdata")
         ref_args = [
             str(REF_EXE), "--baseappdatapath", str(self.tmp_ref),
             "--urls=" + self.ref_url,
@@ -326,8 +331,8 @@ class Pair:
             f"--relaysmtpport={self.rust_relay.server_address[1]}",
             "--relaytlsmode=None",
         ] + self.rust_extra
-        rp = subprocess.Popen(ref_args, cwd=str(REF_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        sp = subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rp = subprocess.Popen(ref_args, cwd=str(REF_CWD), env=ref_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sp = subprocess.Popen(rust_args, cwd=str(RUST_CWD), env=rust_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs = [rp, sp]
         check(f"{self.label}: reference server starts", wait_up(self.ref_url))
         check(f"{self.label}: Rust server starts", wait_up(self.rust_url))
@@ -680,6 +685,41 @@ def run_operations():
         for label, base in (("ref", pair.ref_url), ("rust", pair.rust_url)):
             st, _, j = http_json(base, "/api/Sessions?page=1&pageSize=20")
             check(f"Sessions empty after delete-all on {label}", st == 200 and j["rowCount"] == 0)
+
+        # MVC routing/error edge parity (HEAD, GET send fallback, missing session/body 404s, negotiate GET).
+        import uuid as _uuid
+        _missing = str(_uuid.uuid4())
+        ra = http_req(pair.ref_url, "/api/Version", method="HEAD")
+        rb = http_req(pair.rust_url, "/api/Version", method="HEAD")
+        check("HEAD /api/Version status/Allow/body parity",
+              ra[0] == rb[0] == 405 and ra[1].get("allow") == rb[1].get("allow") and ra[2] == rb[2],
+              f"ref={ra[:2]} rust={rb[:2]}")
+        ra = http_req(pair.ref_url, "/api/Messages/send")
+        rb = http_req(pair.rust_url, "/api/Messages/send")
+        ja = json.loads(ra[2]) if ra[2] else {}; jb = json.loads(rb[2]) if rb[2] else {}
+        ja.pop("traceId", None); jb.pop("traceId", None)
+        check("GET /api/Messages/send validation problem parity",
+              ra[0] == rb[0] == 400 and ra[1].get("content-type") == rb[1].get("content-type") and ja == jb,
+              f"ref={ra[0]} {ra[1].get('content-type')} {ja} rust={rb[0]} {rb[1].get('content-type')} {jb}")
+        for suffix in (f"/api/Sessions/{_missing}", f"/api/Sessions/{_missing}/log"):
+            ra = http_req(pair.ref_url, suffix); rb = http_req(pair.rust_url, suffix)
+            ja = json.loads(ra[2]) if ra[2] else {}; jb = json.loads(rb[2]) if rb[2] else {}
+            ja.pop("traceId", None); jb.pop("traceId", None)
+            check(f"{suffix} ProblemDetails parity",
+                  ra[0] == rb[0] == 404 and ra[1].get("content-type") == rb[1].get("content-type") and ja == jb,
+                  f"ref={ra[0]} {ja} rust={rb[0]} {jb}")
+        for suffix in (f"/api/Messages/{_missing}/plaintext", f"/api/Messages/{_missing}/html"):
+            ra = http_req(pair.ref_url, suffix); rb = http_req(pair.rust_url, suffix)
+            check(f"{suffix} 404 cache/body parity",
+                  ra[0] == rb[0] == 404 and ra[1].get("cache-control") == rb[1].get("cache-control")
+                  and ra[1].get("pragma") == rb[1].get("pragma") and ra[1].get("content-type") == rb[1].get("content-type")
+                  and ra[2] == rb[2],
+                  f"ref={ra[0]} {ra[1]} rust={rb[0]} {rb[1]}")
+        ra = http_req(pair.ref_url, "/hubs/notifications/negotiate")
+        rb = http_req(pair.rust_url, "/hubs/notifications/negotiate")
+        check("GET /hubs/notifications/negotiate 405 parity",
+              ra[0] == rb[0] == 405 and ra[2] == rb[2],
+              f"ref={ra[:2]} {ra[2][:80]!r} rust={rb[:2]} {rb[2][:80]!r}")
 
         # ServerLog endpoints and clear.
         for path in ("/api/ServerLog/entries", "/api/ServerLog/entries?level=Error", "/api/ServerLog/entries?search=API", "/api/ServerLog/sources", "/api/ServerLog/levels"):

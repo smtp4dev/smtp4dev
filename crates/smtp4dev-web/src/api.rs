@@ -224,6 +224,22 @@ fn uuid_validation_problem(value: &str) -> Response {
 
 pub fn status_text(status: StatusCode, msg: impl Into<String>) -> Response { plain_resp(status, msg) }
 
+pub(crate) fn uuid_validation_problem_response(value: &str) -> Response { uuid_validation_problem(value) }
+
+fn problem_not_found() -> Response {
+    let trace = format!("00-{}-{}-00", Uuid::new_v4().simple(), &Uuid::new_v4().simple().to_string()[..16]);
+    let body = json!({
+        "type": "https://tools.ietf.org/html/rfc9110#section-15.5.5",
+        "title": "Not Found",
+        "status": 404,
+        "traceId": trace,
+    });
+    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/problem+json; charset=utf-8"));
+    *resp.status_mut() = StatusCode::NOT_FOUND;
+    resp
+}
+
 fn etag_for(key: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(key.as_bytes());
@@ -475,13 +491,13 @@ pub async fn message_source(State(state): State<Arc<AppState>>, Path(id): Path<S
 )]
 pub async fn message_plaintext(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return cache_no_store(not_found_msg(format!("Message with id {id} was not found."))); };
     if dbm.mime_parse_error.is_some() {
-        return text_ok(mime::body_text_from_raw(&dbm.data, dbm.session_encoding.as_deref()));
+        return cache_no_store(text_ok(mime::body_text_from_raw(&dbm.data, dbm.session_encoding.as_deref())));
     }
     match mime::get_plain_text_body(&dbm.data) {
         Some(t) => cache_no_store(text_ok(t)),
-        None => plain_not_found_msg("MIME message does not have a plain text body"),
+        None => cache_no_store(plain_not_found_msg("MIME message does not have a plain text body")),
     }
 }
 
@@ -503,11 +519,11 @@ pub async fn message_plaintext(State(state): State<Arc<AppState>>, Path(id): Pat
 )]
 pub async fn message_html(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
-    if dbm.mime_parse_error.is_some() { return plain_not_found_msg("Message does not have a HTML body"); }
+    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return cache_no_store(not_found_msg(format!("Message with id {id} was not found."))); };
+    if dbm.mime_parse_error.is_some() { return cache_no_store(plain_not_found_msg("Message does not have a HTML body")); }
     match mime::get_html_body(&dbm.data) {
         Some(html) => cache_no_store(text_ok(mime::rewrite_cid_urls(&html, id, &dbm.data))),
-        None => plain_not_found_msg("Message does not have a HTML body"),
+        None => cache_no_store(plain_not_found_msg("Message does not have a HTML body")),
     }
 }
 
@@ -1370,13 +1386,13 @@ pub async fn sessions_list(State(state): State<Arc<AppState>>, Query(q): Query<H
         (status = 200, description = "Session detail", body = Session, content_type = "application/json"),
         (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
-        (status = 404, description = "Session not found"),
+        (status = 404, description = "Session not found", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
     ),
 )]
 pub async fn session_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return empty(StatusCode::NOT_FOUND); };
+    let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return problem_not_found(); };
     let mut warnings = Vec::new();
     if s.has_bare_line_feed { warnings.push(SessionWarning { details: "Session contains bare line feeds (LF without CR). RFC 5321 requires CRLF line endings.".into() }); }
     json_resp(&Session {
@@ -1406,13 +1422,13 @@ fn smtp_error_type_name(v: i32) -> &'static str {
         (status = 200, description = "Session transcript log", body = String, content_type = "text/plain"),
         (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
-        (status = 404, description = "Session not found"),
+        (status = 404, description = "Session not found", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
     ),
 )]
 pub async fn session_log(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return empty(StatusCode::NOT_FOUND); };
+    let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return problem_not_found(); };
     text_ok(s.log.unwrap_or_default())
 }
 
@@ -1635,6 +1651,7 @@ pub async fn swagger_json(State(state): State<Arc<AppState>>, headers: HeaderMap
     doc.servers = Some(vec![utoipa::openapi::Server::new(server_url)]);
     let mut value = serde_json::to_value(&doc).unwrap_or(Value::Null);
     openapi_30_compat(&mut value);
+    apply_reference_schema_names(&mut value);
     let body = serde_json::to_vec(&value).unwrap_or_default();
     let mut resp = Response::new(Body::from(body));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
@@ -1682,6 +1699,54 @@ fn openapi_30_compat(value: &mut Value) {
     }
 }
 
+/// Rename generic/nested utoipa schemas to the names emitted by the 3.21.0
+/// NSwag document so generated clients can reference the same component names.
+fn apply_reference_schema_names(value: &mut Value) {
+    const RENAMES: &[(&str, &str)] = &[
+        ("PagedResult_MessageSummary", "PagedResultOfMessageSummary"),
+        ("PagedResult_SessionSummary", "PagedResultOfSessionSummary"),
+        ("Message", "Message2"),
+        ("Session", "Session2"),
+    ];
+    let Some(root) = value.as_object_mut() else { return; };
+    if let Some(schemas) = root
+        .get_mut("components")
+        .and_then(Value::as_object_mut)
+        .and_then(|components| components.get_mut("schemas"))
+        .and_then(Value::as_object_mut)
+    {
+        for (old, new) in RENAMES {
+            if let Some(schema) = schemas.remove(*old) {
+                schemas.insert((*new).to_string(), schema);
+            }
+        }
+    }
+    fn rewrite_refs(node: &mut Value) {
+        match node {
+            Value::Object(map) => {
+                if let Some(Value::String(reference)) = map.get_mut("$ref") {
+                    for (old, new) in RENAMES {
+                        let suffix = format!("/{old}");
+                        if let Some(prefix) = reference.strip_suffix(&suffix) {
+                            *reference = format!("{prefix}/{new}");
+                        }
+                    }
+                }
+                for child in map.values_mut() {
+                    rewrite_refs(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    rewrite_refs(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    rewrite_refs(value);
+}
+
 #[cfg(test)]
 mod openapi_tests {
     use super::*;
@@ -1689,6 +1754,7 @@ mod openapi_tests {
     fn generated_document() -> serde_json::Value {
         let mut doc = serde_json::to_value(api_openapi_router().into_openapi()).unwrap();
         openapi_30_compat(&mut doc);
+        apply_reference_schema_names(&mut doc);
         doc
     }
 
@@ -1716,19 +1782,19 @@ mod openapi_tests {
         assert!(paths["/api/Sessions/*"]["delete"].is_object());
         let schemas = doc["components"]["schemas"].as_object().expect("schemas");
         for schema in [
-            "MessageSummary", "Message", "MessageAnalysisDetails", "Server", "Session",
+            "MessageSummary", "Message2", "MessageAnalysisDetails", "Server", "Session2",
             "SessionSummary", "Mailbox", "MailboxFolder", "MailboxOptions", "UserOptions",
             "LogEntry", "VersionInfo", "ClientSettings", "MessageRelayOptions",
-            "ProblemDetails", "MessageSendForm", "PagedResult_MessageSummary",
-            "PagedResult_SessionSummary",
+            "ProblemDetails", "MessageSendForm", "PagedResultOfMessageSummary",
+            "PagedResultOfSessionSummary",
         ] {
             assert!(schemas.contains_key(schema), "missing schema {schema}");
         }
         assert_eq!(schemas["MessageSummary"]["properties"]["from"]["nullable"], true);
         assert!(schemas["MessageSummary"]["properties"]["from"].get("type").and_then(serde_json::Value::as_str) == Some("string"));
-        assert_eq!(schemas["Message"]["properties"]["parts"]["type"], "array");
+        assert_eq!(schemas["Message2"]["properties"]["parts"]["type"], "array");
         assert_eq!(
-            schemas["Message"]["properties"]["parts"]["items"]["$ref"],
+            schemas["Message2"]["properties"]["parts"]["items"]["$ref"],
             "#/components/schemas/MessageEntitySummary"
         );
         let security = &doc["components"]["securitySchemes"]["basicAuth"];
@@ -1749,7 +1815,7 @@ mod openapi_tests {
         }
         assert_eq!(
             messages_get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-            "#/components/schemas/PagedResult_MessageSummary"
+            "#/components/schemas/PagedResultOfMessageSummary"
         );
         let id_params = doc["paths"]["/api/Messages/{id}"]["get"]["parameters"].as_array().expect("id params");
         assert!(id_params.iter().any(|p| p["name"] == "id" && p["in"] == "path" && p["schema"]["format"] == "uuid"));

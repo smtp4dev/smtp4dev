@@ -17,6 +17,10 @@ import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -72,11 +76,7 @@ def start_server(exe, cwd, label, temp):
         f"--urls=http://127.0.0.1:{web}",
         f"--smtpport={smtp}", f"--imapport={imap}", f"--pop3port={pop3}",
     ]
-    env = os.environ.copy()
-    if label == "rust":
-        appdata = temp / "appdata-rust"
-        appdata.mkdir(exist_ok=True)
-        env["APPDATA"] = str(appdata)
+    env = clean_env(temp / f"appdata-{label}")
     process = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, env=env)
     url = f"http://127.0.0.1:{web}"
     wait_ready(url, process, log_path)
@@ -98,6 +98,9 @@ def normalize_text(text, endpoint, label):
     text = re.sub(rf"(?<!\d){endpoint['smtp']}(?!\d)", "<SMTP>", text)
     text = re.sub(rf"(?<!\d){endpoint['web']}(?!\d)", "<WEB>", text)
     text = re.sub(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [+-]\d{2}:\d{2} \[[A-Z]{3}\] )?(?:\.NET Core runtime version|Rust runtime version): .*$", lambda m: (m.group(1) or "") + "<RUNTIME>", text, flags=re.M)
+    # Rust adds the documented ImapTlsMode setting and reports IMAP TLS mode in listener logs.
+    text = text.replace('ImapTlsMode: "None" ', "").replace("ImapTlsMode: None ", "")
+    text = re.sub(r"(IMAP Server is listening on port <IMAP> \([^)]*\)) with TLS mode None", r"\1", text)
     # Rust reports its own 4.x build version instead of the 3.21.0 reference version.
     text = re.sub(
         r'(smtp4dev version )("[^"\r\n]*"|\S+)',

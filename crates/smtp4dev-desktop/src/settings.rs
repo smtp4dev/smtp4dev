@@ -818,6 +818,7 @@ fn focus_settings_field(
     window: &mut Window,
     cx: &mut Context<DesktopApp>,
 ) {
+    app.e2e_last_focused_settings_field = Some(field.to_string());
     if field == "clientPageSize" {
         let entity = app.client_page_size_input.clone();
         entity.update(cx, |state, cx| state.focus(window, cx));
@@ -909,15 +910,18 @@ fn apply_settings_validation_error(
         if let Some(tab) = settings_tab_for_field(field) {
             app.settings_tab = tab.into();
         }
+        let offset = settings_scroll_offset_for_field(field);
+        app.e2e_last_settings_scroll_offset = offset;
         app.settings_scroll
-            .set_offset(gpui_fluent_ui::point(px(0.), px(settings_scroll_offset_for_field(field))));
+            .set_offset(gpui_fluent_ui::point(px(0.), px(offset)));
         focus_settings_field(app, field, window, cx);
     } else {
+        app.e2e_last_settings_scroll_offset = 0.0;
         app.settings_scroll.set_offset(gpui_fluent_ui::point(px(0.), px(0.)));
     }
 }
 
-fn save_settings(app: &mut DesktopApp, window: &mut Window, cx: &mut Context<DesktopApp>) {
+pub(crate) fn save_settings(app: &mut DesktopApp, window: &mut Window, cx: &mut Context<DesktopApp>) {
     if app.settings_saving { return; }
     app.settings_error = None;
     app.settings_field_errors.clear();

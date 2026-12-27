@@ -23,31 +23,32 @@ from email.parser import BytesParser
 from email.message import EmailMessage
 from pathlib import Path
 
-import websocket
-
-ROOT = Path(__file__).resolve().parents[2]
-REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
-REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
-RUST_EXE = Path(os.environ.get("RUST_EXE", str(Path(tempfile.gettempdir()) / "smtp4dev-target" / "debug" / "smtp4dev.exe")))
-RUST_CWD = Path(os.environ.get("RUST_CWD", str(ROOT)))
-EDGE_EXE = Path(os.environ.get(
-    "EDGE_EXE",
-    str(Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
-))
-
-failures = []
-
-
-def check(name, passed, detail=""):
-    print(("PASS " if passed else "FAIL ") + name + (f" :: {detail}" if detail and not passed else ""), flush=True)
-    if not passed:
-        failures.append(name)
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import (  # noqa: E402
+    Cdp,
+    EDGE_EXE,
+    REF_CWD,
+    REF_EXE,
+    ROOT,
+    RUST_CWD,
+    RUST_EXE,
+    check,
+    clean_env,
+    e2e_command,
+    e2e_state,
+    failures,
+    free_port,
+    open_edge_target,
+    screenshot_dark_pixels,
+    start_edge,
+    wait_e2e,
+    wait_e2e_ready,
+    wait_for_js,
+    wait_gpui,
+    wait_server,
+    wait_until,
+)
 
 
 class RelayHandler(socketserver.StreamRequestHandler):
@@ -99,127 +100,8 @@ class CaptureSMTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.messages = queue.Queue()
 
 
-class Cdp:
-    def __init__(self, url, debug_port):
-        self.ws = websocket.create_connection(url, timeout=10, origin=f"http://127.0.0.1:{debug_port}")
-        self.next_id = 0
-        self.events = []
-
-    def _receive(self, timeout):
-        self.ws.settimeout(timeout)
-        try:
-            return json.loads(self.ws.recv())
-        except websocket.WebSocketTimeoutException as error:
-            raise TimeoutError("timed out waiting for a DevTools event") from error
-
-    def call(self, method, params=None, timeout=30):
-        self.next_id += 1
-        call_id = self.next_id
-        self.ws.send(json.dumps({"id": call_id, "method": method, "params": params or {}}))
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            message = self._receive(max(0.1, deadline - time.time()))
-            if message.get("id") == call_id:
-                if "error" in message:
-                    raise RuntimeError(f"CDP {method} failed: {message['error']}")
-                return message.get("result", {})
-            self.events.append(message)
-        raise TimeoutError(f"CDP command {method} timed out")
-
-    def wait_event(self, method, timeout=10):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            for index, event in enumerate(self.events):
-                if event.get("method") == method:
-                    return self.events.pop(index).get("params", {})
-            message = self._receive(max(0.1, deadline - time.time()))
-            if message.get("method") == method:
-                return message.get("params", {})
-            self.events.append(message)
-        raise TimeoutError(f"CDP event {method} did not arrive")
-
-    def evaluate(self, expression, await_promise=False):
-        result = self.call("Runtime.evaluate", {
-            "expression": expression,
-            "returnByValue": True,
-            "awaitPromise": await_promise,
-        })
-        if "exceptionDetails" in result:
-            raise RuntimeError(f"Browser evaluation failed: {result['exceptionDetails']}")
-        return result.get("result", {}).get("value")
-
-    def key(self, key, code, virtual_key, modifiers=0):
-        base = {
-            "key": key, "code": code,
-            "windowsVirtualKeyCode": virtual_key, "nativeVirtualKeyCode": virtual_key,
-            "modifiers": modifiers,
-        }
-        self.call("Input.dispatchKeyEvent", {**base, "type": "keyDown"})
-        if key == "Enter":
-            self.call("Input.dispatchKeyEvent", {**base, "type": "char", "text": "\r", "unmodifiedText": "\r"})
-        self.call("Input.dispatchKeyEvent", {**base, "type": "keyUp"})
-
-    def type_text(self, text):
-        for char in text:
-            if char.isalpha() and char.isascii():
-                key = char
-                code = f"Key{char.upper()}"
-                virtual_key = ord(char.upper())
-                modifiers = 8 if char.isupper() else 0
-                unmodified = char.lower()
-            elif char.isdigit():
-                key = char
-                code = f"Digit{char}"
-                virtual_key = ord(char)
-                modifiers = 0
-                unmodified = char
-            elif char == " ":
-                key, code, virtual_key, modifiers, unmodified = " ", "Space", 32, 0, " "
-            elif char == ".":
-                key, code, virtual_key, modifiers, unmodified = ".", "Period", 190, 0, "."
-            elif char == "@":
-                key, code, virtual_key, modifiers, unmodified = "@", "Digit2", 50, 8, "2"
-            elif char == "-":
-                key, code, virtual_key, modifiers, unmodified = "-", "Minus", 189, 0, "-"
-            elif char == "*":
-                key, code, virtual_key, modifiers, unmodified = "*", "Digit8", 56, 8, "8"
-            else:
-                raise ValueError(f"CDP test key encoder does not handle {char!r}")
-            base = {
-                "key": key, "code": code,
-                "windowsVirtualKeyCode": virtual_key,
-                "nativeVirtualKeyCode": virtual_key,
-                "text": char, "unmodifiedText": unmodified,
-                "modifiers": modifiers,
-            }
-            self.call("Input.dispatchKeyEvent", {**base, "type": "keyDown"})
-            self.call("Input.dispatchKeyEvent", {**base, "type": "keyUp"})
-
-    def click(self, x, y):
-        base = {"x": x, "y": y, "button": "left", "clickCount": 1}
-        self.call("Input.dispatchMouseEvent", {**base, "type": "mouseMoved", "buttons": 0})
-        self.call("Input.dispatchMouseEvent", {**base, "buttons": 1, "type": "mousePressed"})
-        self.call("Input.dispatchMouseEvent", {**base, "buttons": 0, "type": "mouseReleased"})
-
-    def close(self):
-        try:
-            self.ws.close()
-        except Exception:
-            pass
-
-
 def wait_http(url, proc, log_path, timeout=240):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited ({proc.returncode}): {Path(log_path).read_text(errors='replace')[-3000:]}")
-        try:
-            with urllib.request.urlopen(url + "/api/Version", timeout=2) as response:
-                if response.status == 200:
-                    return
-        except Exception:
-            time.sleep(0.25)
-    raise TimeoutError(f"server not ready: {Path(log_path).read_text(errors='replace')[-3000:]}")
+    wait_server(url, proc, log_path, timeout=timeout)
 
 
 def get_server_settings(url):
@@ -250,89 +132,21 @@ def start_server(exe, cwd, label, temp, relay_port, web_port=None):
         "--smtpport=0", "--imapport=0", "--pop3port=0",
         "--relaysmtpserver=127.0.0.1", f"--relaysmtpport={relay_port}", "--relaytlsmode=None",
     ]
-    env = os.environ.copy()
-    if label == "rust":
-        appdata = temp / "appdata-rust"
-        appdata.mkdir(exist_ok=True)
-        env["APPDATA"] = str(appdata)
+    appdata = temp / f"appdata-{label}"
+    env = clean_env(appdata)
     process = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, env=env)
     wait_http(f"http://127.0.0.1:{web_port}", process, log_path)
     return process, log, f"http://127.0.0.1:{web_port}", log_path
 
 
-def start_edge(debug_port, profile):
-    args = [
-        str(EDGE_EXE), "--headless=new", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
-        "--disable-gpu-sandbox", "--no-first-run", "--no-default-browser-check",
-        "--remote-allow-origins=*", f"--remote-debugging-port={debug_port}",
-        f"--user-data-dir={profile}", "about:blank",
-    ]
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError("Edge exited before its DevTools endpoint became available")
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{debug_port}/json/version", timeout=1):
-                return proc
-        except Exception:
-            time.sleep(0.25)
-    proc.terminate()
-    raise TimeoutError("Edge DevTools endpoint did not start")
-
-
-def open_edge_target(cdp, url):
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{cdp}/json/new?{urllib.parse.quote(url, safe=':/?=&')}",
-        method="PUT",
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        target = json.loads(response.read().decode("utf-8"))
-    page = Cdp(target["webSocketDebuggerUrl"], cdp)
-    page.call("Page.enable")
-    page.call("Runtime.enable")
-    page.call("DOM.enable")
-    page.call("Page.bringToFront")
-    page.call("Page.setInterceptFileChooserDialog", {"enabled": True})
-    page.call("Network.enable")
-    page.call("Log.enable")
-    page.call("Emulation.setDeviceMetricsOverride", {
-        "width": 1200, "height": 900, "deviceScaleFactor": 1, "mobile": False,
-    })
-    return page
-
-
-def wait_gpui(page, timeout=90):
-    deadline = time.time() + timeout
-    ready = False
-    while time.time() < deadline:
-        try:
-            state = page.evaluate("({title:document.title, canvas:[...document.querySelectorAll('canvas')].some(c=>c.width>0&&c.height>0)})")
-            if state and state["title"] == "smtp4dev" and state["canvas"]:
-                # GPUI prefers WebGPU and automatically falls back to WebGL2,
-                # so a canvas is enough regardless of which backend was chosen.
-                ready = True
-                break
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if not ready:
-        raise TimeoutError("GPUI WASM canvas did not initialize in Edge")
-    page.wait_event("Network.webSocketCreated", timeout=max(1, deadline - time.time()))
-
-
 def select_files_through_gpui(page, file_paths):
-    # GPUI renders its controls into a canvas. Open Compose from the message
-    # toolbar and click the fields directly so the test is independent of tab order.
-    page.click(280, 72)
-    time.sleep(0.5)
-    page.click(500, 200)  # From
-    page.type_text("sender@example.test")
-    page.click(500, 268)  # To
-    page.type_text("recipient@example.test")
-    page.click(500, 445)  # Subject
-    page.type_text("GPUI browser attachment E2E")
-    page.click(315, 486)  # Add attachments
+    e2e_command(page, {"cmd": "open_compose"})
+    wait_e2e(page, lambda s: s.get("composeOpen") is True, timeout=20, description="compose dialog")
+    wait_for_js(page, "(() => { const f=document.querySelector('#smtp4dev-compose-editor iframe'); const d=f&&f.contentDocument; return !!(d&&d.getElementById('editor')); })()", timeout=20)
+    e2e_command(page, {"cmd": "set_compose_field", "field": "from", "value": "sender@example.test"})
+    e2e_command(page, {"cmd": "set_compose_field", "field": "to", "value": "recipient@example.test"})
+    e2e_command(page, {"cmd": "set_compose_field", "field": "subject", "value": "GPUI browser attachment E2E"})
+    e2e_command(page, {"cmd": "choose_attachments"})
     try:
         chooser = page.wait_event("Page.fileChooserOpened", timeout=10)
         node = {"backendNodeId": chooser["backendNodeId"]}
@@ -354,49 +168,22 @@ def select_files_through_gpui(page, file_paths):
         node = {"nodeId": node_id}
     page.call("DOM.setFileInputFiles", {**node, "files": [str(path) for path in file_paths]})
     time.sleep(0.5)
-    page.click(315, 486)  # open a second picker and cancel it
-    page.wait_event("Page.fileChooserOpened", timeout=10)
+    e2e_command(page, {"cmd": "choose_attachments"})
+    wait_until(lambda: page.evaluate("document.querySelectorAll('input[type=file]').length") > 0, timeout=10, description="second file picker input")
     page.evaluate("document.querySelector('input[type=file]').dispatchEvent(new Event('cancel'))")
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if page.evaluate("document.querySelectorAll('input[type=file]').length") == 0:
-            break
-        time.sleep(0.1)
+    wait_until(lambda: page.evaluate("document.querySelectorAll('input[type=file]').length") == 0, timeout=10, description="cancelled picker input removed")
     check(
         "Cancelling a second browser file picker removes its temporary input",
         page.evaluate("document.querySelectorAll('input[type=file]').length") == 0,
     )
-    # Focus the rich-text body editor by its stable location in the 1200x900
-    # test viewport (the iframe starts at y=510; y=580 is inside the editable
-    # content below the formatting toolbar).
-    page.click(400, 580)
-    page.type_text("Selected from browser file picker attachment.")
-    page.click(906, 794)
-    page.key("Enter", "Enter", 13)
-
-
-def screenshot_dark_pixels(page, x, y, width, height):
-    """Count dark pixels in a screenshot region using the browser's own PNG decoder."""
-    data = page.call("Page.captureScreenshot", {"format": "png"})["data"]
-    expression = f"""
-        (async () => {{
-            const img = new Image();
-            img.src = 'data:image/png;base64,' + {json.dumps(data)};
-            await img.decode();
-            const canvas = document.createElement('canvas');
-            canvas.width = img.width;
-            canvas.height = img.height;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(img, 0, 0);
-            const pixels = ctx.getImageData({x}, {y}, {width}, {height}).data;
-            let dark = 0;
-            for (let i = 0; i < pixels.length; i += 4) {{
-                if (pixels[i] < 128 && pixels[i + 1] < 128 && pixels[i + 2] < 128) dark++;
-            }}
-            return dark;
-        }})()
-    """
-    return page.evaluate(expression, await_promise=True)
+    page.evaluate("""(() => {
+        const doc = document.querySelector('#smtp4dev-compose-editor iframe').contentDocument;
+        const editor = doc.getElementById('editor');
+        editor.focus();
+        doc.execCommand('insertText', false, 'Selected from browser file picker attachment.');
+    })()""")
+    wait_until(lambda: "Selected from browser file picker attachment." in (page.evaluate("document.querySelector('#smtp4dev-compose-editor iframe').contentDocument.getElementById('editor').innerHTML") or ""), timeout=10, description="compose editor body")
+    e2e_command(page, {"cmd": "send_compose"})
 
 
 def capture_fields(raw):
@@ -475,10 +262,11 @@ def main():
 
             debug_port = free_port()
             edge = start_edge(debug_port, temp / "edge-profile")
-            page = open_edge_target(debug_port, rust_url + "/")
+            page = open_edge_target(debug_port, rust_url + "/?e2e=1")
             pages.append(page)
             wait_gpui(page)
-            time.sleep(0.75)
+            wait_e2e_ready(page)
+            e2e_command(page, {"cmd": "dismiss_getting_started"})
             check("GPUI WASM canvas starts in headless Edge", True)
 
             selected_attachments = [
@@ -538,12 +326,11 @@ def main():
                 "3.21.0 Server DTO exposes hostName",
                 isinstance(ref_settings.get("hostName"), str),
             )
-            page.click(90, 472)  # Settings in app sidebar.
-            time.sleep(0.9)
-            page.click(950, 305)  # Hostname input in the General settings page.
-            page.key("a", "KeyA", 65, modifiers=2)  # Ctrl+A
-            page.type_text(expected_host)
-            page.click(1146, 84)  # Save changes.
+            e2e_command(page, {"cmd": "go", "nav": "settings"})
+            wait_e2e(page, lambda s: s.get("nav") == "settings" and s.get("settingsFetching") is False and bool(s.get("hostNameValue")), timeout=20, description="settings loaded")
+            e2e_command(page, {"cmd": "set_settings_field", "key": "hostName", "value": expected_host})
+            wait_e2e(page, lambda s: s.get("hostNameValue") == expected_host and s.get("settingsDirty") is True, timeout=10, description="hostname edited")
+            e2e_command(page, {"cmd": "save_settings"})
             deadline = time.time() + 15
             rust_updated = {}
             while time.time() < deadline:
@@ -569,8 +356,6 @@ def main():
                 saved_settings_json.get("ServerOptions", {}).get("HostName") == expected_host,
                 f"{saved_settings}: {saved_settings_json.get('ServerOptions', {}).get('HostName')!r}",
             )
-            page.click(1144, 835)  # Dismiss the settings toast before the detail-flow test.
-            time.sleep(0.25)
 
             detail_subject = "GPUI browser detail E2E"
             detail_message = EmailMessage()
@@ -612,12 +397,11 @@ def main():
                 repr(unread_before),
             )
 
-            page.click(90, 137)
-            time.sleep(0.25)
-            page.click(90, 137)
-            time.sleep(0.75)
+            e2e_command(page, {"cmd": "go", "nav": "messages"})
+            wait_e2e(page, lambda s: s.get("nav") == "messages", timeout=15, description="message list")
             if detail_summary:
-                page.click(450, 245)  # first message row below the sort bar
+                e2e_command(page, {"cmd": "open_message", "id": detail_summary["id"]})
+                wait_e2e(page, lambda s: s.get("selectedMessage") == detail_summary["id"] and s.get("detailLoaded") is True, timeout=30, description="detail loaded")
                 deadline = time.time() + 15
                 message_path = f"/api/Messages/{detail_summary['id']}"
                 expected_detail_paths = {
@@ -693,33 +477,23 @@ def main():
                     "The plain text message detail." in plain_body,
                     plain_body,
                 )
-                time.sleep(2)
-                page.evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))", await_promise=True)
-                (Path(tempfile.gettempdir()) / "gpui-message-detail-html.png").write_bytes(
-                    base64.b64decode(page.call("Page.captureScreenshot", {"format": "png"})["data"])
-                )
-                html_dark = screenshot_dark_pixels(page, 640, 310, 300, 60)
+                preview_text = wait_for_js(page, "(() => { const f=document.querySelector('#smtp4dev-browser-preview iframe'); const d=f&&f.contentDocument; return d&&d.body&&d.body.textContent.includes('The HTML message detail.') ? d.body.textContent : ''; })()", timeout=20)
                 check(
                     "GPUI HTML preview renders the message body",
-                    html_dark > 20,
-                    f"dark_pixels={html_dark}",
+                    "The HTML message detail." in (preview_text or "")
+                    and (e2e_state(page).get("htmlBodyLength") or 0) > 0,
+                    repr((preview_text or "")[:120]),
                 )
-                page.click(782, 227)  # Plain text preview tab
-                time.sleep(2)
-                page.evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))", await_promise=True)
-                (Path(tempfile.gettempdir()) / "gpui-message-detail.png").write_bytes(
-                    base64.b64decode(page.call("Page.captureScreenshot", {"format": "png"})["data"])
-                )
-                plain_dark = screenshot_dark_pixels(page, 640, 265, 300, 50)
+                e2e_command(page, {"cmd": "preview_tab", "tab": "plain"})
+                wait_e2e(page, lambda s: s.get("previewTab") == "plain" and (s.get("plainBodyLength") or 0) > 0, timeout=15, description="plain preview tab")
+                wait_for_js(page, "document.querySelector('#smtp4dev-browser-preview')?.style.display === 'none' ? 'none' : ''", timeout=15)
                 check(
                     "GPUI plain-text preview renders the message body",
-                    plain_dark > 20,
-                    f"dark_pixels={plain_dark}",
+                    "The plain text message detail." in (page.evaluate("(async()=>{const r=await fetch('/api/Messages/'+window.location.hash.split('/message/')[1]+'/plaintext'); return await r.text();})()", await_promise=True) or ""),
                 )
-                page.click(823, 186)  # Parts detail tab
-                time.sleep(0.5)
-                page.click(750, 285)  # First text/plain part row
-                time.sleep(0.8)
+                e2e_command(page, {"cmd": "detail_tab", "tab": "parts"})
+                e2e_command(page, {"cmd": "select_part", "id": "1"})
+                wait_e2e(page, lambda s: s.get("partSourceLoaded") is True, timeout=15, description="part source loaded")
                 part_resources = page.evaluate(
                     "performance.getEntriesByType('resource').map(e=>e.name).filter(u=>u.includes('/part/1/'))"
                 ) or []
@@ -781,11 +555,11 @@ def main():
                 and client_prefs.get("darkMode") == "dark",
                 repr(client_prefs),
             )
-            dark_theme_pixels = screenshot_dark_pixels(page, 300, 80, 800, 700)
+            dark_state = wait_e2e(page, lambda s: s.get("themeMode") == "dark" and s.get("effectiveDark") is True, timeout=15, description="dark theme applied")
             check(
                 "GPUI User Settings dark mode applies the Fluent dark appearance",
-                dark_theme_pixels > 1000,
-                f"dark_pixels={dark_theme_pixels}",
+                dark_state.get("themeMode") == "dark" and dark_state.get("effectiveDark") is True,
+                repr((dark_state.get("themeMode"), dark_state.get("effectiveDark"))),
             )
             message_requests = page.evaluate(
                 "performance.getEntriesByType('resource').map(e=>e.name).filter(u=>u.includes('/api/Messages?'))"

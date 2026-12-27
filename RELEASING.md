@@ -138,7 +138,7 @@ files are compact non-default overlays.
 ## CI validation gates
 
 `ci.yml` runs `cargo test --workspace --locked` and a Windows parity/browser
-E2E job (review regressions, settings/API/protocol/database parity, GPUI browser
+E2E job (all parity suites: review regressions, settings/BasePath/API operations/API parity, protocol success+failure, scripting, server log, WebSocket notifications, CLI, HTTPS/OAuth2/TLS, database upgrade, TUI and GPUI browser regressions; the macOS desktop build also verifies the native Metal/tray startup or browser-fallback path)
 attachment and BasePath flows) before building release artifacts. Packaging jobs
 download the GPUI WASM bundle built by the `build_wasm` job instead of trusting
 an older checked-in bundle. Every standalone archive is then extracted and

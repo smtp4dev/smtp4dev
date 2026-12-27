@@ -12,6 +12,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_EXE = Path(os.environ.get("REF_EXE", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release" / "smtp4dev.exe")))
 RUST_EXE = Path(os.environ.get("RUST_EXE", str(Path(tempfile.gettempdir()) / "smtp4dev-target" / "release" / "smtp4dev.exe")))
@@ -55,10 +59,8 @@ def request(port, path):
 
 def start(exe, cwd, label, port):
     temp = Path(tempfile.mkdtemp(prefix=f"basepath-{label}-"))
-    env = os.environ.copy()
-    appdata = temp / "appdata"
-    appdata.mkdir()
-    env["APPDATA"] = str(appdata)
+    appdata = temp / f"appdata-{label}"
+    env = clean_env(appdata)
     args = [
         str(exe), f"--baseappdatapath={temp / 'data'}", f"--urls=http://127.0.0.1:{port}",
         f"--basepath={BASE}", "--smtpport=0", "--imapport=0", "--pop3port=0",

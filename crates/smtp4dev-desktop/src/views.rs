@@ -997,11 +997,8 @@ impl DesktopApp {
             }))
             .sort(Some(DataGridSort::new(sort_col, sort_dir)))
             .on_sort_change(cx.listener(|this, sort: &DataGridSort, _, cx| {
-                this.sessions_sort_col = sort.column();
-                this.sessions_sort_desc = matches!(sort.direction(), DataGridSortDirection::Descending);
-                this.sessions_page = 1;
-                this.refresh_sessions(cx);
-                cx.notify();
+                let desc = matches!(sort.direction(), DataGridSortDirection::Descending);
+                this.apply_sessions_sort(sort.column(), desc, cx);
             }))
             .on_row_activate(cx.listener(move |this, event: &DataGridRowActivation, _, cx| {
                 if let Some(s) = activate_sessions.get(event.row()) {
@@ -1050,15 +1047,12 @@ impl DesktopApp {
                             .when(!active, |el| el.text_color(colors.neutral_foreground_2))
                             .child(format!("{label}{arrow}"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if this.sessions_sort_col == idx {
-                                    this.sessions_sort_desc = !this.sessions_sort_desc;
+                                let desc = if this.sessions_sort_col == idx {
+                                    !this.sessions_sort_desc
                                 } else {
-                                    this.sessions_sort_col = idx;
-                                    this.sessions_sort_desc = matches!(idx, 0 | 4);
-                                }
-                                this.sessions_page = 1;
-                                this.refresh_sessions(cx);
-                                cx.notify();
+                                    matches!(idx, 0 | 4)
+                                };
+                                this.apply_sessions_sort(idx, desc, cx);
                             }))
                             .into_any_element()
                     }))))
@@ -1304,22 +1298,7 @@ impl DesktopApp {
             .description("Delete all server log entries? This action cannot be undone.")
             .with_max_width(px(520.))
             .action(Button::new("log-clear-cancel").label("Cancel").on_click(move |_, window, cx| cancel_handle.close(window, cx)))
-            .action(Button::new("log-clear-confirm").primary().label("Clear all").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                let api = this.api.clone();
-                let tx = this.tx.clone();
-                let tx2 = tx.clone();
-                spawn(tx, async move {
-                    let res = api.delete("/api/ServerLog").await;
-                    let _ = tx2.send(Msg::ActionDone {
-                        ok: res.is_ok(),
-                        title: if res.is_ok() { "Server log cleared".into() } else { "Clear failed".into() },
-                        body: res.err().unwrap_or_default(),
-                    });
-                    Msg::Tick
-                });
-                this.log_clear_dialog.close(window, cx);
-                cx.notify();
-            })))
+            .action(Button::new("log-clear-confirm").primary().label("Clear all").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_clear_log(window, cx))))
             .child(div().text_sm().child("The server will continue logging new events."));
         dialog.into_any_element()
     }

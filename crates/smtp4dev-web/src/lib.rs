@@ -34,11 +34,13 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
 
     let (api_router, openapi_document) = api::api_openapi_router().split_for_parts();
     api::set_openapi_document(openapi_document);
-    let api_router = api_router.layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+    let api_router = api_router
+        .layer(middleware::from_fn(api_compat_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let hub_router = Router::new().without_v07_checks()
         .route("/hubs/notifications", get(hubs::websocket))
-        .route("/hubs/notifications/negotiate", post(hubs::negotiate).get(hubs::negotiate))
+        .route("/hubs/notifications/negotiate", post(hubs::negotiate))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     // API documentation stays public (matching the reference), while the UI
@@ -221,6 +223,26 @@ fn normalize_inner_path(path: &str) -> String {
         out.push(normalized);
     }
     format!("/{}", out.join("/"))
+}
+
+/// Match ASP.NET MVC routing details that Axum's method router handles
+/// differently: HEAD on GET-only controllers returns 405 + Allow: GET, and a
+/// static POST route such as `/api/Messages/send` falls through to
+/// `/api/Messages/{id}` for GET so model binding returns a 400 validation
+/// problem instead of a bare 405.
+async fn api_compat_middleware(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path();
+    if method == axum::http::Method::HEAD && path.eq_ignore_ascii_case("/api/Version") {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        resp.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return resp;
+    }
+    if method == axum::http::Method::GET && path.eq_ignore_ascii_case("/api/Messages/send") {
+        return api::uuid_validation_problem_response("send");
+    }
+    next.run(req).await
 }
 
 async fn nosniff_middleware(req: Request, next: Next) -> Response {

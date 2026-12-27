@@ -31,6 +31,10 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
 REF_EXE = Path(os.environ.get("REF_EXE", str(REF_CWD / "smtp4dev.exe")))
@@ -79,7 +83,8 @@ def normalize_output(text, data_dir=None):
 
 
 def run_case(exe, cwd, args, env_extra=None, data_dir=None, timeout=30):
-    env = os.environ.copy()
+    case_temp = data_dir if data_dir is not None else Path(tempfile.mkdtemp(prefix="smtp4dev-cli-case-"))
+    env = clean_env(case_temp / "appdata")
     for k in list(env.keys()):
         if k.startswith("ServerOptions") or k.startswith("RelayOptions") or k.startswith("DesktopOptions") or k.startswith("ClientOptions") or k.startswith("Kestrel"):
             env.pop(k, None)
@@ -166,7 +171,7 @@ def get_json(url):
 
 
 def start_env_server(label, exe, cwd, data_dir, env_extra, extra_args):
-    env = os.environ.copy()
+    env = clean_env(data_dir / "appdata")
     for k in list(env.keys()):
         if k.startswith("ServerOptions") or k.startswith("RelayOptions") or k.startswith("DesktopOptions") or k.startswith("ClientOptions") or k.startswith("Kestrel"):
             env.pop(k, None)

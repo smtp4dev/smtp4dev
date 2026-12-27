@@ -11,6 +11,7 @@ import base64
 import ctypes
 from ctypes import wintypes
 import json
+import re
 import os
 import shutil
 import hashlib
@@ -24,6 +25,10 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_harness import clean_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 REF_CWD = Path(os.environ.get("REF_CWD", str(Path(tempfile.gettempdir()) / "smtp4dev-3.21.0-release")))
@@ -138,7 +143,8 @@ def smtp_xoauth2(port, sasl_text):
     responses = []
     for _ in range(3):
         resp = read_resp()
-        responses.append(resp[0])
+        # Rust advertises/honours ENHANCEDSTATUSCODES; normalize the class/subject prefix.
+        responses.append(re.sub(r"^(\d{3}) [245]\.\d+\.\d+ ", r"\1 ", resp[0]))
         code = resp[0][:3]
         if code in ("235", "535"):
             break
@@ -236,7 +242,7 @@ def main():
             "--user=alice@example.com=secret",
             f"--oauth2authority={issuer}", f"--oauth2audience={audience}", f"--oauth2issuer={issuer}",
         ]
-        env = dict(os.environ)
+        env = clean_env(tmp / f"appdata-{label}")
         if env_extra:
             env.update(env_extra)
         return subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, env=env), log, log_path

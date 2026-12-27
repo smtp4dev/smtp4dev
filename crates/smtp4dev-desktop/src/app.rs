@@ -226,6 +226,7 @@ pub(crate) enum Msg {
     NotificationActivated,
     NotificationClosed(u64),
     GettingStartedDismissed,
+    E2ECommand(Value),
 }
 
 #[derive(Clone, Debug)]
@@ -437,6 +438,11 @@ pub struct DesktopApp {
     pub notification_batch: Vec<MessageSummary>,
     pub notification_seq: u64,
     pub notification_active: bool,
+    pub e2e_enabled: bool,
+    pub pending_e2e_commands: std::collections::VecDeque<Value>,
+    pub e2e_last_focused_settings_field: Option<String>,
+    pub e2e_last_settings_scroll_offset: f32,
+    pub settings_fetching: bool,
 }
 
 #[derive(Clone)]
@@ -517,6 +523,14 @@ impl DesktopApp {
             .clone()
             .filter(|t| matches!(t.as_str(), "general" | "smtp" | "imap" | "pop3" | "relay" | "users" | "mailboxes" | "user" | "desktop"))
             .unwrap_or_else(|| "general".into());
+        #[cfg(target_arch = "wasm32")]
+        let e2e_enabled = e2e_requested();
+        #[cfg(not(target_arch = "wasm32"))]
+        let e2e_enabled = false;
+        #[cfg(target_arch = "wasm32")]
+        if e2e_enabled {
+            install_e2e_command_listener(tx.clone());
+        }
         let mut app = Self {
             api: api.clone(),
             tx: tx.clone(),
@@ -703,6 +717,11 @@ impl DesktopApp {
             notification_batch: Vec::new(),
             notification_seq: 0,
             notification_active: false,
+            e2e_enabled,
+            pending_e2e_commands: std::collections::VecDeque::new(),
+            e2e_last_focused_settings_field: None,
+            e2e_last_settings_scroll_offset: 0.0,
+            settings_fetching: false,
         };
 
         // Foreground pump for worker results. On GPUI Web, a result can arrive
@@ -847,6 +866,7 @@ impl DesktopApp {
                 self.refresh_messages(cx);
             }
             Msg::Server(v) => {
+                self.settings_fetching = false;
                 if v.is_object() {
                     let new_sanitize = !v.get("disableMessageSanitisation").and_then(Value::as_bool).unwrap_or(false);
                     let changed = new_sanitize != self.html_sanitize_enabled;
@@ -1309,6 +1329,10 @@ impl DesktopApp {
                 if !self.getting_started_seen {
                     self.mark_getting_started_seen();
                 }
+            }
+            Msg::E2ECommand(cmd) => {
+                self.pending_e2e_commands.push_back(cmd);
+                cx.notify();
             }
         }
         cx.notify();
@@ -2448,10 +2472,250 @@ impl DesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn confirm_clear_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        let tx2 = tx.clone();
+        spawn(tx, async move {
+            let res = api.delete("/api/ServerLog").await;
+            let _ = tx2.send(Msg::ActionDone {
+                ok: res.is_ok(),
+                title: if res.is_ok() { "Server log cleared".into() } else { "Clear failed".into() },
+                body: res.err().unwrap_or_default(),
+            });
+            Msg::Tick
+        });
+        self.log_clear_dialog.close(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_sessions_sort(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
+        self.sessions_sort_col = col.min(5);
+        self.sessions_sort_desc = desc;
+        self.sessions_page = 1;
+        self.refresh_sessions(cx);
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------------
+    // Opt-in browser E2E automation bridge
+    // ---------------------------------------------------------------------
+    pub(crate) fn apply_e2e_command(&mut self, cmd: Value, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let action = cmd.get("cmd").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "open_compose" => self.open_compose(window, cx),
+                "close_compose" => {
+                    rich_editor::hide();
+                    if self.compose_dialog.is_open() {
+                        self.compose_dialog.close(window, cx);
+                    }
+                }
+                "send_compose" => self.send_compose(window, cx),
+                "set_compose_field" => {
+                    if let (Some(field), Some(value)) = (cmd.get("field").and_then(Value::as_str), cmd.get("value").and_then(Value::as_str)) {
+                        let value = value.to_string();
+                        let entity = match field {
+                            "to" => Some(self.compose_to.clone()),
+                            "cc" => Some(self.compose_cc.clone()),
+                            "bcc" => Some(self.compose_bcc.clone()),
+                            "from" => Some(self.compose_from.clone()),
+                            "subject" => Some(self.compose_subject.clone()),
+                            _ => None,
+                        };
+                        if let Some(entity) = entity {
+                            entity.update(cx, |state, cx| state.set_value(value, window, cx));
+                        }
+                    }
+                }
+                "choose_attachments" => self.choose_attachments(cx),
+                "go" => {
+                    if let Some(nav) = cmd.get("nav").and_then(Value::as_str) {
+                        self.select_nav_value(nav, cx);
+                        self.sync_browser_route();
+                    }
+                }
+                "settings_tab" => {
+                    if let Some(tab) = cmd.get("tab").and_then(Value::as_str) {
+                        self.settings_tab = tab.to_string().into();
+                        self.settings_error = None;
+                        self.settings_field_errors.clear();
+                        self.sync_browser_route();
+                    }
+                }
+                "open_message" => {
+                    if let Some(id) = cmd.get("id").and_then(Value::as_str) {
+                        self.open_message(id.to_string());
+                    }
+                }
+                "detail_tab" => {
+                    if let Some(tab) = cmd.get("tab").and_then(Value::as_str) {
+                        self.debug_detail_tab(tab, cx);
+                    }
+                }
+                "select_part" => {
+                    if let Some(id) = cmd.get("id").and_then(Value::as_str) {
+                        let headers = self
+                            .detail
+                            .as_ref()
+                            .and_then(|d| d.parts.iter().find(|p| p.id == id).map(|p| p.headers.clone()))
+                            .unwrap_or_default();
+                        self.select_part(id.to_string(), headers, cx);
+                    }
+                }
+                "preview_tab" => {
+                    if let Some(tab) = cmd.get("tab").and_then(Value::as_str) {
+                        self.preview_tab = tab.to_string().into();
+                    }
+                }
+                "analysis_tab" => {
+                    if let Some(tab) = cmd.get("tab").and_then(Value::as_str) {
+                        self.debug_analysis_tab(tab, cx);
+                    }
+                }
+                "set_settings_field" => {
+                    if let (Some(key), Some(value)) = (cmd.get("key").and_then(Value::as_str), cmd.get("value").and_then(Value::as_str)) {
+                        if let Some(entity) = self.settings_inputs.get(key).cloned() {
+                            entity.update(cx, |state, cx| state.set_value(value.to_string(), window, cx));
+                            self.settings_dirty = true;
+                        }
+                    }
+                }
+                "save_settings" => settings::save_settings(self, window, cx),
+                "reload_settings" => {
+                    self.settings_error = None;
+                    self.settings_field_errors.clear();
+                    self.settings_dirty = false;
+                    self.settings_fetching = true;
+                    let api = self.api.clone();
+                    let tx = self.tx.clone();
+                    spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
+                }
+                "cycle_theme" => self.cycle_client_theme(cx),
+                "dismiss_getting_started" => {
+                    if self.getting_started_dialog.is_open() {
+                        self.getting_started_dialog.close(window, cx);
+                    }
+                    self.mark_getting_started_seen();
+                }
+                "set_log_search" => {
+                    if let Some(value) = cmd.get("value").and_then(Value::as_str) {
+                        let value = value.to_string();
+                        self.log_search_text = value.clone();
+                        self.log_search.update(cx, |state, cx| state.set_value(value, window, cx));
+                        self.refresh_logs(cx);
+                    }
+                }
+                "log_clear_open" => {
+                    self.log_clear_dialog.open(window, cx);
+                }
+                "log_clear_cancel" => {
+                    self.log_clear_dialog.close(window, cx);
+                }
+                "log_clear_confirm" => self.confirm_clear_log(window, cx),
+                "sessions_sort" => {
+                    let col = cmd.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let desc = cmd.get("desc").and_then(Value::as_bool).unwrap_or(true);
+                    self.apply_sessions_sort(col, desc, cx);
+                }
+                "download_selected_message" => self.download_selected_message(cx),
+                "open_attachment" => {
+                    if let (Some(url), name) = (cmd.get("url").and_then(Value::as_str), cmd.get("name").and_then(Value::as_str)) {
+                        self.open_attachment(url.to_string(), name.map(str::to_string), cx);
+                    }
+                }
+                "refresh_messages" => self.refresh_messages(cx),
+                "refresh_sessions" => self.refresh_sessions(cx),
+                "refresh_logs" => self.refresh_logs(cx),
+                _ => {}
+            }
+            cx.notify();
+        }
+        let _ = (cmd, window, cx);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn publish_e2e_state(&self, cx: &mut Context<Self>) {
+        if !self.e2e_enabled {
+            return;
+        }
+        let Some(window) = web_sys::window() else { return };
+        let pending_analysis = self.messages.results.iter().filter(|m| {
+            m.analysis_status == "pending" || m.analysis.get("status").and_then(Value::as_str) == Some("pending")
+        }).count();
+        let unread_messages = self.messages.results.iter().filter(|m| m.is_unread).count();
+        let host_name = self.settings_inputs.get("hostName").map(|e| e.read(cx).value().to_string()).unwrap_or_default();
+        let num_messages = self.settings_inputs.get("numberOfMessagesToKeep").map(|e| e.read(cx).value().to_string()).unwrap_or_default();
+        let loc = window.location();
+        let mut state = serde_json::Map::new();
+        state.insert("route".into(), json!(self.route_from_state()));
+        state.insert("nav".into(), json!(self.nav.to_string()));
+        state.insert("hash".into(), json!(loc.hash().unwrap_or_default()));
+        state.insert("pathname".into(), json!(loc.pathname().unwrap_or_default()));
+        state.insert("selectedMessage".into(), json!(self.selected_message));
+        state.insert("detailTab".into(), json!(self.detail_tab.to_string()));
+        state.insert("previewTab".into(), json!(self.preview_tab.to_string()));
+        state.insert("analysisTab".into(), json!(self.analysis_tab.to_string()));
+        state.insert("detailLoaded".into(), json!(self.detail.is_some()));
+        state.insert("detailLoading".into(), json!(self.detail_loading));
+        state.insert("analysisLoaded".into(), json!(self.analysis.is_some()));
+        state.insert("analysisError".into(), json!(self.analysis_error));
+        state.insert("partSourceLoaded".into(), json!(!self.part_source.is_empty()));
+        state.insert("htmlBodyLength".into(), json!(self.html_body.len()));
+        state.insert("plainBodyLength".into(), json!(self.plain_body.len()));
+        state.insert("composeOpen".into(), json!(self.compose_dialog.is_open()));
+        state.insert("composeError".into(), json!(self.compose_error));
+        state.insert("composeSending".into(), json!(self.compose_sending));
+        state.insert("composeAttachments".into(), json!(self.compose_attachments.len()));
+        state.insert("settingsTab".into(), json!(self.settings_tab.to_string()));
+        state.insert("settingsDirty".into(), json!(self.settings_dirty));
+        state.insert("settingsFetching".into(), json!(self.settings_fetching));
+        state.insert("settingsError".into(), json!(self.settings_error));
+        state.insert("settingsFieldErrors".into(), json!(self.settings_field_errors));
+        state.insert("focusedSettingsField".into(), json!(self.e2e_last_focused_settings_field));
+        state.insert("settingsScrollOffset".into(), json!(self.e2e_last_settings_scroll_offset));
+        state.insert("hostNameValue".into(), json!(host_name));
+        state.insert("numberOfMessagesToKeepValue".into(), json!(num_messages));
+        state.insert("themeMode".into(), json!(self.client_dark_mode.to_string()));
+        state.insert("themeLabel".into(), json!(self.theme_mode_label()));
+        state.insert("effectiveDark".into(), json!(self.effective_dark_mode()));
+        state.insert("systemDark".into(), json!(self.system_dark));
+        state.insert("logSearchText".into(), json!(self.log_search_text));
+        state.insert("logLevel".into(), json!(self.log_level));
+        state.insert("logSource".into(), json!(self.log_source));
+        state.insert("logsCount".into(), json!(self.logs.len()));
+        state.insert("logsLoading".into(), json!(self.logs_loading));
+        state.insert("logClearDialogOpen".into(), json!(self.log_clear_dialog.is_open()));
+        state.insert("messagesCount".into(), json!(self.messages.results.len()));
+        state.insert("messagesLoading".into(), json!(self.messages_loading));
+        state.insert("messagesError".into(), json!(self.messages_error));
+        state.insert("pendingAnalysis".into(), json!(pending_analysis));
+        state.insert("unreadMessages".into(), json!(unread_messages));
+        state.insert("sessionsCount".into(), json!(self.sessions.results.len()));
+        state.insert("sessionsRowCount".into(), json!(self.sessions.row_count));
+        state.insert("sessionsSortCol".into(), json!(self.sessions_sort_col));
+        state.insert("sessionsSortDesc".into(), json!(self.sessions_sort_desc));
+        state.insert("sessionsPage".into(), json!(self.sessions_page));
+        state.insert("sessionsLoading".into(), json!(self.sessions_loading));
+        state.insert("gettingStartedOpen".into(), json!(self.getting_started_dialog.is_open()));
+        let state = Value::Object(state);
+        let text = serde_json::to_string(&state).unwrap_or_else(|_| "{}".into());
+        use wasm_bindgen::JsCast as _;
+        let _ = js_sys::Reflect::set(
+            window.as_ref(),
+            &wasm_bindgen::JsValue::from_str("__smtp4devE2EStateJSON"),
+            &wasm_bindgen::JsValue::from_str(&text),
+        );
+    }
+
     // ---------------------------------------------------------------------
     // Pending UI synchronisation (needs a Window)
     // ---------------------------------------------------------------------
     pub(crate) fn apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(cmd) = self.pending_e2e_commands.pop_front() {
+            self.apply_e2e_command(cmd, window, cx);
+        }
         if let Some((level, source, search)) = self.pending_log_route.take() {
             if self.log_level != level {
                 self.log_level = level;
@@ -2650,6 +2914,7 @@ impl DesktopApp {
                 // Route-only changes (including browser Back/Forward) must not
                 // refetch and overwrite unsaved form edits.
                 if !self.server.is_object() {
+                    self.settings_fetching = true;
                     let api = self.api.clone();
                     let tx = self.tx.clone();
                     spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
@@ -2720,6 +2985,7 @@ impl DesktopApp {
             "sessions" => self.refresh_sessions(cx),
             "log" => self.refresh_logs(cx),
             "settings" => {
+                self.settings_fetching = true;
                 let api = self.api.clone();
                 let tx = self.tx.clone();
                 spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
@@ -3100,8 +3366,52 @@ impl Render for DesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_pending(window, cx);
         self.sync_browser_route();
+        #[cfg(target_arch = "wasm32")]
+        self.publish_e2e_state(cx);
         self.render_shell(window, cx)
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn e2e_requested() -> bool {
+    let Some(window) = web_sys::window() else { return false };
+    let search = window.location().search().unwrap_or_default();
+    if search
+        .trim_start_matches('?')
+        .split('&')
+        .any(|pair| pair == "e2e=1" || pair == "e2e=true")
+    {
+        return true;
+    }
+    window
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|storage| storage.get_item("smtp4dev-e2e-mode").ok().flatten())
+        .as_deref()
+        == Some("1")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_e2e_command_listener(tx: UnboundedSender<Msg>) {
+    let Some(window) = web_sys::window() else { return };
+    let callback = wasm_bindgen::closure::Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |value| {
+        let parsed = js_sys::JSON::stringify(&value)
+            .ok()
+            .and_then(|s| s.as_string())
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        if let Some(command) = parsed {
+            let _ = tx.send(Msg::E2ECommand(command));
+        }
+    });
+    use wasm_bindgen::JsCast as _;
+    let function: &js_sys::Function = callback.as_ref().unchecked_ref();
+    let _ = js_sys::Reflect::set(
+        window.as_ref(),
+        &wasm_bindgen::JsValue::from_str("__smtp4devE2ECommand"),
+        function,
+    );
+    callback.forget();
 }
 
 fn reply_from_choices(delivered_to: &[String], from: Option<&str>) -> Vec<String> {
