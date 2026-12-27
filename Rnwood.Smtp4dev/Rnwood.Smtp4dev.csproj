@@ -289,15 +289,12 @@
       <_WasmtimeExtraNativeCacheRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_WasmtimeExtraNativeCacheRid>
       <_WasmtimeExtraNativeCacheRid Condition="'$(_WasmtimeExtraNativeCacheRid)' == ''">portable</_WasmtimeExtraNativeCacheRid>
       <_WasmtimeExtraNativeRoot>$(BaseIntermediateOutputPath)wasmtime-extra-native/$(WasmtimeNuGetVersion)/$(_WasmtimeExtraNativeCacheRid)</_WasmtimeExtraNativeRoot>
-      <_WasmtimeReleaseBaseUrl>https://github.com/bytecodealliance/wasmtime/releases/download/v$(WasmtimeNuGetVersion)</_WasmtimeReleaseBaseUrl>
+      <_WasmtimeFetchScript>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../tools/fetch-wasmtime-native-library.py'))</_WasmtimeFetchScript>
+      <_WasmtimePythonCommand Condition="$([MSBuild]::IsOSPlatform('Windows'))">python</_WasmtimePythonCommand>
+      <_WasmtimePythonCommand Condition="!$([MSBuild]::IsOSPlatform('Windows'))">python3</_WasmtimePythonCommand>
 
-      <_WasmtimeMuslArchiveName>wasmtime-v$(WasmtimeNuGetVersion)-x86_64-musl-c-api</_WasmtimeMuslArchiveName>
-      <_WasmtimeMuslArchive>$(_WasmtimeExtraNativeRoot)/$(_WasmtimeMuslArchiveName).tar.xz</_WasmtimeMuslArchive>
-      <_WasmtimeMuslLibrary>$(_WasmtimeExtraNativeRoot)/$(_WasmtimeMuslArchiveName)/lib/libwasmtime.so</_WasmtimeMuslLibrary>
-
-      <_WasmtimeArmArchiveName>wasmtime-v$(WasmtimeNuGetVersion)-armv7-linux-c-api</_WasmtimeArmArchiveName>
-      <_WasmtimeArmArchive>$(_WasmtimeExtraNativeRoot)/$(_WasmtimeArmArchiveName).tar.xz</_WasmtimeArmArchive>
-      <_WasmtimeArmLibrary>$(_WasmtimeExtraNativeRoot)/$(_WasmtimeArmArchiveName)/lib/libwasmtime.so</_WasmtimeArmLibrary>
+      <_WasmtimeMuslLibrary>$(_WasmtimeExtraNativeRoot)/linux-musl-x64/lib/libwasmtime.so</_WasmtimeMuslLibrary>
+      <_WasmtimeArmLibrary>$(_WasmtimeExtraNativeRoot)/linux-arm/lib/libwasmtime.so</_WasmtimeArmLibrary>
 
       <_WasmtimeNeedsMuslNative Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'any' Or '$(RuntimeIdentifier)' == 'linux-musl-x64'">true</_WasmtimeNeedsMuslNative>
       <_WasmtimeNeedsArmNative Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'any' Or '$(RuntimeIdentifier)' == 'linux-arm'">true</_WasmtimeNeedsArmNative>
@@ -314,29 +311,19 @@
 
     <Error Condition="('$(_WasmtimeFetchMusl)' == 'true' Or '$(_WasmtimeFetchArm)' == 'true') And '$(WasmtimeNuGetVersion)' == ''" Text="Unable to determine the Wasmtime package version from the Wasmtime PackageReference." />
 
-    <MakeDir Condition="'$(_WasmtimeFetchMusl)' == 'true' Or '$(_WasmtimeFetchArm)' == 'true'" Directories="$(_WasmtimeExtraNativeRoot)" />
-
     <Exec Condition="'$(_WasmtimeFetchMusl)' == 'true' And !Exists('$(_WasmtimeMuslLibrary)')"
-          Command="curl -fL --retry 5 --retry-delay 2 --connect-timeout 30 -o &quot;$(_WasmtimeMuslArchive)&quot; &quot;$(_WasmtimeReleaseBaseUrl)/$(_WasmtimeMuslArchiveName).tar.xz&quot;"
+          Command="&quot;$(_WasmtimePythonCommand)&quot; &quot;$(_WasmtimeFetchScript)&quot; --version &quot;$(WasmtimeNuGetVersion)&quot; --rid linux-musl-x64 --output &quot;$(_WasmtimeMuslLibrary)&quot;"
           StandardOutputImportance="Low"
-          StandardErrorImportance="Low" />
-    <Exec Condition="'$(_WasmtimeFetchMusl)' == 'true' And !Exists('$(_WasmtimeMuslLibrary)')"
-          Command="tar -xf &quot;$(_WasmtimeMuslArchive)&quot; -C &quot;$(_WasmtimeExtraNativeRoot)&quot;"
-          StandardOutputImportance="Low"
-          StandardErrorImportance="Low" />
+          StandardErrorImportance="Normal" />
     <Copy Condition="'$(_WasmtimeFetchMusl)' == 'true'"
           SourceFiles="$(_WasmtimeMuslLibrary)"
           DestinationFiles="$(_WasmtimeMuslDestination)"
           SkipUnchangedFiles="true" />
 
     <Exec Condition="'$(_WasmtimeFetchArm)' == 'true' And !Exists('$(_WasmtimeArmLibrary)')"
-          Command="curl -fL --retry 5 --retry-delay 2 --connect-timeout 30 -o &quot;$(_WasmtimeArmArchive)&quot; &quot;$(_WasmtimeReleaseBaseUrl)/$(_WasmtimeArmArchiveName).tar.xz&quot;"
+          Command="&quot;$(_WasmtimePythonCommand)&quot; &quot;$(_WasmtimeFetchScript)&quot; --version &quot;$(WasmtimeNuGetVersion)&quot; --rid linux-arm --output &quot;$(_WasmtimeArmLibrary)&quot;"
           StandardOutputImportance="Low"
-          StandardErrorImportance="Low" />
-    <Exec Condition="'$(_WasmtimeFetchArm)' == 'true' And !Exists('$(_WasmtimeArmLibrary)')"
-          Command="tar -xf &quot;$(_WasmtimeArmArchive)&quot; -C &quot;$(_WasmtimeExtraNativeRoot)&quot;"
-          StandardOutputImportance="Low"
-          StandardErrorImportance="Low" />
+          StandardErrorImportance="Normal" />
     <Copy Condition="'$(_WasmtimeFetchArm)' == 'true'"
           SourceFiles="$(_WasmtimeArmLibrary)"
           DestinationFiles="$(_WasmtimeArmDestination)"
