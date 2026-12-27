@@ -3116,6 +3116,12 @@ fn tui_settings_value(server: &ServerOptions, relay: &RelayOptions) -> serde_jso
     if server.imap_tls_mode != TlsMode::None {
         s["ImapTlsMode"] = serde_json::json!(smtp_tls_number(server.imap_tls_mode));
     }
+    if !server.grammar_checker.eq_ignore_ascii_case("Harper") {
+        s["GrammarChecker"] = serde_json::json!(server.grammar_checker);
+    }
+    if !server.grammar_language.eq_ignore_ascii_case("en") {
+        s["GrammarLanguage"] = serde_json::json!(server.grammar_language);
+    }
     let r = serde_json::json!({
         "SmtpServer": relay.smtp_server,
         "SmtpPort": relay.smtp_port,
@@ -3139,7 +3145,8 @@ async fn persist_tui_options(state: &Arc<AppState>, server: ServerOptions, relay
     let value = tui_settings_value(&server, &relay);
     let text = serde_json::to_string_pretty(&value)?;
     let file = data_dir.join("appsettings.json");
-    std::fs::write(&file, text).map_err(|e| anyhow!("Writing {}: {e}", file.display()))?;
+    smtp4dev_core::fsutil::write_atomic_private(&file, text.as_bytes())
+        .map_err(|e| anyhow!("Writing {}: {e}", file.display()))?;
     let mut s = state.settings.write().await;
     s.server = server;
     s.relay = relay;

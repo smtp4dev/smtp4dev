@@ -2533,7 +2533,7 @@ fn render_grammar(grammar: Value, analysis_status: &str, colors: gpui_fluent_ui:
     v_flex().gap_2()
         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} grammar issue(s) found", lints.len())))
         .child(v_flex().border_1().border_color(colors.neutral_stroke_2).rounded_md().children(rows))
-        .child(div().text_xs().text_color(colors.neutral_foreground_3).child("Grammar checked on the server with Harper WebAssembly. No message content leaves this machine."))
+        .child(div().text_xs().text_color(colors.neutral_foreground_3).child("Grammar checked locally on the server. No message content leaves this machine."))
         .into_any_element()
 }
 

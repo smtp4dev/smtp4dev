@@ -2,6 +2,7 @@
 //! engine), unified runner and background queue semantics matching PR #2201.
 use crate::config::{ServerOptions, DEFAULT_APPSETTINGS};
 use crate::db::{MessageDb, SpamUpdate};
+use crate::languagetool::{grammar_to_harper_dialect, LanguageToolService};
 use crate::mime;
 use crate::model::*;
 use crate::serverlog::ServerLog;
@@ -495,7 +496,33 @@ pub struct AnalysisResult {
 pub struct AnalysisServices {
     pub rspamd: Option<Arc<RspamdService>>,
     pub harper: Option<Arc<HarperService>>,
+    pub languagetool: Option<Arc<LanguageToolService>>,
     pub html: HtmlChecksService,
+}
+
+pub fn is_languagetool_engine(engine: &str) -> bool {
+    matches!(engine.trim().to_ascii_lowercase().as_str(), "languagetool" | "language-tool" | "lt")
+}
+
+pub async fn check_grammar_text(
+    engine: &str,
+    language: &str,
+    text: &str,
+    harper: Option<&Arc<HarperService>>,
+    languagetool: Option<&Arc<LanguageToolService>>,
+) -> Result<HarperScanResult> {
+    if is_languagetool_engine(engine) {
+        let Some(lt) = languagetool.filter(|s| s.is_available) else {
+            bail!("LanguageTool grammar checker is not available.");
+        };
+        lt.check(text, language).await
+    } else {
+        let Some(harper) = harper.filter(|s| s.is_available) else {
+            bail!("Harper grammar checker is not available.");
+        };
+        let dialect = grammar_to_harper_dialect(language);
+        harper.check(text, dialect).await
+    }
 }
 
 fn build_category(status: &str, count: i32, summary: Option<String>, details: Vec<String>) -> AnalysisCategorySummary {
@@ -635,10 +662,15 @@ pub async fn run_analysis(message: &MessageDb, options: &ServerOptions, services
 
     // Grammar
     let text_for_grammar = grammar_text_text(&message, &api_message);
-    if services.harper.is_none() || !services.harper.as_ref().unwrap().is_available || text_for_grammar.trim().is_empty() {
+    let grammar_available = if is_languagetool_engine(&options.grammar_checker) {
+        services.languagetool.as_ref().map(|s| s.is_available && s.supports_language(&options.grammar_language)).unwrap_or(false)
+    } else {
+        services.harper.as_ref().map(|s| s.is_available).unwrap_or(false)
+    };
+    if !grammar_available || text_for_grammar.trim().is_empty() {
         checks.grammar.status = "skipped".into();
     } else {
-        match services.harper.as_ref().unwrap().check(&text_for_grammar, "american").await {
+        match check_grammar_text(&options.grammar_checker, &options.grammar_language, &text_for_grammar, services.harper.as_ref(), services.languagetool.as_ref()).await {
             Ok(result) if result.status.eq_ignore_ascii_case("unavailable") => checks.grammar.status = "skipped".into(),
             Ok(result) if result.status.eq_ignore_ascii_case("failed") => checks.grammar.status = "failed".into(),
             Ok(result) => {

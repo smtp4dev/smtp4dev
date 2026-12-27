@@ -451,6 +451,9 @@ fn default_tls_mode() -> String {
     "None".to_string()
 }
 
+fn default_grammar_checker() -> String { "Harper".to_string() }
+fn default_grammar_language() -> String { "en".to_string() }
+
 /// ApiModel.Server returned by GET/POST /api/Server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -517,6 +520,10 @@ pub struct ServerDto {
     pub disable_html_compatibility_check: bool,
     pub spam_scoring_enabled: bool,
     pub spam_scoring_config_path: Option<String>,
+    #[serde(default = "default_grammar_checker")]
+    pub grammar_checker: String,
+    #[serde(default = "default_grammar_language")]
+    pub grammar_language: String,
     pub command_validation_expression: Option<String>,
     #[serde(rename = "oAuth2Authority")]
     pub oauth2_authority: Option<String>,

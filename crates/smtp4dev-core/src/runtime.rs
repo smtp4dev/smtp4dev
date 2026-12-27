@@ -1,5 +1,6 @@
 //! Shared runtime state: settings, database, notifications, analysis workers and protocol servers.
 use crate::analysis::{self, AnalysisQueue, AnalysisServices, HtmlChecksService, HarperService, RspamdService};
+use crate::languagetool::LanguageToolService;
 use crate::config::{ClientOptions, DesktopOptions, RelayOptions, ServerOptions, Settings};
 use crate::db::Database;
 use crate::model::*;
@@ -48,6 +49,7 @@ pub struct AppState {
     pub analysis_queue: Arc<AnalysisQueue>,
     pub rspamd: Option<Arc<RspamdService>>,
     pub harper: Option<Arc<HarperService>>,
+    pub languagetool: Option<Arc<LanguageToolService>>,
     pub html_checks: HtmlChecksService,
     pub scripting: RwLock<ScriptingHost>,
     pub is_running: AtomicBool,
@@ -116,6 +118,7 @@ impl AppState {
         let rspamd = std::sync::Arc::new(RspamdService::new(&settings.server.spam_scoring_config_path, &log));
         let rspamd_opt = if rspamd.is_available { Some(rspamd) } else { None };
         let harper = HarperService::new(&log).map(Arc::new);
+        let languagetool = LanguageToolService::new(&settings.data_dir).map(Arc::new);
         let (tx, _) = broadcast::channel(4096);
         log.attach_hub(tx.clone());
         let scripting = ScriptingHost::new(&settings.server, &settings.relay);
@@ -127,6 +130,7 @@ impl AppState {
             analysis_queue: queue.clone(),
             rspamd: rspamd_opt,
             harper,
+            languagetool,
             html_checks: HtmlChecksService,
             scripting: RwLock::new(scripting),
             is_running: AtomicBool::new(false),
@@ -423,7 +427,7 @@ async fn analyze_and_save(state: &Arc<AppState>, id: Uuid) -> Option<AnalysisSum
     if let Some(delay) = analysis::analysis_delay() {
         tokio::time::sleep(delay).await;
     }
-    let services = AnalysisServices { rspamd: state.rspamd.clone(), harper: state.harper.clone(), html: state.html_checks.clone() };
+    let services = AnalysisServices { rspamd: state.rspamd.clone(), harper: state.harper.clone(), languagetool: state.languagetool.clone(), html: state.html_checks.clone() };
     let outcome = analysis::run_analysis(&message, &opts, &services, &state.log).await;
     if outcome.results.checks.spam.status == "complete" {
         let spam = &outcome.results.checks.spam;

@@ -472,3 +472,25 @@ async fn native_harper_grammar_checker_finds_known_lints_without_wasm_assets() {
     assert_eq!(empty.count, 0);
     assert_eq!(empty.status, "complete");
 }
+
+
+#[tokio::test]
+async fn wasi_languagetool_scanner_checks_multiple_languages() {
+    let dir = std::env::temp_dir().join(format!("smtp4dev-lt-test-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let service = smtp4dev_core::languagetool::LanguageToolService::new(&dir)
+        .expect("bundled LanguageTool WASI scanner and assets must be available");
+    assert!(service.supports_language("en"));
+    assert!(service.supports_language("de"));
+    assert!(service.supports_language("es"));
+    let english = service.check("She was not been here since Monday.", "en").await.unwrap();
+    assert_eq!(english.status, "complete");
+    assert!(!english.lints.is_empty(), "expected an English grammar diagnostic: {english:?}");
+    let german = service.check("Das ist ein Haus.", "de").await.unwrap();
+    assert_eq!(german.status, "complete");
+    let spanish = service.check("El perro son grandes.", "es").await.unwrap();
+    assert_eq!(spanish.status, "complete");
+    let unsupported = service.check("Bonjour", "fr").await;
+    assert!(unsupported.is_err(), "unsupported language should return an error");
+    let _ = std::fs::remove_dir_all(&dir);
+}

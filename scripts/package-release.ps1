@@ -45,6 +45,7 @@ function Copy-CommonContent([string]$Stage) {
 
     $assets = Join-Path $workspaceRoot "assets"
     Copy-Tree (Join-Path $assets "rspamd-wasi") (Join-Path $Stage "rspamd-wasi")
+    Copy-Tree (Join-Path $assets "languagetool-wasi") (Join-Path $Stage "languagetool-wasi")
     # The Windows desktop tray loader looks for assets/icon.ico next to the
     # executable; include it in every archive so packaged builds use the
     # smtp4dev icon instead of the generic application fallback.
@@ -58,7 +59,14 @@ function Copy-CommonContent([string]$Stage) {
         "wwwroot/assets/gpui-web/smtp4dev_gpui_web.js",
         "wwwroot/assets/gpui-web/smtp4dev_gpui_web_bg.wasm",
         "rspamd-wasi/rspamd-wasi-scan.wasm",
-        "rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf"
+        "rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf",
+        "languagetool-wasi/languagetool-wasi-scan.wasm",
+        "languagetool-wasi/en_tokenizer.bin.gz",
+        "languagetool-wasi/en_rules.bin.gz",
+        "languagetool-wasi/de_tokenizer.bin.gz",
+        "languagetool-wasi/de_rules.bin.gz",
+        "languagetool-wasi/es_tokenizer.bin.gz",
+        "languagetool-wasi/es_rules.bin.gz"
     )
     foreach ($rel in $required) {
         $full = Join-Path $Stage $rel

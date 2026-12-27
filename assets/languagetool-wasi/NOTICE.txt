@@ -1,0 +1,9 @@
+LanguageTool-rule WASI grammar engine for smtp4dev
+
+The bundled `languagetool-wasi-scan.wasm` is smtp4dev's own WebAssembly (wasm32-wasip1)
+wrapper around the Rust `nlprule` engine. Grammar rules and tokenizer binaries
+(`*_tokenizer.bin.gz`, `*_rules.bin.gz`) are from nlprule 0.6.4 and are derived from
+LanguageTool 5.2; they are licensed under LGPL-2.1-or-later. The scanner wrapper and
+nlprule code are licensed under MIT OR Apache-2.0 (see NLPROLE-LICENSE-*).
+
+Supported languages: English (en), German (de), Spanish (es).

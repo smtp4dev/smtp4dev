@@ -58,6 +58,8 @@ impl SettingsField {
 
 const TLS_MODES: &[&str] = &["None", "StartTls", "ImplicitTls"];
 const RELAY_TLS_MODES: &[&str] = &["Auto", "None", "SslOnConnect", "StartTls", "StartTlsWhenAvailable"];
+const GRAMMAR_ENGINES: &[&str] = &["Harper", "LanguageTool"];
+const GRAMMAR_LANGUAGES: &[&str] = &["en", "de", "es"];
 
 pub(crate) const FIELDS: &[SettingsField] = &[
     // General (matches the reference SettingsDialog order/labels)
@@ -74,6 +76,8 @@ pub(crate) const FIELDS: &[SettingsField] = &[
     SettingsField { key: "disableHtmlCompatibilityCheck", label: "Disable HTML compatibility checks in Analysis tab", kind: FieldKind::Bool, category: "general" },
     SettingsField { key: "spamScoringEnabled", label: "Enable spam scoring", kind: FieldKind::Bool, category: "general" },
     SettingsField { key: "spamScoringConfigPath", label: "Spam scoring config path", kind: FieldKind::NullableText, category: "general" },
+    SettingsField { key: "grammarChecker", label: "Grammar checking engine", kind: FieldKind::Select(GRAMMAR_ENGINES), category: "general" },
+    SettingsField { key: "grammarLanguage", label: "Grammar checking language", kind: FieldKind::Select(GRAMMAR_LANGUAGES), category: "general" },
     // SMTP
     SettingsField { key: "port", label: "Port Number (0=auto assign)", kind: FieldKind::Number, category: "smtp" },
     SettingsField { key: "tlsMode", label: "TLS mode", kind: FieldKind::Select(TLS_MODES), category: "smtp" },
@@ -186,6 +190,8 @@ fn field_title(key: &str) -> &'static str {
         "disableHtmlCompatibilityCheck" => "Disable HTML compatibility check",
         "spamScoringEnabled" => "Enable spam scoring",
         "spamScoringConfigPath" => "Spam scoring config path",
+        "grammarChecker" => "Grammar checking engine",
+        "grammarLanguage" => "Grammar checking language",
         "port" => "SMTP port",
         "tlsMode" => "SMTP TLS mode",
         "tlsCertificateStoreThumbprint" => "Certificate store thumbprint",
@@ -239,6 +245,8 @@ fn field_description(key: &str) -> &'static str {
         "disableHtmlCompatibilityCheck" => "Skip email-client HTML compatibility checks in the message Analysis tab.",
         "spamScoringEnabled" => "Score received and imported messages locally using the bundled Rspamd scanner.",
         "spamScoringConfigPath" => "Optional custom Rspamd configuration file or directory of overrides. Requires restart.",
+        "grammarChecker" => "Choose Harper (native harper-core, English dialects) or LanguageTool (bundled multilingual WASI grammar engine).",
+        "grammarLanguage" => "Language used by the grammar checker. Harper supports English dialects (en, en-GB, en-AU, en-CA, en-IN); LanguageTool supports en, de and es.",
         "port" => "SMTP port for applications sending mail. Use 0 to choose an available port automatically.",
         "tlsMode" => "SMTP transport security: None, StartTls or ImplicitTls. Uses the configured certificate or an auto-generated self-signed certificate.",
         "tlsCertificateStoreThumbprint" => "Thumbprint of an X509 certificate with private key in the local machine store. Leave blank to use the certificate files.",
@@ -1047,6 +1055,11 @@ fn select_option_label(value: &str) -> String {
         "StartTls" => "STARTTLS".into(),
         "ImplicitTls" | "SslOnConnect" => "Implicit TLS".into(),
         "StartTlsWhenAvailable" => "STARTTLS when available".into(),
+        "Harper" => "Harper (English, native)".into(),
+        "LanguageTool" => "LanguageTool (multilingual, WASI)".into(),
+        "en" => "English (en)".into(),
+        "de" => "German (de)".into(),
+        "es" => "Spanish (es)".into(),
         _ => value.to_string(),
     }
 }
@@ -1916,6 +1929,8 @@ fn render_section_body(
                     field_card_any(app, "disableHtmlCompatibilityCheck", cx),
                     field_card_any(app, "spamScoringEnabled", cx),
                     field_card_any(app, "spamScoringConfigPath", cx),
+                    field_card_any(app, "grammarChecker", cx),
+                    field_card_any(app, "grammarLanguage", cx),
                 ],
             ));
         }

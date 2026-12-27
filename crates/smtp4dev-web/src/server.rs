@@ -37,7 +37,7 @@ const SERVER_ENV_PROPS: &[&str] = &[
     "CommandValidationExpression", "DisableIPv6", "Users", "WebAuthenticationRequired",
     "DeliverMessagesToUsersDefaultMailbox", "SmtpEnabledAuthTypesWhenNotSecureConnection",
     "SmtpEnabledAuthTypesWhenSecureConnection", "Mailboxes", "HtmlValidateConfig", "DisableHtmlValidation",
-    "DisableHtmlCompatibilityCheck", "SpamScoringEnabled", "SpamScoringConfigPath", "MaxMessageSize",
+    "DisableHtmlCompatibilityCheck", "SpamScoringEnabled", "SpamScoringConfigPath", "GrammarChecker", "GrammarLanguage", "MaxMessageSize",
     "DeliverToStdout", "ExitAfterMessages", "OAuth2Authority", "OAuth2Audience", "OAuth2Issuer",
 ];
 
@@ -122,7 +122,7 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
     let editable = !state.all_locked.load(Ordering::SeqCst) && state.is_editable_file.load(Ordering::SeqCst);
     let mut locked = state.locked_settings.read().await.clone();
     if !editable {
-        for key in ["settingsAreEditable", "lockedSettings", "isRunning", "exception", "port", "hostName", "allowRemoteConnections", "bindAddress", "numberOfMessagesToKeep", "numberOfSessionsToKeep", "imapPort", "imapTlsMode", "pop3Port", "pop3TlsMode", "pop3SecureConnectionRequired", "disableMessageSanitisation", "tlsMode", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "maxMessageSize", "authenticationRequired", "credentialsValidationExpression", "secureConnectionRequired", "recipientValidationExpression", "messageValidationExpression", "disableIPv6", "users", "mailboxes", "relaySmtpServer", "relaySmtpPort", "relayAutomaticEmails", "relaySenderAddress", "relayLogin", "relayPassword", "relayTlsMode", "relayAutomaticRelayExpression", "webAuthenticationRequired", "deliverMessagesToUsersDefaultMailbox", "desktopMinimiseToTrayIcon", "isDesktopApp", "smtpAllowAnyCredentials", "smtpEnabledAuthTypesWhenSecureConnection", "smtpEnabledAuthTypesWhenNotSecureConnection", "currentUserName", "currentUserDefaultMailboxName", "htmlValidateConfig", "disableHtmlValidation", "disableHtmlCompatibilityCheck", "spamScoringEnabled", "spamScoringConfigPath", "commandValidationExpression", "oAuth2Authority", "oAuth2Audience", "oAuth2Issuer"] {
+        for key in ["settingsAreEditable", "lockedSettings", "isRunning", "exception", "port", "hostName", "allowRemoteConnections", "bindAddress", "numberOfMessagesToKeep", "numberOfSessionsToKeep", "imapPort", "imapTlsMode", "pop3Port", "pop3TlsMode", "pop3SecureConnectionRequired", "disableMessageSanitisation", "tlsMode", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "maxMessageSize", "authenticationRequired", "credentialsValidationExpression", "secureConnectionRequired", "recipientValidationExpression", "messageValidationExpression", "disableIPv6", "users", "mailboxes", "relaySmtpServer", "relaySmtpPort", "relayAutomaticEmails", "relaySenderAddress", "relayLogin", "relayPassword", "relayTlsMode", "relayAutomaticRelayExpression", "webAuthenticationRequired", "deliverMessagesToUsersDefaultMailbox", "desktopMinimiseToTrayIcon", "isDesktopApp", "smtpAllowAnyCredentials", "smtpEnabledAuthTypesWhenSecureConnection", "smtpEnabledAuthTypesWhenNotSecureConnection", "currentUserName", "currentUserDefaultMailboxName", "htmlValidateConfig", "disableHtmlValidation", "disableHtmlCompatibilityCheck", "spamScoringEnabled", "spamScoringConfigPath", "grammarChecker", "grammarLanguage", "commandValidationExpression", "oAuth2Authority", "oAuth2Audience", "oAuth2Issuer"] {
             let reason = locked
                 .get(key)
                 .filter(|reason| reason.to_ascii_lowercase().contains("running in a container"))
@@ -197,6 +197,8 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
         disable_html_compatibility_check: opts.disable_html_compatibility_check,
         spam_scoring_enabled: opts.spam_scoring_enabled,
         spam_scoring_config_path: Some(opts.spam_scoring_config_path.clone()),
+        grammar_checker: opts.grammar_checker.clone(),
+        grammar_language: opts.grammar_language.clone(),
         command_validation_expression: opts.command_validation_expression.clone(),
         oauth2_authority: opts.oauth2_authority.clone(),
         oauth2_audience: opts.oauth2_audience.clone(),
@@ -270,6 +272,8 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     server.disable_html_compatibility_check = update.disable_html_compatibility_check;
     server.spam_scoring_enabled = update.spam_scoring_enabled;
     server.spam_scoring_config_path = update.spam_scoring_config_path.clone().unwrap_or_default();
+    server.grammar_checker = config::normalize_grammar_checker(Some(&update.grammar_checker)).map_err(|e| (400, e.to_string()))?;
+    server.grammar_language = config::normalize_grammar_language(Some(&update.grammar_language));
     server.oauth2_authority = update.oauth2_authority.clone();
     server.oauth2_audience = update.oauth2_audience.clone();
     server.oauth2_issuer = update.oauth2_issuer.clone();

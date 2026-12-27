@@ -718,24 +718,40 @@ pub async fn message_part_raw(State(state): State<Arc<AppState>>, Path((id, part
     operation_id = "Messages_GetMessageGrammar",
     params(
         ("id" = Uuid, Path, description = "Message UUID"),
+        ("engine" = Option<String>, Query, description = "Grammar checker override: Harper or LanguageTool (default: server setting)"),
+        ("language" = Option<String>, Query, description = "Language code override (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: en, de, fr, es, it)"),
     ),
     responses(
-        (status = 200, description = "Harper grammar check result", body = HarperScanResult, content_type = "application/json"),
+        (status = 200, description = "Grammar check result", body = HarperScanResult, content_type = "application/json"),
         (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
         (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
         (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
     ),
 )]
-pub async fn message_grammar(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+pub async fn message_grammar(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
-    let Some(harper) = state.harper.as_ref().filter(|h| h.is_available) else {
-        return cache_no_store(json_resp(&HarperScanResult { status: "unavailable".into(), error: Some("The Harper grammar checker is not available.".into()), lints: Vec::new(), count: 0 }));
+    let opts = state.server_options().await;
+    let engine = qget(&q, "engine", &opts.grammar_checker).to_string();
+    let language = qget(&q, "language", &opts.grammar_language).to_string();
+    let lt_engine = analysis::is_languagetool_engine(&engine);
+    let available = if lt_engine {
+        state.languagetool.as_ref().map(|s| s.is_available && s.supports_language(&language)).unwrap_or(false)
+    } else {
+        state.harper.as_ref().map(|h| h.is_available).unwrap_or(false)
     };
+    if !available {
+        let message = if lt_engine {
+            format!("The LanguageTool grammar checker is not available for language '{language}'.")
+        } else {
+            "The Harper grammar checker is not available.".into()
+        };
+        return cache_no_store(json_resp(&HarperScanResult { status: "unavailable".into(), error: Some(message), lints: Vec::new(), count: 0 }));
+    }
     // Extract text: reuse message body text extraction (plain + HTML inner text).
     let text = grammar_text(&dbm);
-    let result = match harper.check(&text, "american").await {
+    let result = match analysis::check_grammar_text(&engine, &language, &text, state.harper.as_ref(), state.languagetool.as_ref()).await {
         Ok(r) => r,
         Err(e) => HarperScanResult { status: "failed".into(), error: Some(e.to_string()), lints: Vec::new(), count: 0 },
     };

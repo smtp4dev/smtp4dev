@@ -3,6 +3,7 @@
 pub mod analysis;
 pub mod certstore;
 pub mod config;
+pub mod languagetool;
 pub mod db;
 pub mod fsutil;
 pub mod mime;

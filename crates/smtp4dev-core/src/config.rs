@@ -107,6 +107,10 @@ pub struct ServerOptions {
     pub disable_html_compatibility_check: bool,
     pub spam_scoring_enabled: bool,
     pub spam_scoring_config_path: String,
+    /// Grammar checker backend: "Harper" (default, English dialects) or "LanguageTool" (WASI, multilingual).
+    pub grammar_checker: String,
+    /// Language code for grammar checking (Harper: en/en-GB/en-AU/en-CA/en-IN; LanguageTool: en/de/es).
+    pub grammar_language: String,
     pub max_message_size: Option<i64>,
     pub validate_bare_line_feed: bool,
     pub pop3_secure_connection_required: bool,
@@ -162,6 +166,8 @@ impl Default for ServerOptions {
             disable_html_compatibility_check: false,
             spam_scoring_enabled: true,
             spam_scoring_config_path: String::new(),
+            grammar_checker: "Harper".into(),
+            grammar_language: "en".into(),
             max_message_size: None,
             validate_bare_line_feed: false,
             pop3_secure_connection_required: false,
@@ -317,6 +323,8 @@ const VALUE_OPTIONS: &[(&str, &str)] = &[
     ("oauth2audience", "ServerOptions.OAuth2Audience"),
     ("oauth2issuer", "ServerOptions.OAuth2Issuer"),
     ("spamscoringconfigpath", "ServerOptions.SpamScoringConfigPath"),
+    ("grammarchecker", "ServerOptions.GrammarChecker"),
+    ("grammarlanguage", "ServerOptions.GrammarLanguage"),
 ];
 
 const FLAG_OPTIONS: &[(&str, &str)] = &[
@@ -561,6 +569,8 @@ pub fn help_text(is_desktop: bool) -> String {
         ("--oauth2issuer=", "OAuth2/XOAUTH2 expected issuer value for token validation (optional, defaults to authority's issuer)"),
         ("--spamscoringenabled", "Enables bundled spam scoring for received and imported messages"),
         ("--spamscoringconfigpath=", "Optional path to a custom Rspamd config file or directory of config overrides"),
+        ("--grammarchecker=", "Grammar checker backend: Harper (default, English) or LanguageTool (WASI, multilingual en/de/es)"),
+        ("--grammarlanguage=", "Grammar check language (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: en, de, es)"),
     ];
     if !is_desktop {
         lines.extend([
@@ -873,6 +883,26 @@ pub fn reload_settings_from_raw(old: &Settings) -> Result<Settings> {
     Ok(settings)
 }
 
+pub fn normalize_grammar_checker(raw: Option<&str>) -> Result<String> {
+    let value = raw.unwrap_or("").trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("harper") {
+        return Ok("Harper".into());
+    }
+    if value.eq_ignore_ascii_case("languagetool") || value.eq_ignore_ascii_case("language-tool") || value.eq_ignore_ascii_case("lt") {
+        return Ok("LanguageTool".into());
+    }
+    bail!("Invalid GrammarChecker '{value}'. Expected 'Harper' or 'LanguageTool'.");
+}
+
+pub fn normalize_grammar_language(raw: Option<&str>) -> String {
+    let value = raw.unwrap_or("").trim().replace('_', "-");
+    if value.is_empty() {
+        "en".into()
+    } else {
+        value
+    }
+}
+
 fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cli: &CliOptions, _is_desktop: bool) -> Result<Settings> {
     let s = raw.get("ServerOptions").cloned().unwrap_or(Value::Object(Map::new()));
     let r = raw.get("RelayOptions").cloned().unwrap_or(Value::Object(Map::new()));
@@ -926,6 +956,8 @@ fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cl
         disable_html_compatibility_check: opt_bool(&s, "DisableHtmlCompatibilityCheck")?.unwrap_or(false),
         spam_scoring_enabled: opt_bool(&s, "SpamScoringEnabled")?.unwrap_or(true),
         spam_scoring_config_path: opt_string(&s, "SpamScoringConfigPath").unwrap_or_default(),
+        grammar_checker: normalize_grammar_checker(opt_string(&s, "GrammarChecker").as_deref())?,
+        grammar_language: normalize_grammar_language(opt_string(&s, "GrammarLanguage").as_deref()),
         max_message_size: opt_i64(&s, "MaxMessageSize")?,
         validate_bare_line_feed: opt_bool(&s, "ValidateBareLineFeed")?.unwrap_or(false),
         pop3_secure_connection_required: opt_bool(&s, "Pop3SecureConnectionRequired")?.unwrap_or(false),
@@ -1473,6 +1505,8 @@ pub fn persist_settings(
     put("DisableHtmlCompatibilityCheck", json!(server.disable_html_compatibility_check));
     put("SpamScoringEnabled", json!(server.spam_scoring_enabled));
     put("SpamScoringConfigPath", json!(server.spam_scoring_config_path));
+    put("GrammarChecker", json!(server.grammar_checker));
+    put("GrammarLanguage", json!(server.grammar_language));
     put("OAuth2Authority", json!(server.oauth2_authority));
     put("OAuth2Audience", json!(server.oauth2_audience));
     put("OAuth2Issuer", json!(server.oauth2_issuer));

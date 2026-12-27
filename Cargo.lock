@@ -10705,6 +10705,7 @@ dependencies = [
  "boa_engine",
  "chrono",
  "encoding_rs",
+ "flate2",
  "globset",
  "harper-core",
  "hmac 0.12.1",

@@ -13,6 +13,7 @@ socket2.workspace = true
 wasmtime = "52"
 wasmtime-wasi = "52"
 base64.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 chrono.workspace = true
 encoding_rs = "0.8"
 globset.workspace = true

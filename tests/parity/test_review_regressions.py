@@ -115,7 +115,8 @@ def post_server(base, dto):
 def strip_rust_extensions(dto):
     out = dict(dto)
     for key in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate",
-                "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites"):
+                "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites",
+                "grammarChecker", "grammarLanguage"):
         out.pop(key, None)
     return out
 
@@ -184,12 +185,34 @@ def test_api_contract_and_persistence(sqlite_free=True):
                 st, _, payload = request(base, "/" + attachment["url"])
                 check("lowercase attachment URL resolves with exact bytes", st == 200 and payload == b"\x00\x01\x02\x03\x04", f"status={st} bytes={payload!r}")
 
+            for lang in ("en", "de", "es"):
+                st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language={lang}")
+                grammar = json.loads(grammar_body) if grammar_body else {}
+                check(f"LanguageTool WASI grammar endpoint works for {lang}",
+                      st == 200 and grammar.get("status") == "complete" and isinstance(grammar.get("lints"), list) and isinstance(grammar.get("count"), int),
+                      f"status={st} body={grammar_body[:200]!r}")
+            st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language=fr")
+            grammar = json.loads(grammar_body) if grammar_body else {}
+            check("unsupported LanguageTool language reports unavailable",
+                  st == 200 and grammar.get("status") == "unavailable" and "not available" in (grammar.get("error") or ""),
+                  f"status={st} body={grammar_body[:200]!r}")
+
             v3_dto = strip_rust_extensions(server)
             v3_dto["hostName"] = "review-contract-host"
             st, _, body = post_server(base, v3_dto)
             check("v3-shaped POST /api/Server without imapTlsMode succeeds", st == 200, f"status={st} body={body[:300]!r}")
             st, _, body = request(base, "/api/Server")
-            check("updated host name is active", json.loads(body).get("hostName") == "review-contract-host")
+            updated_server = json.loads(body)
+            check("updated host name is active", updated_server.get("hostName") == "review-contract-host")
+            updated_server["grammarChecker"] = "LanguageTool"
+            updated_server["grammarLanguage"] = "de"
+            st, _, body = post_server(base, updated_server)
+            check("grammar checker settings save succeeds", st == 200, f"status={st} body={body[:200]!r}")
+            st, _, body = request(base, "/api/Server")
+            saved_grammar = json.loads(body) if st == 200 else {}
+            check("grammar checker settings round-trip",
+                  saved_grammar.get("grammarChecker") == "LanguageTool" and saved_grammar.get("grammarLanguage") == "de",
+                  repr((saved_grammar.get("grammarChecker"), saved_grammar.get("grammarLanguage"))))
 
             settings_path = data / "appsettings.json"
             overlay = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.is_file() else {}
@@ -206,7 +229,25 @@ def test_api_contract_and_persistence(sqlite_free=True):
             st, _, body = request(base2, "/api/Messages?page=1&pageSize=10&mailboxName=Default&folderName=INBOX")
             check("database survives restart after settings save (no persisted RecreateDb)", st == 200 and json.loads(body).get("rowCount") == 1, body[:200])
             st, _, body = request(base2, "/api/Server")
-            check("edited host persists across restart", json.loads(body).get("hostName") == "review-contract-host")
+            restarted_server = json.loads(body)
+            check("edited host persists across restart", restarted_server.get("hostName") == "review-contract-host")
+            check("grammar checker settings persist across restart",
+                  restarted_server.get("grammarChecker") == "LanguageTool" and restarted_server.get("grammarLanguage") == "de")
+            st, _, _ = request(base2, f"/api/Messages/{message_id}/analysis", method="POST")
+            analyzed = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                st_detail, _, detail_body = request(base2, f"/api/Messages/{message_id}/analysis")
+                detail_json = json.loads(detail_body) if st_detail == 200 and detail_body else {}
+                if detail_json.get("status") in ("complete", "partial", "failed"):
+                    analyzed = detail_json
+                    break
+                time.sleep(0.25)
+            grammar_check = ((analyzed or {}).get("checks") or {}).get("grammar") or {}
+            check("background analysis uses selected LanguageTool grammar engine",
+                  st in (200, 202) and analyzed is not None and analyzed.get("status") in ("complete", "partial")
+                  and grammar_check.get("status") == "complete",
+                  f"post={st} detail={analyzed and analyzed.get('status')} grammar={grammar_check}")
         finally:
             stop(proc2, log2)
 

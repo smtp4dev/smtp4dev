@@ -250,7 +250,7 @@ def run_env_case():
         ref, rust = results["ref"], results["rust"]
         # Rust-only ServerDto extensions are verified separately from reference parity.
         rust_server = dict(rust["server"])
-        rust_ext = {k: rust_server.pop(k, None) for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites")}
+        rust_ext = {k: rust_server.pop(k, None) for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "grammarChecker", "grammarLanguage")}
         check("Environment-bound /api/Server exposes Rust config extensions", rust_ext.get("imapTlsMode") == "None" and rust_ext.get("maxMessageSize") is None and rust_ext.get("tlsCipherSuites") == "",
               repr(rust_ext))
         server_ok = ref["server"] == rust_server
