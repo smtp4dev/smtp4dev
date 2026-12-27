@@ -836,28 +836,29 @@ jobs:
           $notesTemplate = @'
           [See full installation instructions and options](https://smtp4dev.github.io/docs/installation/)
 
-          | File Name | Description |
-          | --- | --- |
-          | [Winget package](https://winget.run/pkg/rnwood/smtp4dev/desktop) | Rnwood.Smtp4dev.Desktop Winget package (recommended easy option for Win10/11) |
-          | [Winget package](https://winget.run/pkg/rnwood/smtp4dev) | Rnwood.Smtp4dev Winget package (Win10/11) |
-          | [Rnwood.Smtp4dev-win-x64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-win-x64-$(tag).zip) | Windows x64 binary standalone - Server edition |
-          | [Rnwood.Smtp4dev.Desktop-win-x64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-win-x64-$(tag).zip) | Windows x64 binary standalone - Desktop app edition |
-          | [Rnwood.Smtp4dev.Desktop-win-arm64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-win-arm64-$(tag).zip) | Windows ARM 64-bit binary standalone - Desktop app edition |
-          | [Rnwood.Smtp4dev.Desktop-linux-x64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-linux-x64-$(tag).zip) | Linux x64 (Intel 64 bit) binary standalone - Desktop app edition |
-          | [Rnwood.Smtp4dev.Desktop-linux-arm64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-linux-arm64-$(tag).zip) | Linux ARM 64-bit binary standalone - Desktop app edition |
-          | [Rnwood.Smtp4dev.Desktop-macos-x64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-macos-x64-$(tag).zip) | macOS Intel 64-bit binary standalone - Desktop app edition |
-          | [Rnwood.Smtp4dev.Desktop-macos-arm64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-macos-arm64-$(tag).zip) | macOS Apple Silicon binary standalone - Desktop app edition |
-          | [Rnwood.Smtp4dev-win-arm64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-win-arm64-$(tag).zip) | Windows ARM 64-bit binary standalone |
-          | [Rnwood.Smtp4dev-linux-x64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-x64-$(tag).zip) | Linux x64 (Intel 64 bit) binary standalone |
-          | [Rnwood.Smtp4dev-linux-arm64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-arm64-$(tag).zip) | Linux ARM 64-bit binary standalone |
-          | [Rnwood.Smtp4dev-linux-arm-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-arm-$(tag).zip) | Linux ARM 32-bit binary standalone |
-          | [Rnwood.Smtp4dev-linux-musl-x64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-musl-x64-$(tag).zip) | Linux MUSL x64 binary standalone for Linux distros using MUSL libc |
-          | [Rnwood.Smtp4dev-noruntime-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-noruntime-$(tag).zip) | Architecture-independent .NET launcher with bundled native runtimes for Windows, Linux and macOS |
-          | [Rnwood.Smtp4dev-macos-x64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-macos-x64-$(tag).zip) | macOS Intel 64-bit binary standalone |
-          | [Rnwood.Smtp4dev-macos-arm64-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-macos-arm64-$(tag).zip) | macOS Apple Silicon binary standalone |
-          | [Docker images for Windows and Linux](https://hub.docker.com/layers/rnwood/smtp4dev/$(tag)) | Docker Hub multi-architecture images (Linux amd64/arm64, Windows ltsc2019/ltsc2022) |
-          | [.NET tool Rnwood.Smtp4dev $(tag)](https://www.nuget.org/packages/Rnwood.Smtp4dev/$(version)) | Compatibility launcher for the historical .NET global tool channel |
-          | [SHA256SUMS.txt](../../releases/download/$(tag)/SHA256SUMS.txt) | SHA-256 checksums for all release archives |
+          ## Desktop
+          Runs in a window on your desktop and minimises to an icon in your system tray.
+
+          - **Windows:** [x64](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-win-x64-$(tag).zip) · [ARM64](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-win-arm64-$(tag).zip) · [WinGet](https://winget.run/pkg/rnwood/smtp4dev/desktop)
+          - **Linux:** [x64](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-linux-x64-$(tag).zip) · [ARM64](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-linux-arm64-$(tag).zip)
+          - **macOS:** [Intel](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-macos-x64-$(tag).zip) · [Apple Silicon](../../releases/download/$(tag)/Rnwood.Smtp4dev.Desktop-macos-arm64-$(tag).zip)
+
+          ## Server
+          Runs from the terminal and is accessed using a web browser.
+
+          - **Windows:** [x64](../../releases/download/$(tag)/Rnwood.Smtp4dev-win-x64-$(tag).zip) · [ARM64](../../releases/download/$(tag)/Rnwood.Smtp4dev-win-arm64-$(tag).zip) · [WinGet](https://winget.run/pkg/rnwood/smtp4dev)
+          - **macOS:** [Intel](../../releases/download/$(tag)/Rnwood.Smtp4dev-macos-x64-$(tag).zip) · [Apple Silicon](../../releases/download/$(tag)/Rnwood.Smtp4dev-macos-arm64-$(tag).zip)
+          - **Linux:** [x64](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-x64-$(tag).zip) · [ARM64](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-arm64-$(tag).zip) · [ARM 32-bit](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-arm-$(tag).zip) · [MUSL x64](../../releases/download/$(tag)/Rnwood.Smtp4dev-linux-musl-x64-$(tag).zip)
+
+          ## Kept for compatibility
+          - **No runtime (.NET 10+ required):** [Rnwood.Smtp4dev-noruntime-$(tag).zip](../../releases/download/$(tag)/Rnwood.Smtp4dev-noruntime-$(tag).zip) — architecture-independent .NET launcher with native runtimes for Windows, Linux and macOS
+          - **.NET tool:** [Rnwood.Smtp4dev $(version)](https://www.nuget.org/packages/Rnwood.Smtp4dev/$(version)) — `dotnet tool install -g Rnwood.Smtp4dev`
+
+          ## Docker
+          [Docker images for Windows and Linux](https://hub.docker.com/layers/rnwood/smtp4dev/$(tag)) — Docker Hub multi-architecture images (Linux amd64/arm64, Windows ltsc2019/ltsc2022).
+
+          ## Checksums
+          [SHA256SUMS.txt](../../releases/download/$(tag)/SHA256SUMS.txt) — SHA-256 checksums for all release archives.
 
           **Seamless upgrade from 3.x (.NET):** keep `%APPDATA%\smtp4dev` (or `XDG_CONFIG_HOME/smtp4dev` / Docker volume) and use `winget upgrade`, `dotnet tool update -g Rnwood.Smtp4dev` or pull `rnwood/smtp4dev:latest` / `:v4`. The database schema (EF migration history) and appsettings files are shared and round-trip compatible with 3.21.0.
           '@
