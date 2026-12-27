@@ -18,11 +18,157 @@ use smtp4dev_core::relay::{self, OutgoingAttachment, OutgoingMessage};
 use smtp4dev_core::runtime::AppState;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
+use utoipa::{Modify, OpenApi, ToSchema};
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 #[derive(Clone, Debug)]
 pub struct AuthUser(pub Option<String>);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProblemDetails {
+    #[serde(rename = "type")]
+    pub problem_type: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<i32>,
+    pub detail: Option<String>,
+    pub trace_id: Option<String>,
+    pub errors: Option<BTreeMap<String, Vec<String>>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSendForm {
+    /// HTML message body.
+    pub body_html: String,
+    /// Multipart file parts named attachments.
+    pub attachments: Vec<String>,
+}
+
+struct SecurityAddon;
+
+impl Modify for SecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "basicAuth",
+                utoipa::openapi::security::SecurityScheme::Http(
+                    utoipa::openapi::security::HttpBuilder::new()
+                        .scheme(utoipa::openapi::security::HttpAuthScheme::Basic)
+                        .build(),
+                ),
+            );
+        }
+    }
+}
+
+/// Fully generated OpenAPI document (utoipa code-first specification).
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "smtp4dev",
+        version = "v1",
+        description = "REST API for the smtp4dev mail capture, inspection, session and relay server. HTTP Basic authentication is required on API operations when WebAuthenticationRequired is enabled."
+    ),
+    components(schemas(
+        Header,
+        MessageWarning,
+        SessionWarning,
+        AttachmentSummary,
+        MessageEntitySummary,
+        SpamSymbol,
+        AnalysisCategorySummary,
+        AnalysisSummary,
+        AnalysisFinding,
+        SpamAnalysisCheck,
+        HarperLint,
+        GrammarAnalysisCheck,
+        HtmlCompatibilityWarning,
+        HtmlCompatibilityAnalysisCheck,
+        HtmlValidationAnalysisCheck,
+        MimeAnalysisCheck,
+        MessageAnalysisChecks,
+        MessageAnalysisResults,
+        MessageAnalysisDetails,
+        MessageSummary,
+        Message,
+        Session,
+        SessionSummary,
+        MailboxFolderDto,
+        MailboxDto,
+        UserOptions,
+        HeaderFilterOptions,
+        SourceFilterOptions,
+        MailboxOptions,
+        ServerDto,
+        ServerLogEntryDto,
+        ClientSettingsDto,
+        VersionInfoDto,
+        MessageRelayOptions,
+        HarperScanResult,
+        ProblemDetails,
+        MessageSendForm
+    )),
+    modifiers(&SecurityAddon)
+)]
+pub struct ApiDoc;
+
+/// Builds the OpenAPI-aware Axum router for all API operations.
+pub fn api_openapi_router() -> OpenApiRouter<Arc<AppState>> {
+    let mut router = OpenApiRouter::<Arc<AppState>>::from(axum::Router::new().without_v07_checks());
+    *router.get_openapi_mut() = ApiDoc::openapi();
+    router
+        .routes(routes!(messages_list, messages_import))
+        .routes(routes!(messages_new))
+        .routes(routes!(messages_delete_all))
+        .routes(routes!(messages_folders))
+        .routes(routes!(message_send))
+        .routes(routes!(messages_mark_all_read))
+        .routes(routes!(message_detail, message_delete))
+        .routes(routes!(message_reply))
+        .routes(routes!(message_raw))
+        .routes(routes!(message_source))
+        .routes(routes!(message_plaintext))
+        .routes(routes!(message_html))
+        .routes(routes!(message_download))
+        .routes(routes!(message_relay))
+        .routes(routes!(message_mark_read))
+        .routes(routes!(message_analysis_get, message_analysis_post))
+        .routes(routes!(message_grammar))
+        .routes(routes!(message_html_compat))
+        .routes(routes!(message_html_validation))
+        .routes(routes!(message_part_content))
+        .routes(routes!(message_part_source))
+        .routes(routes!(message_part_raw))
+        .routes(routes!(sessions_list))
+        .routes(routes!(sessions_delete_all))
+        .routes(routes!(session_detail, session_delete))
+        .routes(routes!(session_log))
+        .routes(routes!(mailboxes_list))
+        .routes(routes!(server_get, server_post))
+        .routes(routes!(serverlog_text, serverlog_clear))
+        .routes(routes!(serverlog_entries))
+        .routes(routes!(serverlog_sources))
+        .routes(routes!(serverlog_levels))
+        .routes(routes!(version_get))
+        .routes(routes!(client_settings_get))
+}
+
+static OPENAPI_DOCUMENT: OnceLock<utoipa::openapi::OpenApi> = OnceLock::new();
+
+pub fn set_openapi_document(document: utoipa::openapi::OpenApi) {
+    let _ = OPENAPI_DOCUMENT.set(document);
+}
+
+pub fn openapi_document() -> utoipa::openapi::OpenApi {
+    OPENAPI_DOCUMENT
+        .get()
+        .cloned()
+        .unwrap_or_else(|| api_openapi_router().into_openapi())
+}
 
 // ---------------------------------------------------------------------------
 // Response helpers
@@ -122,6 +268,27 @@ fn parse_uuid(s: &str) -> std::result::Result<Uuid, Response> {
 // Messages
 // ---------------------------------------------------------------------------
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages",
+    tag = "Messages",
+    operation_id = "Messages_GetSummaries",
+    params(
+        ("mailboxName" = Option<String>, Query, description = "Mailbox name (default: Default)"),
+        ("folderName" = Option<String>, Query, description = "Folder name (default: INBOX)"),
+        ("searchTerms" = Option<String>, Query, description = "Search terms"),
+        ("sortColumn" = Option<String>, Query, description = "Sort column: receivedDate (default), subject, from, to, attachmentCount, isUnread, deliveredTo"),
+        ("sortIsDescending" = Option<bool>, Query, description = "Sort descending (default: true)"),
+        ("page" = Option<i32>, Query, description = "1-based page number (default: 1)"),
+        ("pageSize" = Option<i32>, Query, description = "Page size (default: 5)"),
+    ),
+    responses(
+        (status = 200, description = "Paged message summaries", body = PagedResult<MessageSummary>, content_type = "application/json", headers(("ETag" = String, description = "Entity tag for conditional requests"))),
+        (status = 400, description = "Invalid sortColumn", body = String, content_type = "text/plain"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn messages_list(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let sort_col = qget(&q, "sortColumn", "receivedDate").to_string();
     let known = ["receivedDate", "subject", "from", "to", "attachmentCount", "isUnread", "deliveredTo"];
@@ -175,6 +342,24 @@ fn summary_cache_key(s: &MessageSummary, raw_summary: Option<&str>, parsed: bool
     )
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/new",
+    tag = "Messages",
+    operation_id = "Messages_GetNewSummaries",
+    params(
+        ("mailboxName" = Option<String>, Query, description = "Mailbox name (default: Default)"),
+        ("lastSeenMessageId" = Option<String>, Query, description = "Last seen message UUID"),
+        ("pageSize" = Option<i32>, Query, description = "Maximum number of messages (default: 50)"),
+    ),
+    responses(
+        (status = 200, description = "Message summaries newer than lastSeenMessageId", body = Vec<MessageSummary>, content_type = "application/json", headers(("ETag" = String, description = "Entity tag for conditional requests"))),
+        (status = 304, description = "Not modified"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn messages_new(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     let last_seen = match qopt(&q, "lastSeenMessageId") {
         Some(s) if !s.trim().is_empty() => match parse_uuid(s) { Ok(id) => Some(id), Err(r) => return r },
@@ -201,6 +386,23 @@ pub async fn messages_new(State(state): State<Arc<AppState>>, Query(q): Query<Ha
     maybe_not_modified(&headers, &etag_for(&key), json_resp(&summaries))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}",
+    tag = "Messages",
+    operation_id = "Messages_GetMessage",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Message detail", body = Message, content_type = "application/json", headers(("ETag" = String, description = "Entity tag for conditional requests"))),
+        (status = 304, description = "Not modified"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -209,6 +411,22 @@ pub async fn message_detail(State(state): State<Arc<AppState>>, Path(id): Path<S
     maybe_not_modified(&headers, &etag_for(&key), json_resp(&dto))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/raw",
+    tag = "Messages",
+    operation_id = "Messages_GetMessageSourceRaw",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Raw RFC 822 message text", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_raw(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -216,6 +434,22 @@ pub async fn message_raw(State(state): State<Arc<AppState>>, Path(id): Path<Stri
     cache_no_store(text_ok(mime::raw_message_text(&dbm.data, charset.as_deref(), dbm.session_encoding.as_deref())))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/source",
+    tag = "Messages",
+    operation_id = "Messages_GetMessageSource",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Decoded message source body", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_source(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -223,6 +457,22 @@ pub async fn message_source(State(state): State<Arc<AppState>>, Path(id): Path<S
     cache_no_store(text_ok(mime::get_source_body(&dbm.data)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/plaintext",
+    tag = "Messages",
+    operation_id = "Messages_GetMessagePlainText",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Plain text body", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message or plain text body not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_plaintext(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -235,6 +485,22 @@ pub async fn message_plaintext(State(state): State<Arc<AppState>>, Path(id): Pat
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/html",
+    tag = "Messages",
+    operation_id = "Messages_GetMessageHtml",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "HTML body with CID URLs rewritten", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message or HTML body not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_html(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -245,6 +511,22 @@ pub async fn message_html(State(state): State<Arc<AppState>>, Path(id): Path<Str
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/download",
+    tag = "Messages",
+    operation_id = "Messages_DownloadMessage",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Raw EML download", body = Vec<u8>, content_type = "message/rfc822", headers(("Content-Disposition" = String, description = "Attachment filename"))),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_download(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -285,6 +567,25 @@ fn content_disposition_attachment(filename: &str) -> String {
     format!("attachment; filename={value}; filename*=UTF-8''{encoded}")
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/part/{partid}/content",
+    tag = "Messages",
+    operation_id = "Messages_GetPartContent",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+        ("partid" = String, Path, description = "MIME part id"),
+        ("download" = Option<bool>, Query, description = "Force Content-Disposition attachment (default: false)"),
+    ),
+    responses(
+        (status = 200, description = "Part content (media type depends on the MIME part)", body = Vec<u8>, content_type = "application/octet-stream", headers(("Content-Disposition" = String, description = "Attachment filename"))),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 404, description = "Part not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_part_content(State(state): State<Arc<AppState>>, Path((id, part_id)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -311,6 +612,24 @@ pub async fn message_part_content(State(state): State<Arc<AppState>>, Path((id, 
     cache_no_store(resp)
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/part/{partid}/source",
+    tag = "Messages",
+    operation_id = "Messages_GetPartSource",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+        ("partid" = String, Path, description = "MIME part id"),
+    ),
+    responses(
+        (status = 200, description = "Decoded part source", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 404, description = "Part not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_part_source(State(state): State<Arc<AppState>>, Path((id, part_id)): Path<(String, String)>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -320,6 +639,24 @@ pub async fn message_part_source(State(state): State<Arc<AppState>>, Path((id, p
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/part/{partid}/raw",
+    tag = "Messages",
+    operation_id = "Messages_GetPartSourceRaw",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+        ("partid" = String, Path, description = "MIME part id"),
+    ),
+    responses(
+        (status = 200, description = "Encoded raw part source", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 404, description = "Part not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_part_raw(State(state): State<Arc<AppState>>, Path((id, part_id)): Path<(String, String)>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -329,6 +666,22 @@ pub async fn message_part_raw(State(state): State<Arc<AppState>>, Path((id, part
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/grammar",
+    tag = "Messages",
+    operation_id = "Messages_GetMessageGrammar",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Harper grammar check result", body = HarperScanResult, content_type = "application/json"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_grammar(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -351,6 +704,22 @@ fn grammar_text(dbm: &smtp4dev_core::db::MessageDb) -> String {
     dbm.body_text.clone().unwrap_or_default()
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/html-compatibility",
+    tag = "Messages",
+    operation_id = "Messages_GetMessageHtmlCompatibility",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "HTML compatibility warnings", body = Vec<HtmlCompatibilityWarning>, content_type = "application/json"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_html_compat(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -365,6 +734,22 @@ pub async fn message_html_compat(State(state): State<Arc<AppState>>, Path(id): P
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/html-validation",
+    tag = "Messages",
+    operation_id = "Messages_GetMessageHtmlValidation",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "HTML validation messages", body = Value, content_type = "application/json"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_html_validation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -380,6 +765,22 @@ pub async fn message_html_validation(State(state): State<Arc<AppState>>, Path(id
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/{id}/analysis",
+    tag = "Messages",
+    operation_id = "Messages_GetMessageAnalysis",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Unified analysis details", body = MessageAnalysisDetails, content_type = "application/json"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_analysis_get(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(mut dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -392,6 +793,23 @@ pub async fn message_analysis_get(State(state): State<Arc<AppState>>, Path(id): 
     cache_no_store(json_resp(&analysis::build_analysis_details(&dbm, Some(&status))))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/Messages/{id}/analysis",
+    tag = "Messages",
+    operation_id = "Messages_QueueMessageAnalysis",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 202, description = "Analysis queued", body = MessageAnalysisDetails, content_type = "application/json"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 503, description = "Analysis queue unavailable", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_analysis_post(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(mut dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -411,6 +829,23 @@ pub async fn message_analysis_post(State(state): State<Arc<AppState>>, Path(id):
     resp
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/Messages/{id}/relay",
+    tag = "Messages",
+    operation_id = "Messages_RelayMessage",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    request_body(content = MessageRelayOptions, description = "Optional recipient overrides; empty uses configured automatic relay recipients", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Relay completed or relay not configured"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 500, description = "Relay failed or invalid recipients", body = ProblemDetails, content_type = "application/problem+json"),
+    ),
+)]
 pub async fn message_relay(State(state): State<Arc<AppState>>, Path(id): Path<String>, body: Result<Json<MessageRelayOptions>, axum::extract::rejection::JsonRejection>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Json(options) = match body {
@@ -473,6 +908,21 @@ pub async fn message_relay(State(state): State<Arc<AppState>>, Path(id): Path<St
     empty(StatusCode::OK)
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/Messages/{id}/markRead",
+    tag = "Messages",
+    operation_id = "Messages_MarkMessageRead",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Message marked read"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_mark_read(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     match state.db.mark_read(id) {
@@ -482,6 +932,20 @@ pub async fn message_mark_read(State(state): State<Arc<AppState>>, Path(id): Pat
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/Messages/markAllRead",
+    tag = "Messages",
+    operation_id = "Messages_MarkAllRead",
+    params(
+        ("mailboxName" = Option<String>, Query, description = "Mailbox name (default: Default)"),
+    ),
+    responses(
+        (status = 200, description = "All messages marked read"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn messages_mark_all_read(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mailbox = qget(&q, "mailboxName", "Default").to_string();
     match state.db.mark_all_read(&mailbox) {
@@ -490,6 +954,21 @@ pub async fn messages_mark_all_read(State(state): State<Arc<AppState>>, Query(q)
     }
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/Messages/{id}",
+    tag = "Messages",
+    operation_id = "Messages_Delete",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+    ),
+    responses(
+        (status = 200, description = "Message deleted"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     match state.db.delete_message(id) {
@@ -499,6 +978,20 @@ pub async fn message_delete(State(state): State<Arc<AppState>>, Path(id): Path<S
     }
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/Messages/*",
+    tag = "Messages",
+    operation_id = "Messages_DeleteAll",
+    params(
+        ("mailboxName" = Option<String>, Query, description = "Mailbox name (default: Default)"),
+    ),
+    responses(
+        (status = 200, description = "All messages in mailbox deleted"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn messages_delete_all(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mailbox = qget(&q, "mailboxName", "Default").to_string();
     match state.db.delete_all_messages(&mailbox) {
@@ -507,6 +1000,20 @@ pub async fn messages_delete_all(State(state): State<Arc<AppState>>, Query(q): Q
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Messages/folders",
+    tag = "Messages",
+    operation_id = "Messages_GetFolders",
+    params(
+        ("mailboxName" = Option<String>, Query, description = "Mailbox name (default: Default)"),
+    ),
+    responses(
+        (status = 200, description = "Folder names for the mailbox", body = Vec<String>, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn messages_folders(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mailbox = qget(&q, "mailboxName", "Default");
     let mut folders: Vec<String> = match state.db.mailboxes() {
@@ -517,6 +1024,23 @@ pub async fn messages_folders(State(state): State<Arc<AppState>>, Query(q): Quer
     json_resp(&folders)
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/Messages",
+    tag = "Messages",
+    operation_id = "Messages_ImportMessage",
+    params(
+        ("mailboxName" = Option<String>, Query, description = "Target mailbox (default: Default)"),
+    ),
+    request_body(content = String, description = "Raw RFC 822 EML message", content_type = "message/rfc822"),
+    responses(
+        (status = 200, description = "Imported message UUID", body = Uuid, content_type = "application/json"),
+        (status = 400, description = "Invalid or empty EML", body = String, content_type = "text/plain"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 415, description = "Content-Type must be message/rfc822"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn messages_import(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let media = ct.split(';').next().unwrap_or("").trim();
@@ -706,6 +1230,31 @@ fn send_request_error(status: StatusCode, msg: String) -> Response {
     if status == StatusCode::UNSUPPORTED_MEDIA_TYPE { empty(status) } else { status_text(status, msg) }
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/Messages/send",
+    tag = "Messages",
+    operation_id = "Messages_Send",
+    params(
+        ("to" = Option<String>, Query, description = "Comma-separated To recipients"),
+        ("cc" = Option<String>, Query, description = "Comma-separated Cc recipients"),
+        ("bcc" = Option<String>, Query, description = "Comma-separated Bcc recipients"),
+        ("from" = Option<String>, Query, description = "Sender address"),
+        ("subject" = Option<String>, Query, description = "Subject"),
+        ("deliverToAll" = Option<bool>, Query, description = "Deliver envelope copies to all recipients"),
+    ),
+    request_body(description = "HTML body or multipart bodyHtml + attachments", content(
+        (String = "text/html"),
+        (MessageSendForm = "multipart/form-data")
+    )),
+    responses(
+        (status = 200, description = "Message relayed"),
+        (status = 400, description = "Invalid recipient, subject or multipart data", body = String, content_type = "text/plain"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 415, description = "Unsupported Content-Type"),
+        (status = 500, description = "Relay server not configured or send failed", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_send(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let input = match parse_send_request(request, false).await { Ok(v) => v, Err((s, m)) => return send_request_error(s, m) };
     match relay_outgoing(&state, input, Vec::new(), false).await {
@@ -714,6 +1263,34 @@ pub async fn message_send(State(state): State<Arc<AppState>>, request: Request) 
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/Messages/{id}/reply",
+    tag = "Messages",
+    operation_id = "Messages_Reply",
+    params(
+        ("id" = Uuid, Path, description = "Message UUID"),
+        ("to" = Option<String>, Query, description = "Comma-separated To recipients"),
+        ("cc" = Option<String>, Query, description = "Comma-separated Cc recipients"),
+        ("bcc" = Option<String>, Query, description = "Comma-separated Bcc recipients"),
+        ("from" = Option<String>, Query, description = "Sender address"),
+        ("subject" = Option<String>, Query, description = "Subject"),
+        ("deliverToAll" = Option<bool>, Query, description = "Deliver envelope copies to all recipients"),
+    ),
+    request_body(description = "HTML body or multipart bodyHtml + attachments", content(
+        (String = "text/html"),
+        (MessageSendForm = "multipart/form-data")
+    )),
+    responses(
+        (status = 200, description = "Reply relayed"),
+        (status = 400, description = "Invalid recipient, subject or multipart data", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Message not found", body = String, content_type = "text/plain"),
+        (status = 415, description = "Unsupported Content-Type"),
+        (status = 500, description = "Relay server not configured or send failed", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn message_reply(State(state): State<Arc<AppState>>, Path(id): Path<String>, request: Request) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(original) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
@@ -740,6 +1317,23 @@ pub async fn message_reply(State(state): State<Arc<AppState>>, Path(id): Path<St
 // Sessions
 // ---------------------------------------------------------------------------
 
+#[utoipa::path(
+    get,
+    path = "/api/Sessions",
+    tag = "Sessions",
+    operation_id = "Sessions_GetSummaries",
+    params(
+        ("page" = Option<i32>, Query, description = "1-based page number (default: 1)"),
+        ("pageSize" = Option<i32>, Query, description = "Page size (default: 5)"),
+        ("sortColumn" = Option<String>, Query, description = "Sort column: started, client, messages, size, ended, status"),
+        ("sortIsDescending" = Option<bool>, Query, description = "Sort descending (default: true)"),
+    ),
+    responses(
+        (status = 200, description = "Paged SMTP sessions", body = PagedResult<SessionSummary>, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn sessions_list(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let page = qi32(&q, "page", 1);
     let page_size = qi32(&q, "pageSize", 5);
@@ -764,6 +1358,22 @@ pub async fn sessions_list(State(state): State<Arc<AppState>>, Query(q): Query<H
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Sessions/{id}",
+    tag = "Sessions",
+    operation_id = "Sessions_GetSession",
+    params(
+        ("id" = Uuid, Path, description = "Session UUID"),
+    ),
+    responses(
+        (status = 200, description = "Session detail", body = Session, content_type = "application/json"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Session not found"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn session_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return empty(StatusCode::NOT_FOUND); };
@@ -784,12 +1394,43 @@ fn smtp_error_type_name(v: i32) -> &'static str {
     match v { 1 => "NetworkError", 2 => "UnexpectedException", 3 => "ServerShutdown", _ => "None" }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Sessions/{id}/log",
+    tag = "Sessions",
+    operation_id = "Sessions_GetSessionLog",
+    params(
+        ("id" = Uuid, Path, description = "Session UUID"),
+    ),
+    responses(
+        (status = 200, description = "Session transcript log", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "Session not found"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn session_log(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return empty(StatusCode::NOT_FOUND); };
     text_ok(s.log.unwrap_or_default())
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/Sessions/{id}",
+    tag = "Sessions",
+    operation_id = "Sessions_Delete",
+    params(
+        ("id" = Uuid, Path, description = "Session UUID"),
+    ),
+    responses(
+        (status = 200, description = "Session deleted"),
+        (status = 400, description = "Invalid UUID", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn session_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
     match state.db.delete_session(id) {
@@ -798,6 +1439,17 @@ pub async fn session_delete(State(state): State<Arc<AppState>>, Path(id): Path<S
     }
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/Sessions/*",
+    tag = "Sessions",
+    operation_id = "Sessions_DeleteAll",
+    responses(
+        (status = 200, description = "Ended sessions deleted"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn sessions_delete_all(State(state): State<Arc<AppState>>) -> Response {
     match state.db.delete_all_ended_sessions() {
         Ok(()) => { state.notify("sessionschanged", vec![]); empty(StatusCode::OK) }
@@ -809,6 +1461,17 @@ pub async fn sessions_delete_all(State(state): State<Arc<AppState>>) -> Response
 // Mailboxes, server, log, version, client settings
 // ---------------------------------------------------------------------------
 
+#[utoipa::path(
+    get,
+    path = "/api/Mailboxes",
+    tag = "Mailboxes",
+    operation_id = "Mailboxes_GetAll",
+    responses(
+        (status = 200, description = "Configured mailboxes", body = Vec<MailboxDto>, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn mailboxes_list(State(state): State<Arc<AppState>>) -> Response {
     match state.db.mailboxes() {
         Ok(list) => {
@@ -819,10 +1482,34 @@ pub async fn mailboxes_list(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/Server",
+    tag = "Server",
+    operation_id = "Server_GetServer",
+    responses(
+        (status = 200, description = "Server settings and runtime status", body = ServerDto, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn server_get(State(state): State<Arc<AppState>>, Extension(user): Extension<AuthUser>) -> Response {
     json_resp(&build_server_dto(&state, user.0.as_deref()).await)
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/Server",
+    tag = "Server",
+    operation_id = "Server_UpdateServer",
+    request_body(content = ServerDto, description = "Updated server settings", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Settings saved"),
+        (status = 400, description = "Invalid settings", body = String, content_type = "text/plain"),
+        (status = 401, description = "Settings locked or authentication required", body = String, content_type = "text/plain"),
+        (status = 500, description = "Failed saving settings", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn server_post(State(state): State<Arc<AppState>>, body: Result<Json<ServerDto>, axum::extract::rejection::JsonRejection>) -> Response {
     let Json(update) = match body {
         Ok(v) => v,
@@ -834,23 +1521,103 @@ pub async fn server_post(State(state): State<Arc<AppState>>, body: Result<Json<S
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/ServerLog",
+    tag = "ServerLog",
+    operation_id = "ServerLog_GetLogs",
+    responses(
+        (status = 200, description = "Formatted server log text", body = String, content_type = "text/plain"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn serverlog_text(State(state): State<Arc<AppState>>) -> Response { text_ok(state.log.text()) }
 
+#[utoipa::path(
+    get,
+    path = "/api/ServerLog/entries",
+    tag = "ServerLog",
+    operation_id = "ServerLog_GetLogEntries",
+    params(
+        ("level" = Option<String>, Query, description = "Minimum/filter log level"),
+        ("source" = Option<String>, Query, description = "Log source filter"),
+        ("search" = Option<String>, Query, description = "Search text filter"),
+    ),
+    responses(
+        (status = 200, description = "Filtered server log entries", body = Vec<ServerLogEntryDto>, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn serverlog_entries(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let entries = state.log.filtered(qopt(&q, "level"), qopt(&q, "source"), qopt(&q, "search"));
     json_resp(&entries)
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/ServerLog/sources",
+    tag = "ServerLog",
+    operation_id = "ServerLog_GetLogSources",
+    responses(
+        (status = 200, description = "Known log sources", body = Vec<String>, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn serverlog_sources(State(state): State<Arc<AppState>>) -> Response { json_resp(&state.log.sources()) }
 
+#[utoipa::path(
+    get,
+    path = "/api/ServerLog/levels",
+    tag = "ServerLog",
+    operation_id = "ServerLog_GetLogLevels",
+    responses(
+        (status = 200, description = "Known log levels", body = Vec<String>, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn serverlog_levels(State(state): State<Arc<AppState>>) -> Response { json_resp(&state.log.levels()) }
 
+#[utoipa::path(
+    delete,
+    path = "/api/ServerLog",
+    tag = "ServerLog",
+    operation_id = "ServerLog_ClearLogs",
+    responses(
+        (status = 200, description = "Server log cleared"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn serverlog_clear(State(state): State<Arc<AppState>>) -> Response { state.log.clear(); empty(StatusCode::OK) }
 
+#[utoipa::path(
+    get,
+    path = "/api/Version",
+    tag = "Version",
+    operation_id = "Version_Get",
+    responses(
+        (status = 200, description = "Server version information", body = VersionInfoDto, content_type = "application/json"),
+    ),
+)]
 pub async fn version_get() -> Response {
     json_resp(&VersionInfoDto { version: config::ASSEMBLY_VERSION.into(), info_version: config::INFO_VERSION.into() })
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/ClientSettings",
+    tag = "ClientSettings",
+    operation_id = "ClientSettings_Get",
+    responses(
+        (status = 200, description = "Client UI preferences", body = ClientSettingsDto, content_type = "application/json"),
+        (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
+    ),
+)]
 pub async fn client_settings_get(State(state): State<Arc<AppState>>) -> Response {
     let c = state.client_options().await;
     json_resp(&ClientSettingsDto { page_size: c.page_size, auto_view_new_messages: c.auto_view_new_messages, dark_mode: c.dark_mode })
@@ -864,44 +1631,196 @@ pub async fn swagger_json(State(state): State<Arc<AppState>>, headers: HeaderMap
         .filter(|value| !value.is_empty())
         .unwrap_or("localhost");
     let server_url = format!("http://{host}{base}");
-    let doc = json!({
-        "openapi": "3.0.0",
-        "info": {"title": "smtp4dev", "version": "1.0.0"},
-        "servers": [{"url": server_url}],
-        "paths": {
-            "/api/Messages": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}, "put": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}, "delete": {"tags": ["Messages"], "responses": {"405": {"description": "Method Not Allowed"}}}},
-            "/api/Messages/new": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}, "delete": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/analysis": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}, "post": {"tags": ["Messages"], "responses": {"202": {"description": "Accepted"}}}},
-            "/api/Messages/{id}/grammar": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/html-compatibility": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/html-validation": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/send": {"post": {"tags": ["Messages"], "requestBody": {"content": {"text/html": {}, "multipart/form-data": {}}}, "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/reply": {"post": {"tags": ["Messages"], "requestBody": {"content": {"text/html": {}, "multipart/form-data": {}}}, "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/relay": {"post": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/markRead": {"post": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/markAllRead": {"post": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/download": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/part/{partid}/content": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/part/{partid}/source": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/part/{partid}/raw": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/raw": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/source": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/plaintext": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/{id}/html": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Messages/folders": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Sessions": {"get": {"tags": ["Sessions"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Sessions/{id}": {"get": {"tags": ["Sessions"], "responses": {"200": {"description": "Success"}}}, "delete": {"tags": ["Sessions"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Sessions/{id}/log": {"get": {"tags": ["Sessions"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Mailboxes": {"get": {"tags": ["Mailboxes"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Server": {"get": {"tags": ["Server"], "responses": {"200": {"description": "Success"}}}, "post": {"tags": ["Server"], "responses": {"200": {"description": "Success"}}}},
-            "/api/ServerLog": {"get": {"tags": ["ServerLog"], "responses": {"200": {"description": "Success"}}}, "delete": {"tags": ["ServerLog"], "responses": {"200": {"description": "Success"}}}},
-            "/api/ServerLog/entries": {"get": {"tags": ["ServerLog"], "responses": {"200": {"description": "Success"}}}},
-            "/api/ServerLog/sources": {"get": {"tags": ["ServerLog"], "responses": {"200": {"description": "Success"}}}},
-            "/api/ServerLog/levels": {"get": {"tags": ["ServerLog"], "responses": {"200": {"description": "Success"}}}},
-            "/api/Version": {"get": {"tags": ["Version"], "responses": {"200": {"description": "Success"}}}},
-            "/api/ClientSettings": {"get": {"tags": ["ClientSettings"], "responses": {"200": {"description": "Success"}}}}
+    let mut doc = openapi_document();
+    doc.servers = Some(vec![utoipa::openapi::Server::new(server_url)]);
+    let mut value = serde_json::to_value(&doc).unwrap_or(Value::Null);
+    openapi_30_compat(&mut value);
+    let body = serde_json::to_vec(&value).unwrap_or_default();
+    let mut resp = Response::new(Body::from(body));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    resp
+}
+
+/// Convert utoipa's 3.1 schema output (type arrays with "null") to the
+/// OpenAPI 3.0.0 shape used by the 3.21.0 reference document.
+fn openapi_30_compat(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Array(types)) = map.get("type").cloned() {
+                let has_null = types.iter().any(|t| t.as_str() == Some("null"));
+                let non_null: Vec<Value> = types.into_iter().filter(|t| t.as_str() != Some("null")).collect();
+                if has_null && non_null.len() == 1 {
+                    map.insert("type".into(), non_null.into_iter().next().unwrap_or(Value::Null));
+                    map.insert("nullable".into(), Value::Bool(true));
+                }
+            }
+            map.remove("propertyNames");
+            for child in map.values_mut() {
+                openapi_30_compat(child);
+            }
         }
-    });
-    json_value_resp(doc)
+        Value::Array(items) => {
+            for item in items {
+                openapi_30_compat(item);
+            }
+        }
+        _ => {}
+    }
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(openapi) = obj.get_mut("openapi") {
+            if openapi.as_str().is_some_and(|s| s.starts_with("3.1")) {
+                *openapi = Value::String("3.0.0".into());
+            }
+        }
+        if obj.get("info").is_some_and(Value::is_object) {
+            if let Some(info) = obj.get_mut("info").and_then(Value::as_object_mut) {
+                info.remove("license");
+                info.remove("description");
+                info.remove("contact");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod openapi_tests {
+    use super::*;
+
+    fn generated_document() -> serde_json::Value {
+        let mut doc = serde_json::to_value(api_openapi_router().into_openapi()).unwrap();
+        openapi_30_compat(&mut doc);
+        doc
+    }
+
+    #[test]
+    fn generated_openapi_covers_all_reference_paths_and_typed_schemas() {
+        let doc = generated_document();
+        assert_eq!(doc["openapi"], "3.0.0");
+        assert_eq!(doc["info"]["title"], "smtp4dev");
+        assert_eq!(doc["info"]["version"], "v1");
+        let paths = doc["paths"].as_object().expect("paths");
+        assert_eq!(paths.len(), 34);
+        for path in [
+            "/api/Messages", "/api/Messages/*", "/api/Messages/{id}/analysis",
+            "/api/Messages/{id}/part/{partid}/content", "/api/Sessions", "/api/Sessions/*",
+            "/api/ServerLog", "/api/Version", "/api/ClientSettings",
+        ] {
+            assert!(paths.contains_key(path), "missing OpenAPI path {path}");
+        }
+        assert!(paths["/api/Messages"]["get"].is_object());
+        assert_eq!(paths["/api/Messages"]["get"]["operationId"], "Messages_GetSummaries");
+        assert!(paths["/api/Messages"]["put"].is_object());
+        assert_eq!(paths["/api/Messages/send"]["post"]["operationId"], "Messages_Send");
+        assert_eq!(paths["/api/ServerLog"]["delete"]["operationId"], "ServerLog_ClearLogs");
+        assert!(paths["/api/Messages/*"]["delete"].is_object());
+        assert!(paths["/api/Sessions/*"]["delete"].is_object());
+        let schemas = doc["components"]["schemas"].as_object().expect("schemas");
+        for schema in [
+            "MessageSummary", "Message", "MessageAnalysisDetails", "Server", "Session",
+            "SessionSummary", "Mailbox", "MailboxFolder", "MailboxOptions", "UserOptions",
+            "LogEntry", "VersionInfo", "ClientSettings", "MessageRelayOptions",
+            "ProblemDetails", "MessageSendForm", "PagedResult_MessageSummary",
+            "PagedResult_SessionSummary",
+        ] {
+            assert!(schemas.contains_key(schema), "missing schema {schema}");
+        }
+        assert_eq!(schemas["MessageSummary"]["properties"]["from"]["nullable"], true);
+        assert!(schemas["MessageSummary"]["properties"]["from"].get("type").and_then(serde_json::Value::as_str) == Some("string"));
+        assert_eq!(schemas["Message"]["properties"]["parts"]["type"], "array");
+        assert_eq!(
+            schemas["Message"]["properties"]["parts"]["items"]["$ref"],
+            "#/components/schemas/MessageEntitySummary"
+        );
+        let security = &doc["components"]["securitySchemes"]["basicAuth"];
+        assert_eq!(security["type"], "http");
+        assert_eq!(security["scheme"], "basic");
+    }
+
+    #[test]
+    fn generated_openapi_documents_parameters_bodies_and_responses() {
+        let doc = generated_document();
+        let messages_get = &doc["paths"]["/api/Messages"]["get"];
+        let params = messages_get["parameters"].as_array().expect("parameters");
+        for name in ["mailboxName", "folderName", "sortColumn", "sortIsDescending", "page", "pageSize", "searchTerms"] {
+            assert!(
+                params.iter().any(|p| p["name"] == name && p["in"] == "query"),
+                "missing query parameter {name}"
+            );
+        }
+        assert_eq!(
+            messages_get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/PagedResult_MessageSummary"
+        );
+        let id_params = doc["paths"]["/api/Messages/{id}"]["get"]["parameters"].as_array().expect("id params");
+        assert!(id_params.iter().any(|p| p["name"] == "id" && p["in"] == "path" && p["schema"]["format"] == "uuid"));
+
+        let send = &doc["paths"]["/api/Messages/send"]["post"];
+        let content = send["requestBody"]["content"].as_object().expect("send content");
+        assert!(content.contains_key("text/html"));
+        assert!(content.contains_key("multipart/form-data"));
+        assert_eq!(
+            content["multipart/form-data"]["schema"]["$ref"],
+            "#/components/schemas/MessageSendForm"
+        );
+        assert!(send["parameters"].as_array().unwrap().iter().any(|p| p["name"] == "to"));
+
+        let relay = &doc["paths"]["/api/Messages/{id}/relay"]["post"];
+        assert_eq!(
+            relay["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MessageRelayOptions"
+        );
+        let server_post = &doc["paths"]["/api/Server"]["post"];
+        assert_eq!(
+            server_post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Server"
+        );
+        let analysis_get = &doc["paths"]["/api/Messages/{id}/analysis"]["get"];
+        assert_eq!(
+            analysis_get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MessageAnalysisDetails"
+        );
+        let grammar = &doc["paths"]["/api/Messages/{id}/grammar"]["get"];
+        assert_eq!(
+            grammar["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/HarperScanResult"
+        );
+        let log_entries = &doc["paths"]["/api/ServerLog/entries"]["get"];
+        let log_params: Vec<&str> = log_entries["parameters"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        for name in ["level", "source", "search"] {
+            assert!(log_params.contains(&name), "missing log parameter {name}");
+        }
+        let sessions = &doc["paths"]["/api/Sessions"]["get"];
+        let session_params: Vec<&str> = sessions["parameters"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        for name in ["page", "pageSize", "sortColumn", "sortIsDescending"] {
+            assert!(session_params.contains(&name), "missing session parameter {name}");
+        }
+        assert_eq!(
+            doc["paths"]["/api/Messages/{id}/download"]["get"]["responses"]["200"]["content"]["message/rfc822"]["schema"]["type"],
+            "array"
+        );
+        assert_eq!(doc["paths"]["/api/ServerLog"]["get"]["responses"]["200"]["content"]["text/plain"]["schema"]["type"], "string");
+    }
+
+    #[test]
+    fn openapi_30_compat_converts_nullable_arrays_and_preserves_other_fields() {
+        let mut value = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": {"title": "smtp4dev", "version": "v1", "license": {"name": "MIT"}},
+            "components": {"schemas": {"Thing": {
+                "type": "object",
+                "properties": {"name": {"type": ["string", "null"]}, "count": {"type": "integer"}},
+                "additionalProperties": {"type": ["boolean", "null"]},
+                "propertyNames": {"type": "string"}
+            }}}
+        });
+        openapi_30_compat(&mut value);
+        assert_eq!(value["openapi"], "3.0.0");
+        assert!(value["info"].get("license").is_none());
+        let thing = &value["components"]["schemas"]["Thing"];
+        assert_eq!(thing["properties"]["name"]["type"], "string");
+        assert_eq!(thing["properties"]["name"]["nullable"], true);
+        assert_eq!(thing["properties"]["count"]["type"], "integer");
+        assert!(thing.get("propertyNames").is_none());
+        assert_eq!(thing["additionalProperties"]["nullable"], true);
+    }
 }

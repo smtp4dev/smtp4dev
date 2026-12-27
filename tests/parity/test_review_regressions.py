@@ -279,14 +279,81 @@ def test_auth_basepath_and_ipv6():
             for path in ("/smtp4dev/index.html", "/smtp4dev/favicon.ico", "/smtp4dev/assets/gpui-web/smtp4dev_gpui_web.js"):
                 check(f"unauthenticated static asset {path} is protected", request(base, path)[0] == 401)
 
-            check("swagger OpenAPI stays public", request(base, "/smtp4dev/api/v1/swagger.json")[0] == 200)
+            st, _, spec_body = request(base, "/smtp4dev/api/v1/swagger.json")
+            check("swagger OpenAPI stays public", st == 200)
+            spec = json.loads(spec_body) if st == 200 else {}
+            check("OpenAPI document is 3.0.0 with reference info and BasePath server URL",
+                  spec.get("openapi") == "3.0.0"
+                  and spec.get("info", {}).get("title") == "smtp4dev"
+                  and spec.get("info", {}).get("version") == "v1"
+                  and any("/smtp4dev" in server.get("url", "") for server in spec.get("servers", [])),
+                  repr((spec.get("openapi"), spec.get("info"), spec.get("servers"))))
+            expected_paths = {
+                "/api/ClientSettings", "/api/Mailboxes", "/api/Messages", "/api/Messages/*",
+                "/api/Messages/folders", "/api/Messages/markAllRead", "/api/Messages/new",
+                "/api/Messages/send", "/api/Messages/{id}", "/api/Messages/{id}/analysis",
+                "/api/Messages/{id}/download", "/api/Messages/{id}/grammar", "/api/Messages/{id}/html",
+                "/api/Messages/{id}/html-compatibility", "/api/Messages/{id}/html-validation",
+                "/api/Messages/{id}/markRead", "/api/Messages/{id}/part/{partid}/content",
+                "/api/Messages/{id}/part/{partid}/raw", "/api/Messages/{id}/part/{partid}/source",
+                "/api/Messages/{id}/plaintext", "/api/Messages/{id}/raw", "/api/Messages/{id}/relay",
+                "/api/Messages/{id}/reply", "/api/Messages/{id}/source", "/api/Server",
+                "/api/ServerLog", "/api/ServerLog/entries", "/api/ServerLog/levels",
+                "/api/ServerLog/sources", "/api/Sessions", "/api/Sessions/*",
+                "/api/Sessions/{id}", "/api/Sessions/{id}/log", "/api/Version",
+            }
+            check("OpenAPI documents all 34 reference paths and methods",
+                  set(spec.get("paths", {}).keys()) == expected_paths
+                  and "delete" in spec.get("paths", {}).get("/api/Messages/*", {})
+                  and set(spec.get("paths", {}).get("/api/Messages", {}).keys()) >= {"get", "put"},
+                  f"paths={sorted(set(spec.get('paths', {}).keys()) ^ expected_paths)}")
+            schemas = (spec.get("components") or {}).get("schemas", {})
+            required_schemas = {
+                "MessageSummary", "Message", "MessageAnalysisDetails", "Server", "Session",
+                "SessionSummary", "Mailbox", "MailboxOptions", "LogEntry", "VersionInfo",
+                "ClientSettings", "PagedResult_MessageSummary", "PagedResult_SessionSummary",
+                "ProblemDetails", "MessageRelayOptions",
+            }
+            check("OpenAPI exposes typed component schemas", required_schemas <= set(schemas.keys()),
+                  f"missing={sorted(required_schemas - set(schemas.keys()))}")
+            check("OpenAPI schemas use field properties and OpenAPI 3.0 nullability",
+                  {"id", "subject", "analysis", "spamSymbols"} <= set(schemas.get("MessageSummary", {}).get("properties", {}).keys())
+                  and schemas.get("MessageSummary", {}).get("properties", {}).get("from", {}).get("nullable") is True,
+                  repr(schemas.get("MessageSummary", {}).get("properties", {}).get("from")))
+            check("OpenAPI uses reference-compatible operation IDs",
+                  spec.get("paths", {}).get("/api/Messages", {}).get("get", {}).get("operationId") == "Messages_GetSummaries"
+                  and spec.get("paths", {}).get("/api/Messages/send", {}).get("post", {}).get("operationId") == "Messages_Send"
+                  and spec.get("paths", {}).get("/api/ServerLog", {}).get("delete", {}).get("operationId") == "ServerLog_ClearLogs")
+            check("OpenAPI includes Basic auth security scheme",
+                  ((spec.get("components") or {}).get("securitySchemes") or {}).get("basicAuth", {}).get("scheme") == "basic")
+            send_body = spec.get("paths", {}).get("/api/Messages/send", {}).get("post", {}).get("requestBody", {})
+            check("OpenAPI documents both text/html and multipart send bodies",
+                  {"text/html", "multipart/form-data"} <= set((send_body.get("content") or {}).keys()), repr(send_body))
+            messages_get = spec.get("paths", {}).get("/api/Messages", {}).get("get", {})
+            query_names = {p.get("name") for p in messages_get.get("parameters", []) if p.get("in") == "query"}
+            check("OpenAPI documents Messages query parameters",
+                  {"mailboxName", "folderName", "sortColumn", "sortIsDescending", "page", "pageSize", "searchTerms"} <= query_names,
+                  repr(query_names))
+            message_get = spec.get("paths", {}).get("/api/Messages/{id}", {}).get("get", {})
+            id_param = next((p for p in message_get.get("parameters", []) if p.get("name") == "id"), {})
+            check("OpenAPI path id is documented as UUID",
+                  id_param.get("in") == "path" and id_param.get("schema", {}).get("format") == "uuid", repr(id_param))
             check("swagger route is case-insensitive", request(base, "/smtp4dev/API/V1/Swagger.JSON")[0] == 200)
             st, headers, _ = request(base, "/smtp4dev/api", follow=False)
             check("BasePath /api redirects to BasePath Swagger UI", st == 302 and headers.get("location") == "/smtp4dev/api/index.html", f"status={st} loc={headers.get('location')!r}")
             st, headers, _ = request(base, "/smtp4dev/api/", follow=False)
             check("BasePath /api/ redirects to BasePath Swagger UI", st == 302 and headers.get("location") == "/smtp4dev/api/index.html", f"status={st} loc={headers.get('location')!r}")
             st, _, ui_body = request(base, "/smtp4dev/api/index.html")
-            check("Swagger UI is self-contained offline HTML", st == 200 and b"unpkg.com" not in ui_body and b"OpenAPI document" in ui_body, ui_body[:120].decode("utf-8", "replace"))
+            check("Swagger UI is embedded offline HTML",
+                  st == 200 and b"unpkg.com" not in ui_body and b"swagger-ui/swagger-ui-bundle.js" in ui_body and b"swagger-ui/swagger-ui.css" in ui_body,
+                  ui_body[:200].decode("utf-8", "replace"))
+            st, _, initializer = request(base, "/smtp4dev/api/swagger-ui/swagger-initializer.js")
+            check("Swagger UI loads the BasePath OpenAPI URL",
+                  st == 200 and b"/smtp4dev/api/v1/swagger.json" in initializer and b"tryItOutEnabled" in initializer,
+                  initializer[:300].decode("utf-8", "replace"))
+            st, headers, css = request(base, "/smtp4dev/api/swagger-ui/swagger-ui.css")
+            check("Swagger UI assets are served offline", st == 200 and b".swagger-ui" in css and "text/css" in headers.get("content-type", ""),
+                  f"status={st} ct={headers.get('content-type')}")
 
             token = base64.b64encode(b"alice:secret").decode()
             uppercase_scheme = {"Authorization": "BASIC " + token}

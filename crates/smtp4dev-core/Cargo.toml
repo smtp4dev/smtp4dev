@@ -38,6 +38,7 @@ sha1 = "0.10"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+utoipa.workspace = true
 ureq = { version = "2", features = ["json"] }
 uuid.workspace = true
 x509-parser = "0.18"

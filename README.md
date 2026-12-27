@@ -148,7 +148,7 @@ The Rust implementation fixes several compatibility quirks deliberately. See `te
 - With `--baseappdatapath` (and without `--nousersettings`), settings saved through the UI/API are persisted to `<baseappdatapath>/appsettings.json`, the file startup reads, so changes survive restart; the reference writes to `%APPDATA%\smtp4dev\appsettings.json` and loses changes in that mode. Saved files are compact non-default overlays like the reference, excluding CLI/environment-only overrides such as `--recreatedb`.
 - The database keeps the reference schema and 26 migrations plus a nullable `Messages.ImapFlags` extension column for persistent IMAP flags (no extra migration row). The RSS `\Seen` flag is reconciled with `IsUnread` when a shared database was last modified by 3.x.
 - Docker files set `DOTNET_RUNNING_IN_CONTAINER=true`; container ports show guidance and lock consistently (including `pop3Port`).
-- `/api/v1/swagger.json` is a hand-authored OpenAPI summary with paths/servers rather than the reference's complete NSwag-generated component schemas; `/api` serves a self-contained offline documentation viewer.
+- `/api/v1/swagger.json` is generated code-first with `utoipa` (paths, operation IDs, parameters, typed component schemas, request bodies, responses and Basic auth scheme) and normalized to OpenAPI 3.0.0 to match the reference document; `/api` serves embedded Swagger UI assets offline (no CDN).
 
 *If you're looking for the older v2 Windows only GUI version. [Grab it here](https://github.com/smtp4dev/smtp4dev/releases/tag/v2.0.10).*
 

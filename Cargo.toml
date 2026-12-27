@@ -41,6 +41,9 @@ tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
+utoipa = { version = "6", features = ["chrono", "uuid", "preserve_order", "preserve_path_order"] }
+utoipa-axum = "0.3"
+utoipa-swagger-ui = { version = "10", default-features = false, features = ["axum", "vendored", "minified"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.dev]

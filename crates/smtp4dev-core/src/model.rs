@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PagedResult<T> {
     pub results: Vec<T>,
     pub current_page: i32,
@@ -34,6 +35,7 @@ impl<T> PagedResult<T> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct Header {
     pub name: String,
     pub value: String,
@@ -41,6 +43,7 @@ pub struct Header {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MessageWarning {
     #[serde(default)]
     pub details: String,
@@ -48,6 +51,7 @@ pub struct MessageWarning {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SessionWarning {
     #[serde(default)]
     pub details: String,
@@ -55,6 +59,7 @@ pub struct SessionWarning {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct AttachmentSummary {
     pub file_name: Option<String>,
     pub content_id: Option<String>,
@@ -64,9 +69,11 @@ pub struct AttachmentSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MessageEntitySummary {
     pub id: String,
     pub headers: Vec<Header>,
+    #[schema(no_recursion)]
     pub child_parts: Vec<MessageEntitySummary>,
     pub name: String,
     pub message_id: Uuid,
@@ -79,6 +86,7 @@ pub struct MessageEntitySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SpamSymbol {
     pub name: String,
     pub score: f64,
@@ -87,6 +95,7 @@ pub struct SpamSymbol {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct AnalysisCategorySummary {
     pub status: String,
     pub count: i32,
@@ -96,6 +105,7 @@ pub struct AnalysisCategorySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct AnalysisSummary {
     pub status: String,
     pub warning_count: i32,
@@ -104,16 +114,19 @@ pub struct AnalysisSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct AnalysisFinding {
     pub category: String,
     pub severity: String,
     pub title: String,
     pub detail: String,
+    #[schema(value_type = Option<Object>)]
     pub data: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SpamAnalysisCheck {
     pub status: String,
     pub score: Option<f64>,
@@ -127,6 +140,7 @@ pub struct SpamAnalysisCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HarperLint {
     #[serde(default)]
     pub message: String,
@@ -144,6 +158,7 @@ pub struct HarperLint {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct GrammarAnalysisCheck {
     pub status: String,
     pub lints: Vec<HarperLint>,
@@ -151,6 +166,7 @@ pub struct GrammarAnalysisCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HtmlCompatibilityWarning {
     #[serde(default)]
     pub message: String,
@@ -168,6 +184,7 @@ pub struct HtmlCompatibilityWarning {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HtmlCompatibilityAnalysisCheck {
     pub status: String,
     pub warnings: Vec<HtmlCompatibilityWarning>,
@@ -181,8 +198,10 @@ impl Default for HtmlCompatibilityAnalysisCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HtmlValidationAnalysisCheck {
     pub status: String,
+    #[schema(value_type = Option<Object>)]
     pub messages: Option<Value>,
 }
 
@@ -194,6 +213,7 @@ impl Default for HtmlValidationAnalysisCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MimeAnalysisCheck {
     pub status: String,
     pub warnings: Vec<MessageWarning>,
@@ -201,6 +221,7 @@ pub struct MimeAnalysisCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MessageAnalysisChecks {
     pub mime: MimeAnalysisCheck,
     pub spam: SpamAnalysisCheck,
@@ -223,6 +244,7 @@ impl Default for MessageAnalysisChecks {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MessageAnalysisResults {
     pub checks: MessageAnalysisChecks,
     pub findings: Vec<AnalysisFinding>,
@@ -230,6 +252,7 @@ pub struct MessageAnalysisResults {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MessageAnalysisDetails {
     pub message_id: Uuid,
     pub status: String,
@@ -241,6 +264,7 @@ pub struct MessageAnalysisDetails {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MessageSummary {
     pub id: Uuid,
     pub from: Option<String>,
@@ -266,6 +290,7 @@ pub struct MessageSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct Message {
     pub id: Uuid,
     pub from: Option<String>,
@@ -299,6 +324,7 @@ pub struct Message {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct Session {
     pub id: Uuid,
     pub client_address: Option<String>,
@@ -311,6 +337,7 @@ pub struct Session {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SessionSummary {
     pub client_address: Option<String>,
     pub client_name: Option<String>,
@@ -325,6 +352,8 @@ pub struct SessionSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(as = MailboxFolder)]
 pub struct MailboxFolderDto {
     pub id: Uuid,
     pub name: Option<String>,
@@ -332,6 +361,8 @@ pub struct MailboxFolderDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(as = Mailbox)]
 pub struct MailboxDto {
     pub id: Uuid,
     pub name: Option<String>,
@@ -340,6 +371,7 @@ pub struct MailboxDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct UserOptions {
     pub username: String,
     pub password: String,
@@ -353,6 +385,7 @@ pub fn default_mailbox() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HeaderFilterOptions {
     pub header: String,
     pub pattern: String,
@@ -360,6 +393,7 @@ pub struct HeaderFilterOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SourceFilterOptions {
     pub pattern: String,
 }
@@ -374,6 +408,7 @@ where
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MailboxOptions {
     pub name: String,
     pub recipients: String,
@@ -419,6 +454,8 @@ fn default_tls_mode() -> String {
 /// ApiModel.Server returned by GET/POST /api/Server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(utoipa::ToSchema)]
+#[schema(as = Server)]
 pub struct ServerDto {
     pub settings_are_editable: bool,
     pub locked_settings: std::collections::BTreeMap<String, String>,
@@ -524,6 +561,8 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(as = LogEntry)]
 pub struct ServerLogEntryDto {
     #[serde(serialize_with = "serialize_reference_timestamp", deserialize_with = "deserialize_reference_timestamp")]
     pub timestamp: DateTime<Utc>,
@@ -536,6 +575,8 @@ pub struct ServerLogEntryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(as = ClientSettings)]
 pub struct ClientSettingsDto {
     pub page_size: i32,
     pub auto_view_new_messages: bool,
@@ -544,6 +585,8 @@ pub struct ClientSettingsDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(as = VersionInfo)]
 pub struct VersionInfoDto {
     pub version: String,
     pub info_version: String,
@@ -551,12 +594,14 @@ pub struct VersionInfoDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MessageRelayOptions {
     pub override_recipient_addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HarperScanResult {
     pub status: String,
     pub error: Option<String>,

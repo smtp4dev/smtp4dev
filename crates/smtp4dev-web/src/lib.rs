@@ -10,7 +10,7 @@ use axum::extract::{OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::Router;
 use base64::Engine as _;
 use smtp4dev_core::runtime::AppState;
@@ -32,44 +32,9 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
         (s.server.base_path.trim().to_string(), s.content_root.clone())
     };
 
-    let api_router = Router::new().without_v07_checks()
-        .route("/api/Messages", get(api::messages_list).put(api::messages_import))
-        .route("/api/Messages/", get(api::messages_list).put(api::messages_import))
-        .route("/api/Messages/new", get(api::messages_new))
-        .route("/api/Messages/*", delete(api::messages_delete_all))
-        .route("/api/Messages/folders", get(api::messages_folders))
-        .route("/api/Messages/send", post(api::message_send))
-        .route("/api/Messages/markAllRead", post(api::messages_mark_all_read))
-        .route("/api/Messages/{id}", get(api::message_detail).delete(api::message_delete))
-        .route("/api/Messages/{id}/reply", post(api::message_reply))
-        .route("/api/Messages/{id}/raw", get(api::message_raw))
-        .route("/api/Messages/{id}/source", get(api::message_source))
-        .route("/api/Messages/{id}/plaintext", get(api::message_plaintext))
-        .route("/api/Messages/{id}/html", get(api::message_html))
-        .route("/api/Messages/{id}/download", get(api::message_download))
-        .route("/api/Messages/{id}/relay", post(api::message_relay))
-        .route("/api/Messages/{id}/markRead", post(api::message_mark_read))
-        .route("/api/Messages/{id}/analysis", get(api::message_analysis_get).post(api::message_analysis_post))
-        .route("/api/Messages/{id}/grammar", get(api::message_grammar))
-        .route("/api/Messages/{id}/html-compatibility", get(api::message_html_compat))
-        .route("/api/Messages/{id}/html-validation", get(api::message_html_validation))
-        .route("/api/Messages/{id}/part/{partid}/content", get(api::message_part_content))
-        .route("/api/Messages/{id}/part/{partid}/source", get(api::message_part_source))
-        .route("/api/Messages/{id}/part/{partid}/raw", get(api::message_part_raw))
-        .route("/api/Sessions", get(api::sessions_list))
-        .route("/api/Sessions/", get(api::sessions_list))
-        .route("/api/Sessions/*", delete(api::sessions_delete_all))
-        .route("/api/Sessions/{id}", get(api::session_detail).delete(api::session_delete))
-        .route("/api/Sessions/{id}/log", get(api::session_log))
-        .route("/api/Mailboxes", get(api::mailboxes_list))
-        .route("/api/Server", get(api::server_get).post(api::server_post))
-        .route("/api/ServerLog", get(api::serverlog_text).delete(api::serverlog_clear))
-        .route("/api/ServerLog/entries", get(api::serverlog_entries))
-        .route("/api/ServerLog/sources", get(api::serverlog_sources))
-        .route("/api/ServerLog/levels", get(api::serverlog_levels))
-        .route("/api/Version", get(api::version_get))
-        .route("/api/ClientSettings", get(api::client_settings_get))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+    let (api_router, openapi_document) = api::api_openapi_router().split_for_parts();
+    api::set_openapi_document(openapi_document);
+    let api_router = api_router.layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let hub_router = Router::new().without_v07_checks()
         .route("/hubs/notifications", get(hubs::websocket))
@@ -82,6 +47,7 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
         .route("/api", get(swagger_redirect))
         .route("/api/", get(swagger_redirect))
         .route("/api/index.html", get(swagger_ui))
+        .route("/api/swagger-ui/{*path}", get(swagger_ui_asset))
         .route("/api/v1/swagger.json", get(api::swagger_json));
 
     let ui_router = Router::new().without_v07_checks()
@@ -177,7 +143,7 @@ fn normalize_request_path(path: &str, base_path: &str) -> String {
 fn canonical_controller(segment: &str) -> Option<&'static str> {
     for known in [
         "Messages", "Sessions", "Mailboxes", "Server", "ServerLog", "Version",
-        "ClientSettings", "v1", "index.html",
+        "ClientSettings", "v1", "index.html", "swagger-ui",
     ] {
         if segment.eq_ignore_ascii_case(known) {
             return Some(known);
@@ -343,28 +309,49 @@ async fn swagger_redirect(State(state): State<Arc<AppState>>) -> Response {
     resp
 }
 
-async fn swagger_ui(State(state): State<Arc<AppState>>) -> Response {
+async fn swagger_config(state: &Arc<AppState>) -> utoipa_swagger_ui::Config<'static> {
     let base = { state.settings.read().await.server.base_path.trim_end_matches('/').to_string() };
-    let spec_url = serde_json::to_string(&format!("{base}/api/v1/swagger.json")).unwrap_or_else(|_| "\"/api/v1/swagger.json\"".into());
-    let html = format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>smtp4dev API</title><style>body{{font-family:'Segoe UI',system-ui,sans-serif;margin:24px;color:#1b1b1b}}code{{font-family:Consolas,monospace}}table{{border-collapse:collapse;width:100%;max-width:960px}}th,td{{text-align:left;padding:6px 10px;border-bottom:1px solid #ddd}}th{{background:#f5f5f5}}a{{color:#0f6cbd}}</style></head><body><main id="app"><h1>smtp4dev API</h1><p>OpenAPI document: <a href="{base}/api/v1/swagger.json">{base}/api/v1/swagger.json</a></p><p>Loading API definition...</p></main><script>
-fetch({spec_url}).then(function(r){{return r.json();}}).then(function(doc){{
-  var rows = [];
-  var paths = doc.paths || {{}};
-  Object.keys(paths).sort().forEach(function(path) {{
-    Object.keys(paths[path] || {{}}).forEach(function(method) {{
-      rows.push('<tr><td><code>' + method.toUpperCase() + '</code></td><td><code>' + path + '</code></td></tr>');
-    }});
-  }});
-  var title = (doc.info && doc.info.title) || 'smtp4dev';
-  var link = {spec_url};
-  document.getElementById('app').innerHTML = '<h1>' + title + ' API</h1><p>OpenAPI document: <a href="' + link + '">' + link + '</a></p><table><thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>';
-}}).catch(function(e) {{
-  document.getElementById('app').textContent = 'Could not load API definition: ' + e;
-}});
-</script></body></html>"#);
-    let mut resp = Response::new(Body::from(html));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    resp
+    let url = format!("{base}/api/v1/swagger.json");
+    utoipa_swagger_ui::Config::new([url])
+        .try_it_out_enabled(true)
+        .filter(true)
+}
+
+async fn swagger_ui(State(state): State<Arc<AppState>>) -> Response {
+    let config = Arc::new(swagger_config(&state).await);
+    match utoipa_swagger_ui::serve("index.html", config) {
+        Ok(Some(file)) => {
+            let mut html = String::from_utf8_lossy(&file.bytes).into_owned();
+            // The bundled Swagger UI index uses paths relative to /api/, while
+            // its embedded assets are served under /api/swagger-ui/ so they do
+            // not collide with REST API routes.
+            html = html.replace("./", "./swagger-ui/");
+            html = html.replace("href=\"index.css\"", "href=\"./swagger-ui/index.css\"");
+            let mut resp = Response::new(Body::from(html));
+            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            resp
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+async fn swagger_ui_asset(State(state): State<Arc<AppState>>, axum::extract::Path(path): axum::extract::Path<String>) -> Response {
+    let config = Arc::new(swagger_config(&state).await);
+    match utoipa_swagger_ui::serve(&path, config) {
+        Ok(Some(file)) => {
+            let mut resp = Response::new(Body::from(file.bytes.into_owned()));
+            if let Ok(content_type) = HeaderValue::from_str(&file.content_type) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, content_type);
+            }
+            if file.gzpipped {
+                resp.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            resp
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }
 
 /// GPUI Fluent frontend compiled to WebAssembly, served at `/` (and
