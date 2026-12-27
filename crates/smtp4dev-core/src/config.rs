@@ -227,6 +227,7 @@ pub struct Settings {
     pub raw: Value,
     pub data_dir: PathBuf,
     pub content_root: PathBuf,
+    pub editable_settings_path: Option<PathBuf>,
     pub no_user_settings: bool,
     pub debug_settings: bool,
     pub install_path: Option<String>,
@@ -797,7 +798,14 @@ pub fn load_settings(cli: &CliOptions, content_root_override: Option<&Path>, is_
         set_path(&mut root, "ServerOptions.Mailboxes", Value::Array(arr));
     }
 
-    let settings = settings_from_value(&root, data_dir.clone(), content_root, cli, is_desktop)?;
+    let mut settings = settings_from_value(&root, data_dir.clone(), content_root, cli, is_desktop)?;
+    // When an explicit --baseappdatapath is supplied, persist to the same
+    // user-settings file that startup reads, so saved changes survive restart.
+    settings.editable_settings_path = if cli.base_app_data_path.as_deref().filter(|s| !s.is_empty()).is_some() {
+        Some(data_dir.join("appsettings.json"))
+    } else {
+        get_editable_settings_path(cli.no_user_settings)
+    };
     Ok(settings)
 }
 
@@ -831,7 +839,10 @@ pub fn reload_settings_from_raw(old: &Settings) -> Result<Settings> {
         use_tui: old.tui,
         ..Default::default()
     };
-    settings_from_value(&old.raw, old.data_dir.clone(), old.content_root.clone(), &cli, old.desktop_options_hint())
+    let mut settings =
+        settings_from_value(&old.raw, old.data_dir.clone(), old.content_root.clone(), &cli, old.desktop_options_hint())?;
+    settings.editable_settings_path = old.editable_settings_path.clone();
+    Ok(settings)
 }
 
 fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cli: &CliOptions, _is_desktop: bool) -> Result<Settings> {
@@ -935,6 +946,7 @@ fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cl
         raw: raw.clone(),
         data_dir,
         content_root,
+        editable_settings_path: None,
         no_user_settings: cli.no_user_settings,
         debug_settings: cli.debug_settings,
         install_path: cli.install_path.clone(),
@@ -1393,7 +1405,10 @@ pub fn persist_settings(settings: &Settings, server: &ServerDto) -> Result<()> {
 
     root["DesktopOptions"] = json!({"MinimiseToTrayIcon": server.desktop_minimise_to_tray_icon});
 
-    let file = get_editable_settings_path(settings.no_user_settings)
+    let file = settings
+        .editable_settings_path
+        .clone()
+        .or_else(|| get_editable_settings_path(settings.no_user_settings))
         .ok_or_else(|| anyhow!("Settings are not editable"))?;
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)

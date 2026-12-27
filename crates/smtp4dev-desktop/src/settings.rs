@@ -521,15 +521,33 @@ const SSL_PROTOCOL_OPTIONS: &[(&str, &str)] = &[
 
 
 
-pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, String> {
+#[derive(Clone, Debug)]
+pub(crate) struct SettingsValidationError {
+    pub field: Option<String>,
+    pub message: String,
+}
+
+impl SettingsValidationError {
+    fn field(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { field: Some(field.into()), message: message.into() }
+    }
+
+    fn general(message: impl Into<String>) -> Self {
+        Self { field: None, message: message.into() }
+    }
+}
+
+pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, SettingsValidationError> {
     let mut payload = app.settings.clone();
     let web_auth_enabled = sbool(&payload, "webAuthenticationRequired");
-    let obj = payload.as_object_mut().ok_or_else(|| "Server settings are not loaded.".to_string())?;
+    let obj = payload
+        .as_object_mut()
+        .ok_or_else(|| SettingsValidationError::general("Server settings are not loaded."))?;
 
     // Validate the same required fields/ranges the reference form enforces.
     let host_name = app.settings_inputs.get("hostName").map(|e| e.read(cx).value().to_string()).unwrap_or_default();
     if host_name.trim().is_empty() {
-        return Err("Hostname is required".into());
+        return Err(SettingsValidationError::field("hostName", "Hostname is required"));
     }
     for (key, label) in [
         ("port", "Port number is required"),
@@ -538,7 +556,7 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, String>
     ] {
         let raw = app.settings_inputs.get(key).map(|e| e.read(cx).value().to_string()).unwrap_or_default();
         if raw.trim().is_empty() {
-            return Err(label.into());
+            return Err(SettingsValidationError::field(key, label));
         }
     }
 
@@ -558,16 +576,17 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, String>
                 if sfield(&app.settings, def.key).is_null() && trimmed.is_empty() { Value::Null } else { json!(raw_text) }
             }
             FieldKind::Number => {
-                let n = parse_whole_number(&trimmed, def.label)?;
+                let n = parse_whole_number(&trimmed, def.label)
+                    .map_err(|message| SettingsValidationError::field(def.key, message))?;
                 match def.key {
                     "port" | "imapPort" | "pop3Port" if !(0..=65535).contains(&n) => {
-                        return Err(format!("'{}' must be between 0 and 65535.", def.label));
+                        return Err(SettingsValidationError::field(def.key, format!("'{}' must be between 0 and 65535.", def.label)));
                     }
                     "relaySmtpPort" if !(1..=65535).contains(&n) => {
-                        return Err("SMTP port is required if relaying enabled".into());
+                        return Err(SettingsValidationError::field(def.key, "SMTP port is required if relaying enabled"));
                     }
                     "numberOfMessagesToKeep" | "numberOfSessionsToKeep" if n < 1 => {
-                        return Err(format!("'{}' must be at least 1.", def.label));
+                        return Err(SettingsValidationError::field(def.key, format!("'{}' must be at least 1.", def.label)));
                     }
                     _ => {}
                 }
@@ -577,12 +596,13 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, String>
                 if trimmed.is_empty() {
                     Value::Null
                 } else {
-                    let n = parse_whole_number(&trimmed, def.label)?;
+                    let n = parse_whole_number(&trimmed, def.label)
+                        .map_err(|message| SettingsValidationError::field(def.key, message))?;
                     if matches!(def.key, "imapPort" | "pop3Port") && !(0..=65535).contains(&n) {
-                        return Err(format!("'{}' must be between 0 and 65535.", def.label));
+                        return Err(SettingsValidationError::field(def.key, format!("'{}' must be between 0 and 65535.", def.label)));
                     }
                     if def.key == "maxMessageSize" && n < 0 {
-                        return Err(format!("'{}' must be zero or greater.", def.label));
+                        return Err(SettingsValidationError::field(def.key, format!("'{}' must be zero or greater.", def.label)));
                     }
                     json!(n)
                 }
@@ -625,17 +645,17 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, String>
     } else {
         let server = app.settings_inputs.get("relaySmtpServer").map(|e| e.read(cx).value().to_string()).unwrap_or_default();
         if server.trim().is_empty() {
-            return Err("SMTP server is required if relaying enabled".into());
+            return Err(SettingsValidationError::field("relaySmtpServer", "SMTP server is required if relaying enabled"));
         }
         let port_raw = app.settings_inputs.get("relaySmtpPort").map(|e| e.read(cx).value().to_string()).unwrap_or_default();
         if port_raw.trim().is_empty() {
-            return Err("SMTP port is required if relaying enabled".into());
+            return Err(SettingsValidationError::field("relaySmtpPort", "SMTP port is required if relaying enabled"));
         }
         let mut emails: Vec<String> = Vec::new();
-        for input in &app.settings_auto_emails {
+        for (index, input) in app.settings_auto_emails.iter().enumerate() {
             let email = input.read(cx).value().to_string();
             if email.trim().is_empty() {
-                return Err("Required".into());
+                return Err(SettingsValidationError::field(format!("relayAutomaticEmails:{index}"), "Required"));
             }
             emails.push(email);
         }
@@ -645,21 +665,21 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, String>
     // Users tab.
     let mut users = Vec::new();
     let mut seen_users: Vec<String> = Vec::new();
-    for row in &app.settings_users {
+    for (index, row) in app.settings_users.iter().enumerate() {
         let username = row.username.read(cx).value().to_string();
         let password = row.password.read(cx).value().to_string();
         let default_mailbox = row.default_mailbox_value.to_string();
         if username.is_empty() {
-            return Err("Required".into());
+            return Err(SettingsValidationError::field(format!("users:{index}:username"), "Required"));
         }
         if seen_users.iter().any(|u| u == &username) {
-            return Err("Username must be unique".into());
+            return Err(SettingsValidationError::field(format!("users:{index}:username"), "Username must be unique"));
         }
         if password.is_empty() {
-            return Err("Required".into());
+            return Err(SettingsValidationError::field(format!("users:{index}:password"), "Required"));
         }
         if default_mailbox.is_empty() {
-            return Err("Required".into());
+            return Err(SettingsValidationError::field(format!("users:{index}:defaultMailbox"), "Required"));
         }
         seen_users.push(username.clone());
         users.push(json!({
@@ -669,42 +689,48 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, String>
         }));
     }
     if web_auth_enabled && users.is_empty() {
-        return Err("You must add at least one user under 'Users' to enable this setting.".into());
+        return Err(SettingsValidationError::field(
+            "users",
+            "You must add at least one user under 'Users' to enable this setting.",
+        ));
     }
     obj.insert("users".into(), Value::Array(users));
 
     // Mailboxes tab.
     let mut mailboxes = Vec::new();
     let mut seen_mailboxes: Vec<String> = Vec::new();
-    for row in &app.settings_mailboxes {
+    for (index, row) in app.settings_mailboxes.iter().enumerate() {
         let name = row.name.read(cx).value().to_string();
         let recipients = row.recipients.read(cx).value().to_string();
         if name.is_empty() {
-            return Err("Required".into());
+            return Err(SettingsValidationError::field(format!("mailboxes:{index}:name"), "Required"));
         }
         if name == "Default" {
-            return Err("Name cannot be 'Default'".into());
+            return Err(SettingsValidationError::field(format!("mailboxes:{index}:name"), "Name cannot be 'Default'"));
         }
         if seen_mailboxes.iter().any(|m| m == &name) {
-            return Err("Name must be unique".into());
+            return Err(SettingsValidationError::field(format!("mailboxes:{index}:name"), "Name must be unique"));
         }
         if recipients.trim().is_empty() {
-            return Err("Required".into());
+            return Err(SettingsValidationError::field(format!("mailboxes:{index}:recipients"), "Required"));
         }
         let mut header_filters = Vec::new();
-        for filter in &row.header_filters {
+        for (fi, filter) in row.header_filters.iter().enumerate() {
             let header = filter.header.read(cx).value().to_string();
             let pattern = filter.pattern.read(cx).value().to_string();
-            if header.trim().is_empty() || pattern.trim().is_empty() {
-                return Err("Required".into());
+            if header.trim().is_empty() {
+                return Err(SettingsValidationError::field(format!("mailboxes:{index}:header:{fi}:header"), "Required"));
+            }
+            if pattern.trim().is_empty() {
+                return Err(SettingsValidationError::field(format!("mailboxes:{index}:header:{fi}:pattern"), "Required"));
             }
             header_filters.push(json!({ "header": header, "pattern": pattern }));
         }
         let mut source_filters = Vec::new();
-        for filter in &row.source_filters {
+        for (si, filter) in row.source_filters.iter().enumerate() {
             let pattern = filter.pattern.read(cx).value().to_string();
             if pattern.trim().is_empty() {
-                return Err("Required".into());
+                return Err(SettingsValidationError::field(format!("mailboxes:{index}:source:{si}:pattern"), "Required"));
             }
             source_filters.push(json!({ "pattern": pattern }));
         }
@@ -741,11 +767,143 @@ fn apply_client_settings_from_inputs(app: &mut DesktopApp, cx: &mut Context<Desk
     Ok(())
 }
 
-fn save_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) {
+fn settings_tab_for_field(field: &str) -> Option<&'static str> {
+    if field == "clientPageSize" {
+        return Some("user");
+    }
+    if field.starts_with("users") {
+        return Some("users");
+    }
+    if field.starts_with("mailboxes") {
+        return Some("mailboxes");
+    }
+    if field.starts_with("relay") {
+        return Some("relay");
+    }
+    FIELDS.iter().find(|def| def.key == field).map(|def| def.category)
+}
+
+fn settings_scroll_offset_for_field(field: &str) -> f32 {
+    match field {
+        "numberOfMessagesToKeep" => 250.0,
+        "numberOfSessionsToKeep" => 340.0,
+        "maxMessageSize" => 230.0,
+        _ => 0.0,
+    }
+}
+
+fn focus_settings_field(
+    app: &mut DesktopApp,
+    field: &str,
+    window: &mut Window,
+    cx: &mut Context<DesktopApp>,
+) {
+    if field == "clientPageSize" {
+        let entity = app.client_page_size_input.clone();
+        entity.update(cx, |state, cx| state.focus(window, cx));
+        return;
+    }
+    if let Some(entity) = app.settings_inputs.get(field).cloned() {
+        entity.update(cx, |state, cx| state.focus(window, cx));
+        return;
+    }
+    let parts: Vec<&str> = field.split(':').collect();
+    match parts.as_slice() {
+        ["users", index, "username"] => {
+            if let Ok(i) = index.parse::<usize>() {
+                if let Some(row) = app.settings_users.get(i) {
+                    let entity = row.username.clone();
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        ["users", index, "password"] => {
+            if let Ok(i) = index.parse::<usize>() {
+                if let Some(row) = app.settings_users.get(i) {
+                    let entity = row.password.clone();
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        ["mailboxes", index, "name"] => {
+            if let Ok(i) = index.parse::<usize>() {
+                if let Some(row) = app.settings_mailboxes.get(i) {
+                    let entity = row.name.clone();
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        ["mailboxes", index, "recipients"] => {
+            if let Ok(i) = index.parse::<usize>() {
+                if let Some(row) = app.settings_mailboxes.get(i) {
+                    let entity = row.recipients.clone();
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        ["mailboxes", index, "header", filter_index, "header"] => {
+            if let (Ok(i), Ok(fi)) = (index.parse::<usize>(), filter_index.parse::<usize>()) {
+                if let Some(row) = app.settings_mailboxes.get(i).and_then(|m| m.header_filters.get(fi)) {
+                    let entity = row.header.clone();
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        ["mailboxes", index, "header", filter_index, "pattern"] => {
+            if let (Ok(i), Ok(fi)) = (index.parse::<usize>(), filter_index.parse::<usize>()) {
+                if let Some(row) = app.settings_mailboxes.get(i).and_then(|m| m.header_filters.get(fi)) {
+                    let entity = row.pattern.clone();
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        ["mailboxes", index, "source", filter_index, "pattern"] => {
+            if let (Ok(i), Ok(fi)) = (index.parse::<usize>(), filter_index.parse::<usize>()) {
+                if let Some(row) = app.settings_mailboxes.get(i).and_then(|m| m.source_filters.get(fi)) {
+                    let entity = row.pattern.clone();
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        ["relayAutomaticEmails", index] => {
+            if let Ok(i) = index.parse::<usize>() {
+                if let Some(entity) = app.settings_auto_emails.get(i).cloned() {
+                    entity.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_settings_validation_error(
+    app: &mut DesktopApp,
+    error: &SettingsValidationError,
+    window: &mut Window,
+    cx: &mut Context<DesktopApp>,
+) {
+    app.settings_error = Some(error.message.clone());
+    app.settings_field_errors.clear();
+    if let Some(field) = &error.field {
+        app.settings_field_errors.insert(field.clone(), error.message.clone());
+        if let Some(tab) = settings_tab_for_field(field) {
+            app.settings_tab = tab.into();
+        }
+        app.settings_scroll
+            .set_offset(gpui_fluent_ui::point(px(0.), px(settings_scroll_offset_for_field(field))));
+        focus_settings_field(app, field, window, cx);
+    } else {
+        app.settings_scroll.set_offset(gpui_fluent_ui::point(px(0.), px(0.)));
+    }
+}
+
+fn save_settings(app: &mut DesktopApp, window: &mut Window, cx: &mut Context<DesktopApp>) {
     if app.settings_saving { return; }
     app.settings_error = None;
+    app.settings_field_errors.clear();
     if let Err(e) = apply_client_settings_from_inputs(app, cx) {
-        app.settings_error = Some(e);
+        let error = SettingsValidationError::field("clientPageSize", e);
+        apply_settings_validation_error(app, &error, window, cx);
         cx.notify();
         return;
     }
@@ -758,14 +916,14 @@ fn save_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) {
     let payload = match build_payload(app, cx) {
         Ok(p) => p,
         Err(e) => {
-            app.settings_error = Some(e);
-            app.settings_scroll.set_offset(gpui_fluent_ui::point(px(0.), px(0.)));
+            apply_settings_validation_error(app, &e, window, cx);
             cx.notify();
             return;
         }
     };
     app.settings_saving = true;
     app.settings_error = None;
+    app.settings_field_errors.clear();
     app.settings_dirty = false;
     let api = app.api.clone();
     let tx = app.tx.clone();
@@ -781,6 +939,7 @@ fn save_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) {
 
 fn reload_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) {
     app.settings_error = None;
+    app.settings_field_errors.clear();
     app.settings_dirty = false;
     let api = app.api.clone();
     let tx = app.tx.clone();
@@ -1267,22 +1426,52 @@ fn render_field_card(app: &mut DesktopApp, def: &SettingsField, cx: &mut Context
 
 fn field_card_any(app: &mut DesktopApp, key: &'static str, cx: &mut Context<DesktopApp>) -> AnyElement {
     match field_def(key) {
-        Some(def) => render_field_card(app, def, cx).into_any_element(),
+        Some(def) => {
+            let error = app.settings_field_errors.get(key).cloned();
+            let card = render_field_card(app, def, cx).into_any_element();
+            if let Some(error) = error {
+                let colors = cx.fluent().colors;
+                v_flex().w_full().gap_1().p(px(1.)).rounded_lg()
+                    .border_1().border_color(colors.status_danger_foreground_1)
+                    .child(card)
+                    .child(
+                        div().px(px(8.)).pb(px(6.)).child(
+                            MessageBar::new(format!("field-error-{key}"), error)
+                                .with_intent(MessageBarIntent::Error),
+                        ),
+                    )
+                    .into_any_element()
+            } else {
+                card
+            }
+        }
         None => div().into_any_element(),
     }
+}
+
+fn inline_field_error(error: Option<String>, colors: gpui_fluent_ui::tokens::ColorTokens) -> Option<AnyElement> {
+    error.map(|message| {
+        div().text_xs().text_color(colors.status_danger_foreground_1).child(message).into_any_element()
+    })
 }
 
 fn render_auto_relay_card(app: &mut DesktopApp, colors: gpui_fluent_ui::tokens::ColorTokens, cx: &mut Context<DesktopApp>) -> AnyElement {
     let editable = app.settings_editable;
     let emails_locked = !editable || app.settings_locked.contains_key("relayAutomaticEmails");
     let count = app.settings_auto_emails.len();
+    let has_error = app.settings_field_errors.keys().any(|k| k.starts_with("relayAutomaticEmails:"));
     let mut rows = Vec::new();
     for (i, input) in app.settings_auto_emails.iter().enumerate() {
         let input = input.clone();
+        let error = app.settings_field_errors.get(&format!("relayAutomaticEmails:{i}")).cloned();
         rows.push(
             h_flex().gap(px(8.)).items_center().px(px(16.)).py(px(8.))
                 .border_t_1().border_color(colors.neutral_stroke_1)
-                .child(div().flex_1().min_w(px(0.)).child(Input::new(&input).w_full().accessibility_label(format!("Auto-relay recipient {}", i + 1))))
+                .child(
+                    v_flex().gap(px(4.)).flex_1().min_w(px(0.))
+                        .child(Input::new(&input).w_full().accessibility_label(format!("Auto-relay recipient {}", i + 1)))
+                        .children(inline_field_error(error, colors)),
+                )
                 .child(
                     Button::new(format!("relay-auto-email-remove-{i}"))
                         .small().subtle().icon(IconName::Dismiss).label("Remove").disabled(emails_locked)
@@ -1299,7 +1488,7 @@ fn render_auto_relay_card(app: &mut DesktopApp, colors: gpui_fluent_ui::tokens::
     }
     let mut card = v_flex().w_full().rounded_lg()
         .bg(colors.neutral_background_1)
-        .border_1().border_color(colors.neutral_stroke_2)
+        .border_1().border_color(if has_error { colors.status_danger_foreground_1 } else { colors.neutral_stroke_2 })
         .overflow_hidden()
         .child(
             h_flex().px(px(16.)).py(px(14.)).gap(px(12.)).items_center()
@@ -1358,9 +1547,13 @@ fn render_user_card(
             }
             cx.notify();
         }));
+    let username_error = app.settings_field_errors.get(&format!("users:{i}:username")).cloned();
+    let password_error = app.settings_field_errors.get(&format!("users:{i}:password")).cloned();
+    let mailbox_error = app.settings_field_errors.get(&format!("users:{i}:defaultMailbox")).cloned();
+    let has_error = username_error.is_some() || password_error.is_some() || mailbox_error.is_some();
     v_flex().w_full().rounded_lg()
         .bg(colors.neutral_background_1)
-        .border_1().border_color(colors.neutral_stroke_2)
+        .border_1().border_color(if has_error { colors.status_danger_foreground_1 } else { colors.neutral_stroke_2 })
         .overflow_hidden()
         .child(
             h_flex().px(px(16.)).py(px(12.)).gap(px(10.)).items_center()
@@ -1398,17 +1591,20 @@ fn render_user_card(
                         .child(
                             v_flex().gap(px(6.)).flex_1().min_w(px(0.))
                                 .child(field_label_text("Username"))
-                                .child(Input::new(&username).w_full().accessibility_label("Username")),
+                                .child(Input::new(&username).w_full().accessibility_label("Username"))
+                                .children(inline_field_error(username_error, colors)),
                         )
                         .child(
                             v_flex().gap(px(6.)).flex_1().min_w(px(0.))
                                 .child(field_label_text("Password"))
-                                .child(Input::new(&password).w_full().accessibility_label("Password")),
+                                .child(Input::new(&password).w_full().accessibility_label("Password"))
+                                .children(inline_field_error(password_error, colors)),
                         )
                         .child(
                             v_flex().gap(px(6.)).w(px(190.)).flex_none()
                                 .child(field_label_text("Default mailbox"))
-                                .child(default_select),
+                                .child(default_select)
+                                .children(inline_field_error(mailbox_error, colors)),
                         ),
                 ),
         )
@@ -1428,11 +1624,17 @@ fn render_mailbox_card(
     let recipients = row.recipients.clone();
     let header_count = row.header_filters.len();
     let source_count = row.source_filters.len();
+    let name_error = app.settings_field_errors.get(&format!("mailboxes:{i}:name")).cloned();
+    let recipients_error = app.settings_field_errors.get(&format!("mailboxes:{i}:recipients")).cloned();
+    let has_error = name_error.is_some() || recipients_error.is_some()
+        || app.settings_field_errors.keys().any(|k| k.starts_with(&format!("mailboxes:{i}:")));
     let mut header_rows = Vec::new();
     for fi in 0..header_count {
         let Some(filter) = app.settings_mailboxes.get(i).and_then(|m| m.header_filters.get(fi)) else { continue; };
         let header = filter.header.clone();
         let pattern = filter.pattern.clone();
+        let header_error = app.settings_field_errors.get(&format!("mailboxes:{i}:header:{fi}:header")).cloned();
+        let pattern_error = app.settings_field_errors.get(&format!("mailboxes:{i}:header:{fi}:pattern")).cloned();
         header_rows.push(
             h_flex().gap(px(8.)).items_end().p(px(8.)).rounded_md()
                 .bg(colors.neutral_background_1)
@@ -1440,12 +1642,14 @@ fn render_mailbox_card(
                 .child(
                     v_flex().gap(px(4.)).flex_1().min_w(px(0.))
                         .child(field_label_text("Header"))
-                        .child(Input::new(&header).w_full().accessibility_label("Header name")),
+                        .child(Input::new(&header).w_full().accessibility_label("Header name"))
+                        .children(inline_field_error(header_error, colors)),
                 )
                 .child(
                     v_flex().gap(px(4.)).flex_1().min_w(px(0.))
                         .child(field_label_text("Pattern"))
-                        .child(Input::new(&pattern).w_full().accessibility_label("Header pattern")),
+                        .child(Input::new(&pattern).w_full().accessibility_label("Header pattern"))
+                        .children(inline_field_error(pattern_error, colors)),
                 )
                 .child(
                     Button::new(format!("mailbox-{i}-header-remove-{fi}"))
@@ -1465,6 +1669,7 @@ fn render_mailbox_card(
     for si in 0..source_count {
         let Some(filter) = app.settings_mailboxes.get(i).and_then(|m| m.source_filters.get(si)) else { continue; };
         let pattern = filter.pattern.clone();
+        let pattern_error = app.settings_field_errors.get(&format!("mailboxes:{i}:source:{si}:pattern")).cloned();
         source_rows.push(
             h_flex().gap(px(8.)).items_end().p(px(8.)).rounded_md()
                 .bg(colors.neutral_background_1)
@@ -1472,7 +1677,8 @@ fn render_mailbox_card(
                 .child(
                     v_flex().gap(px(4.)).flex_1().min_w(px(0.))
                         .child(field_label_text("Source pattern"))
-                        .child(Input::new(&pattern).w_full().accessibility_label("Source pattern")),
+                        .child(Input::new(&pattern).w_full().accessibility_label("Source pattern"))
+                        .children(inline_field_error(pattern_error, colors)),
                 )
                 .child(
                     Button::new(format!("mailbox-{i}-source-remove-{si}"))
@@ -1533,7 +1739,7 @@ fn render_mailbox_card(
         .children(source_rows);
     v_flex().w_full().rounded_lg()
         .bg(colors.neutral_background_1)
-        .border_1().border_color(colors.neutral_stroke_2)
+        .border_1().border_color(if has_error { colors.status_danger_foreground_1 } else { colors.neutral_stroke_2 })
         .overflow_hidden()
         .child(
             h_flex().px(px(16.)).py(px(12.)).gap(px(10.)).items_center()
@@ -1584,12 +1790,14 @@ fn render_mailbox_card(
                         .child(
                             v_flex().gap(px(6.)).w(px(220.)).flex_none()
                                 .child(field_label_text("Name"))
-                                .child(Input::new(&name).w_full().accessibility_label("Mailbox name")),
+                                .child(Input::new(&name).w_full().accessibility_label("Mailbox name"))
+                                .children(inline_field_error(name_error, colors)),
                         )
                         .child(
                             v_flex().gap(px(6.)).flex_1().min_w(px(0.))
                                 .child(field_label_text("Recipients"))
                                 .child(Input::new(&recipients).w_full().accessibility_label("Mailbox recipients"))
+                                .children(inline_field_error(recipients_error, colors))
                                 .child(Text::new("Match exact addresses, * wildcards or /regex/. Separate multiple patterns with commas.").with_role(TextRole::Caption1).with_tone(TextTone::Tertiary)),
                         ),
                 )
@@ -1991,14 +2199,28 @@ fn render_section_body(
                     .into_any_element(),
             );
             let page_input = app.client_page_size_input.clone();
-            out.push(
-                SettingsCard::new("settings-client-page-size")
-                    .title("Messages per page")
-                    .description("Number of messages loaded per page in the message list (1–100).")
-                    .control(div().w(px(160.)).child(Input::new(&page_input).w_full().accessibility_label("Page size")))
-                    .control_below(false)
-                    .into_any_element(),
-            );
+            let page_error = app.settings_field_errors.get("clientPageSize").cloned();
+            let page_card = SettingsCard::new("settings-client-page-size")
+                .title("Messages per page")
+                .description("Number of messages loaded per page in the message list (1-100).")
+                .control(div().w(px(160.)).child(Input::new(&page_input).w_full().accessibility_label("Page size")))
+                .control_below(false);
+            if let Some(error) = page_error {
+                out.push(
+                    v_flex().w_full().gap_1().p(px(1.)).rounded_lg()
+                        .border_1().border_color(colors.status_danger_foreground_1)
+                        .child(page_card)
+                        .child(
+                            div().px(px(8.)).pb(px(6.)).child(
+                                MessageBar::new("field-error-clientPageSize", error)
+                                    .with_intent(MessageBarIntent::Error),
+                            ),
+                        )
+                        .into_any_element(),
+                );
+            } else {
+                out.push(page_card.into_any_element());
+            }
             let auto_view = app.auto_view_new;
             out.push(
                 SettingsCard::new("settings-client-auto-view")
@@ -2110,7 +2332,7 @@ pub(crate) fn render_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>
         .child(
             Button::new("settings-save")
                 .small().primary().icon(IconName::Save).label(save_label).disabled(save_disabled)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| save_settings(this, cx))),
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| save_settings(this, window, cx))),
         );
 
     let mut nav_children: Vec<AnyElement> = Vec::new();
@@ -2148,6 +2370,7 @@ pub(crate) fn render_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.settings_tab = value_owned.clone().into();
                     this.settings_error = None;
+                    this.settings_field_errors.clear();
                     this.settings_scroll.set_offset(gpui_fluent_ui::point(px(0.), px(0.)));
                     cx.notify();
                 }));

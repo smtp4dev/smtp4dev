@@ -549,9 +549,9 @@ def main():
                 rust_updated.get("hostName") == expected_host,
                 str(rust_updated.get("hostName")),
             )
-            saved_settings = temp / "appdata-rust" / "smtp4dev" / "appsettings.json"
+            saved_settings = temp / "data-rust" / "appsettings.json"
             check(
-                "GPUI settings save writes the reference-compatible appdata settings path",
+                "GPUI settings save writes the user settings path inside --baseappdatapath",
                 saved_settings.is_file() and expected_host in saved_settings.read_text(encoding="utf-8"),
                 str(saved_settings),
             )
@@ -816,7 +816,7 @@ def main():
                 repr(alice),
             )
             check(
-                "GPUI saved user is written to the reference-compatible appsettings file",
+                "GPUI saved user is written to the --baseappdatapath appsettings file",
                 saved_settings.is_file() and "alice" in saved_settings.read_text(encoding="utf-8"),
                 str(saved_settings),
             )

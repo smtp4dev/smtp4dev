@@ -130,15 +130,11 @@ impl DesktopApp {
                 };
                 match cell.column() {
                     0 => clamped_cell(cell, short_date(&m.received_date)),
-                    1 => clamped_cell(cell, m.from.clone().unwrap_or_default()),
-                    2 => clamped_cell(cell, m.to.join(", ")),
+                    1 => clamped_cell_weight(cell, m.from.clone().unwrap_or_default(), m.is_unread),
+                    2 => clamped_cell_weight(cell, m.to.join(", "), false),
                     3 => {
                         let subject = m.subject.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "(no subject)".into());
-                        if m.is_unread {
-                            clamped_cell(cell, format!("● {subject}"))
-                        } else {
-                            clamped_cell(cell, subject)
-                        }
+                        clamped_cell_weight(cell, subject, m.is_unread)
                     }
                     _ => {
                         let attach_count = m.attachment_count;
@@ -219,6 +215,10 @@ impl DesktopApp {
                 }
             }));
 
+        let pending_analysis = self.messages.results.iter().filter(|m| {
+            m.analysis_status == "pending"
+                || m.analysis.get("status").and_then(Value::as_str) == Some("pending")
+        }).count();
         let loading = self.messages_loading;
         let has_prev = self.page > 1;
         let page_count = self.messages.page_count.max(1);
@@ -282,6 +282,12 @@ impl DesktopApp {
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/refresh.svg"), colors.neutral_foreground_1))
                                 .label("Refresh").disabled(loading || !has_mailbox).on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_messages(cx)),
+                            ))
+                            .when(pending_analysis > 0, |el| el.child(
+                                h_flex().id("messages-analysis-progress").items_center().gap_1().px_1()
+                                    .child(Spinner::new("messages-analysis-spinner").small())
+                                    .child(div().text_xs().text_color(colors.neutral_foreground_2)
+                                        .child(format!("Analysing {pending_analysis} message{}", if pending_analysis == 1 { "" } else { "s" }))),
                             ))
                             .child(Button::new("messages-mark-all-read").small().subtle()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/finished.svg"), colors.neutral_foreground_1))
@@ -837,9 +843,10 @@ impl DesktopApp {
                         } else {
                             format!("/api/Messages/{}/part/{}/content?download=true", message_id, a.id)
                         };
+                        let file_name = a.file_name.clone();
                         Button::new(format!("attachment-{}", a.id)).small().primary().icon(IconName::Attach)
-                            .label(a.file_name.clone().unwrap_or_else(|| "attachment".into()))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_attachment(url.clone(), cx)))
+                            .label(file_name.clone().unwrap_or_else(|| "attachment".into()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_attachment(url.clone(), file_name.clone(), cx)))
                             .into_any_element()
                     }))
                     .into_any_element();
@@ -929,6 +936,24 @@ impl DesktopApp {
     pub(crate) fn render_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.fluent().colors;
         let row_count = self.sessions.results.len();
+        let mut ordered_sessions = self.sessions.results.clone();
+        let sort_col = self.sessions_sort_col.min(5);
+        let sort_desc = self.sessions_sort_desc;
+        ordered_sessions.sort_by(|a, b| {
+            let ord = match sort_col {
+                0 => a.start_date.cmp(&b.start_date),
+                1 => session_client_label(a).to_ascii_lowercase().cmp(&session_client_label(b).to_ascii_lowercase()),
+                2 => a.number_of_messages.cmp(&b.number_of_messages),
+                3 => a.size.cmp(&b.size),
+                4 => a.end_date.clone().unwrap_or_default().cmp(&b.end_date.clone().unwrap_or_default()),
+                5 => session_status_rank(a).cmp(&session_status_rank(b)),
+                _ => std::cmp::Ordering::Equal,
+            };
+            if sort_desc { ord.reverse() } else { ord }
+        });
+        let grid_sessions = ordered_sessions.clone();
+        let activate_sessions = ordered_sessions.clone();
+        let sort_dir = if self.sessions_sort_desc { DataGridSortDirection::Descending } else { DataGridSortDirection::Ascending };
         let grid = DataGrid::new("sessions-grid", &self.session_grid)
             .accessibility_label("Sessions")
             .small()
@@ -937,16 +962,16 @@ impl DesktopApp {
             .w_full()
             .with_row_height(px(68.))
             .columns([
-                DataGridColumn::new("started", "Started").with_width(px(128.)),
-                DataGridColumn::new("client", "Client").with_width(px(150.)),
-                DataGridColumn::new("messages", "Messages").with_width(px(88.)),
-                DataGridColumn::new("size", "Size").with_width(px(72.)),
-                DataGridColumn::new("ended", "Ended").with_width(px(128.)),
-                DataGridColumn::new("status", "Status").with_width(px(88.)),
+                DataGridColumn::new("started", "Started").sortable(true).with_width(px(128.)),
+                DataGridColumn::new("client", "Client").sortable(true).with_width(px(150.)),
+                DataGridColumn::new("messages", "Messages").sortable(true).with_width(px(88.)),
+                DataGridColumn::new("size", "Size").sortable(true).with_width(px(72.)),
+                DataGridColumn::new("ended", "Ended").sortable(true).with_width(px(128.)),
+                DataGridColumn::new("status", "Status").sortable(true).with_width(px(88.)),
             ])
             .row_count(row_count)
-            .cell(cx.processor(|this, cell: DataGridCell, _, _| {
-                let Some(s) = this.sessions.results.get(cell.row()).cloned() else { return cell.layout("").into_any_element(); };
+            .cell(cx.processor(move |_this, cell: DataGridCell, _, _| {
+                let Some(s) = grid_sessions.get(cell.row()).cloned() else { return cell.layout("").into_any_element(); };
                 match cell.column() {
                     0 => clamped_cell(cell, short_date(&s.start_date)),
                     1 => clamped_cell(cell, session_client_label(&s)),
@@ -964,8 +989,14 @@ impl DesktopApp {
                     }
                 }
             }))
-            .on_row_activate(cx.listener(|this, event: &DataGridRowActivation, _, cx| {
-                if let Some(s) = this.sessions.results.get(event.row()) {
+            .sort(Some(DataGridSort::new(sort_col, sort_dir)))
+            .on_sort_change(cx.listener(|this, sort: &DataGridSort, _, cx| {
+                this.sessions_sort_col = sort.column();
+                this.sessions_sort_desc = matches!(sort.direction(), DataGridSortDirection::Descending);
+                cx.notify();
+            }))
+            .on_row_activate(cx.listener(move |this, event: &DataGridRowActivation, _, cx| {
+                if let Some(s) = activate_sessions.get(event.row()) {
                     this.open_session(s.id.clone());
                     cx.notify();
                 }
@@ -996,12 +1027,37 @@ impl DesktopApp {
                         })))
                     .child(Button::new("sessions-clear").small().subtle().label("Clear").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_sessions(cx))))
                     .child(Button::new("sessions-refresh").small().subtle().icon(IconName::ArrowClockwise24).label("Refresh").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_sessions(cx))))))
+            .when(compact && row_count > 0, |el| el.child(
+                h_flex().w_full().px_3().py_1().gap_2().items_center()
+                    .border_b_1().border_color(colors.neutral_stroke_2)
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_3).child("Sort"))
+                    .children([(0usize, "Started"), (1, "Client"), (2, "Messages"), (3, "Size"), (4, "Ended"), (5, "Status")].map(|(idx, label)| {
+                        let active = sort_col == idx;
+                        let arrow = if active { if sort_desc { " ▼" } else { " ▲" } } else { "" };
+                        div()
+                            .id(SharedString::from(format!("sessions-compact-sort-{idx}")))
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(active, |el| el.font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_1))
+                            .when(!active, |el| el.text_color(colors.neutral_foreground_2))
+                            .child(format!("{label}{arrow}"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.sessions_sort_col == idx {
+                                    this.sessions_sort_desc = !this.sessions_sort_desc;
+                                } else {
+                                    this.sessions_sort_col = idx;
+                                    this.sessions_sort_desc = matches!(idx, 0 | 4);
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }))))
             .child(v_flex().flex_1().min_h(px(0.)).min_w(px(0.)).overflow_hidden().px_2()
                 .when_some(self.sessions_error.clone(), |el, e| el.child(MessageBar::new("sessions-error", e).with_intent(MessageBarIntent::Error)))
                 .child(if row_count == 0 {
                     v_flex().size_full().items_center().justify_center().child(div().text_sm().text_color(colors.neutral_foreground_3).child("No SMTP sessions yet")).into_any_element()
                 } else if compact {
-                    let rows: Vec<AnyElement> = self.sessions.results.iter().cloned().map(|s| {
+                    let rows: Vec<AnyElement> = ordered_sessions.iter().cloned().map(|s| {
                         let selected = self.selected_session.as_deref() == Some(s.id.as_str());
                         let client = session_client_label(&s);
                         let status: Option<AnyElement> = if s.terminated_with_error {
@@ -1145,13 +1201,23 @@ impl DesktopApp {
     // ---------------------------------------------------------------------
     // Server log
     // ---------------------------------------------------------------------
-    pub(crate) fn render_logs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.fluent().colors;
         let mut level_opts = vec![ListboxOption::new("", "All levels")];
         level_opts.extend(self.log_levels.iter().map(|l| ListboxOption::new(l.clone(), l.clone())));
         let mut source_opts = vec![ListboxOption::new("", "All sources")];
         source_opts.extend(self.log_sources.iter().map(|s| ListboxOption::new(s.clone(), s.clone())));
 
+        let mut max_line_chars = 0usize;
+        for e in &self.logs {
+            for line in e.message.lines() {
+                max_line_chars = max_line_chars.max(line.chars().count());
+            }
+            for line in e.exception.lines() {
+                max_line_chars = max_line_chars.max(line.chars().count());
+            }
+        }
+        let content_width = (138. + 82. + 150. + 24. + 32. + max_line_chars as f32 * 7.3).max(600.);
         let entries: Vec<AnyElement> = self.logs.iter().map(|e| {
             let level_color = match e.level.to_ascii_lowercase().as_str() {
                 "error" | "fatal" => colors.status_danger_foreground_1,
@@ -1160,11 +1226,11 @@ impl DesktopApp {
             };
             let text = if e.exception.is_empty() { e.message.clone() } else { format!("{}\n{}", e.message, e.exception) };
             let source = e.source.strip_prefix("Rnwood.Smtp4dev.").unwrap_or(&e.source);
-            h_flex().items_start().gap_2().px_3().py_1().border_b_1().border_color(colors.neutral_stroke_1)
+            h_flex().w_full().items_start().gap_2().px_3().py_1().border_b_1().border_color(colors.neutral_stroke_1)
                 .child(div().w(px(138.)).flex_none().text_xs().font_family(mono_font_family()).text_color(colors.neutral_foreground_3).child(short_date(&e.timestamp)))
                 .child(div().w(px(82.)).flex_none().text_xs().font_family(mono_font_family()).font_weight(FontWeight::SEMIBOLD).text_color(level_color).child(e.level.clone()))
                 .child(div().w(px(150.)).flex_none().text_xs().text_ellipsis().text_color(colors.neutral_foreground_3).child(source.to_string()))
-                .child(div().flex_1().min_w(px(0.)).text_xs().font_family(mono_font_family()).child(text))
+                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().text_xs().font_family(mono_font_family()).child(text))
                 .into_any_element()
         }).collect();
 
@@ -1198,27 +1264,55 @@ impl DesktopApp {
                             cx.notify();
                         })))
                     .child(Button::new("logs-refresh").small().subtle().icon(IconName::ArrowClockwise24).label("Refresh").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_logs(cx))))
-                    .child(Button::new("logs-clear").small().subtle().label("Clear").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let api = this.api.clone();
-                        let tx = this.tx.clone();
-                        spawn(tx, async move {
-                            let _ = api.delete("/api/ServerLog").await;
-                            Msg::Tick
-                        });
-                        this.refresh_logs(cx);
+                    .child(Button::new("logs-clear").small().subtle().label("Clear").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.log_clear_dialog.open(window, cx);
+                        cx.notify();
                     }))),
             )
             .when_some(self.logs_error.clone(), |el, e| el.child(div().p_3().child(MessageBar::new("logs-error", e).with_intent(MessageBarIntent::Error))))
             .child(
                 div().relative().flex_1().min_h(px(0.)).w_full()
                     .child(
-                        v_flex().id("log-scroll").size_full().min_h(px(0.)).overflow_y_scroll().track_scroll(&scroll)
-                            .when(entries.is_empty(), |el| el.child(div().p_4().text_sm().text_color(colors.neutral_foreground_3).child("No log entries match the current filters.")))
-                            .children(entries),
+                        v_flex().id("log-scroll").size_full().min_h(px(0.)).min_w(px(0.))
+                            .overflow_y_scroll().overflow_x_scroll().track_scroll(&scroll)
+                            .child(
+                                v_flex().min_w(px(content_width))
+                                    .when(entries.is_empty(), |el| el.child(div().p_4().text_sm().text_color(colors.neutral_foreground_3).child("No log entries match the current filters.")))
+                                    .children(entries),
+                            ),
                     )
-                    .child(vertical_scrollbar("log-scrollbar", &scroll, cx)),
+                    .child(vertical_scrollbar("log-scrollbar", &scroll, cx))
+                    .child(horizontal_scrollbar("log-h-scrollbar", &scroll, cx)),
             )
             .into_any_element()
+    }
+
+    pub(crate) fn render_log_clear_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let cancel_handle = self.log_clear_dialog.clone();
+        let dialog = Dialog::new("log-clear-dialog", &self.log_clear_dialog)
+            .title("Clear server log")
+            .description("Delete all server log entries? This action cannot be undone.")
+            .with_max_width(px(520.))
+            .action(Button::new("log-clear-cancel").label("Cancel").on_click(move |_, window, cx| cancel_handle.close(window, cx)))
+            .action(Button::new("log-clear-confirm").primary().label("Clear all").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                let api = this.api.clone();
+                let tx = this.tx.clone();
+                let tx2 = tx.clone();
+                spawn(tx, async move {
+                    let res = api.delete("/api/ServerLog").await;
+                    let _ = tx2.send(Msg::ActionDone {
+                        ok: res.is_ok(),
+                        title: if res.is_ok() { "Server log cleared".into() } else { "Clear failed".into() },
+                        body: res.err().unwrap_or_default(),
+                    });
+                    Msg::Tick
+                });
+                this.log_clear_dialog.close(window, cx);
+                this.refresh_logs(cx);
+                cx.notify();
+            })))
+            .child(div().text_sm().child("The server will continue logging new events."));
+        dialog.into_any_element()
     }
 
     // ---------------------------------------------------------------------
@@ -1279,6 +1373,28 @@ impl DesktopApp {
                 v_flex().gap_3().min_w(px(0.))
                     .capture_any_mouse_down(|_, _, _| crate::rich_editor::focus_parent_window())
                     .child(compose_field("From", &self.compose_from))
+                    .when(self.compose_from_choices.len() > 1, |el| {
+                        let selected_from = self.compose_from.read(cx).value().to_string();
+                        el.child(
+                            v_flex().gap_1()
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_2).child("Send from delivered-to address"))
+                                .child(h_flex().gap_1().flex_wrap().children(self.compose_from_choices.iter().cloned().enumerate().map(|(i, choice)| {
+                                    let is_selected = selected_from.eq_ignore_ascii_case(choice.trim());
+                                    let value = choice.clone();
+                                    let button = Button::new(format!("compose-from-choice-{i}"))
+                                        .small()
+                                        .label(choice);
+                                    let button = if is_selected { button.primary() } else { button.outline() };
+                                    button
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                            let value = value.clone();
+                                            this.compose_from.update(cx, |state, cx| state.set_value(value, window, cx));
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                }))),
+                        )
+                    })
                     .child(compose_field("To", &self.compose_to))
                     .child(h_flex().gap_3().items_start()
                         .child(div().flex_1().child(compose_field("Cc", &self.compose_cc)))
@@ -1899,6 +2015,10 @@ fn render_ui_tabs(
     row.into_any_element()
 }
 
+fn session_status_rank(s: &SessionSummary) -> u8 {
+    if s.terminated_with_error { 2 } else if s.has_warnings { 1 } else if s.end_date.is_some() { 0 } else { 3 }
+}
+
 fn session_client_label(s: &SessionSummary) -> String {
     s.client_address
         .clone()
@@ -2124,6 +2244,10 @@ fn empty_preview(msg: &'static str, muted: impl Into<gpui_fluent_ui::Hsla>) -> A
 }
 
 fn clamped_cell(cell: DataGridCell, text: String) -> AnyElement {
+    clamped_cell_weight(cell, text, false)
+}
+
+fn clamped_cell_weight(cell: DataGridCell, text: String, semibold: bool) -> AnyElement {
     if text.is_empty() {
         return div().into_any_element();
     }
@@ -2133,6 +2257,7 @@ fn clamped_cell(cell: DataGridCell, text: String) -> AnyElement {
         .min_w(px(0.))
         .text_ellipsis()
         .line_clamp(3)
+        .when(semibold, |el| el.font_weight(FontWeight::SEMIBOLD))
         .child(label)
         .into_any_element()
 }
@@ -2243,6 +2368,61 @@ fn render_analysis(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) -> AnyEle
     );
 
     let checks = &a.checks;
+    let category_status = |key: &str| -> String {
+        checks
+            .get(key)
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| if status == "pending" { "pending".into() } else { "unknown".into() })
+    };
+    let categories = [
+        ("Spam", "spam", spam_count),
+        ("Grammar", "grammar", grammar_count),
+        ("HTML Compatibility", "htmlCompatibility", compat_count),
+        ("HTML Validation", "htmlValidation", valid_count),
+    ];
+    let completed = categories.iter().filter(|(_, key, _)| category_status(key) == "complete").count();
+    let skipped = categories
+        .iter()
+        .filter(|(_, key, _)| matches!(category_status(key).as_str(), "skipped" | "disabled" | "notApplicable"))
+        .count();
+    let summary_text = if status == "complete" || completed + skipped == categories.len() {
+        if skipped > 0 {
+            format!("Analysis complete ({completed} complete, {skipped} skipped)")
+        } else {
+            format!("Analysis complete ({completed}/{} categories)", categories.len())
+        }
+    } else {
+        format!(
+            "Analysis in progress: {completed}/{} categories complete{}",
+            categories.len(),
+            if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }
+        )
+    };
+    let mut summary_row = h_flex().px_4().py_2().gap_2().flex_wrap().items_center()
+        .border_b_1().border_color(colors.neutral_stroke_2)
+        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_2).child(summary_text));
+    for (label, key, count) in categories {
+        let cat_status = category_status(key);
+        let text = if cat_status == "complete" {
+            if count > 0 {
+                format!("{label}: complete, {count} issue{}", if count == 1 { "" } else { "s" })
+            } else {
+                format!("{label}: complete")
+            }
+        } else {
+            format!("{label}: {cat_status}")
+        };
+        let color = if cat_status == "complete" {
+            BadgeColor::Success
+        } else if cat_status == "pending" {
+            BadgeColor::Warning
+        } else {
+            BadgeColor::Subtle
+        };
+        summary_row = summary_row.child(Badge::new(format!("analysis-cat-status-{key}")).label(text).with_color(color).small());
+    }
     let content: AnyElement = match current.as_ref() {
         "grammar" => render_grammar(checks.get("grammar").cloned().unwrap_or(Value::Null), status.as_str(), colors),
         "compat" => render_compat(checks.get("htmlCompatibility").cloned().unwrap_or(Value::Null), status.as_str(), colors),
@@ -2252,6 +2432,7 @@ fn render_analysis(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) -> AnyEle
 
     v_flex().gap_0()
         .child(div().px_4().py_2().border_b_1().border_color(colors.neutral_stroke_2).child(tabs))
+        .child(summary_row)
         .child(div().p_4().child(content))
         .into_any_element()
 }

@@ -75,9 +75,10 @@ def start_server(exe, cwd, label, temp, extra_args):
         "--smtpport=0", "--imapport=0", "--pop3port=0",
     ] + extra_args
     env = os.environ.copy()
-    # Isolate user appdata for both binaries: the reference writes POST
+    # Isolate user appdata for both binaries. The reference writes POST
     # /api/Server settings to %APPDATA%\smtp4dev\appsettings.json even when
-    # --baseappdatapath is supplied.
+    # --baseappdatapath is supplied; the Rust port persists into the
+    # --baseappdatapath directory so saved settings survive a restart there.
     appdata = temp / f"appdata-{label}"
     appdata.mkdir(exist_ok=True)
     env["APPDATA"] = str(appdata)

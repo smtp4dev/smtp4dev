@@ -41,6 +41,142 @@ use uuid::Uuid;
 pub(crate) const DOCKER_PORT_MESSAGE: &str =
     "Check the container configuration for exposed ports; container ports may differ from the host ports.";
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AppRoute {
+    pub nav: String,
+    pub mailbox: Option<String>,
+    pub folder: Option<String>,
+    pub message_id: Option<String>,
+    pub session_id: Option<String>,
+    pub level: Option<String>,
+    pub source: Option<String>,
+    pub search: Option<String>,
+    pub settings_tab: Option<String>,
+}
+
+fn percent_encode_route(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode_route(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn parse_app_route(hash: &str) -> AppRoute {
+    let raw = hash.trim_start_matches('#').trim_start_matches('/');
+    let (path, query) = raw.split_once('?').unwrap_or((raw, ""));
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut route = AppRoute { nav: "messages".into(), ..Default::default() };
+    match segments.first().copied().unwrap_or("") {
+        "sessions" => {
+            route.nav = "sessions".into();
+            if segments.get(1) == Some(&"session") {
+                route.session_id = segments.get(2).map(|s| percent_decode_route(s));
+            }
+        }
+        "serverlog" => {
+            route.nav = "log".into();
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                let value = percent_decode_route(value);
+                match key {
+                    "level" if !value.is_empty() => route.level = Some(value),
+                    "source" if !value.is_empty() => route.source = Some(value),
+                    "search" if !value.is_empty() => route.search = Some(value),
+                    _ => {}
+                }
+            }
+        }
+        "settings" => {
+            route.nav = "settings".into();
+            route.settings_tab = segments.get(1).map(|s| percent_decode_route(s)).filter(|s| !s.is_empty());
+        }
+        _ => {
+            route.nav = "messages".into();
+            let mut idx = 0;
+            while idx < segments.len() {
+                match segments[idx] {
+                    "mailbox" if idx + 1 < segments.len() => {
+                        route.mailbox = Some(percent_decode_route(segments[idx + 1]));
+                        idx += 2;
+                    }
+                    "folder" if idx + 1 < segments.len() => {
+                        route.folder = Some(percent_decode_route(segments[idx + 1]));
+                        idx += 2;
+                    }
+                    "message" if idx + 1 < segments.len() => {
+                        route.message_id = Some(percent_decode_route(segments[idx + 1]));
+                        idx += 2;
+                    }
+                    _ => idx += 1,
+                }
+            }
+        }
+    }
+    route
+}
+
+fn initial_browser_hash() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|window| window.location().hash().ok())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        String::new()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_browser_route_listener(tx: UnboundedSender<Msg>) {
+    use wasm_bindgen::JsCast as _;
+    if let Some(window) = web_sys::window() {
+        let send = move |tx: &UnboundedSender<Msg>| {
+            let hash = web_sys::window()
+                .and_then(|w| w.location().hash().ok())
+                .unwrap_or_default();
+            let _ = tx.send(Msg::RouteChanged(hash));
+        };
+        let tx_hash = tx.clone();
+        let callback = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            send(&tx_hash);
+        });
+        let _ = window.add_event_listener_with_callback("hashchange", callback.as_ref().unchecked_ref());
+        callback.forget();
+        let tx_pop = tx;
+        let callback = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            send(&tx_pop);
+        });
+        let _ = window.add_event_listener_with_callback("popstate", callback.as_ref().unchecked_ref());
+        callback.forget();
+    }
+}
+
 pub(crate) enum Msg {
     Version(VersionInfo),
     ClientSettings(ClientSettings),
@@ -62,6 +198,7 @@ pub(crate) enum Msg {
     SettingsSaved(Result<Value, String>),
     ServerRunning(Result<Value, String>),
     ActionDone { ok: bool, title: String, body: String },
+    RouteChanged(String),
     ComposeResult { seq: u64, ok: bool, error: String },
     RelayResult { seq: u64, ok: bool, error: String },
     ComposeAttachments(Vec<ComposeAttachment>),
@@ -233,6 +370,8 @@ pub struct DesktopApp {
     pub sessions_loading: bool,
     pub sessions_error: Option<String>,
     pub sessions_page: i32,
+    pub sessions_sort_col: usize,
+    pub sessions_sort_desc: bool,
     pub selected_session: Option<String>,
     pub session_detail: Option<SessionDetail>,
     pub session_log: String,
@@ -254,6 +393,12 @@ pub struct DesktopApp {
     pub log_level_select: Entity<DropdownState>,
     pub log_source_select: Entity<DropdownState>,
     pub log_scroll: ScrollHandle,
+    pub log_clear_dialog: DialogHandle,
+    pub pending_log_route: Option<(String, String, String)>,
+    pub browser_route: Option<String>,
+    pub browser_route_suppress: bool,
+    pub settings_field_errors: HashMap<String, String>,
+    pub compose_from_choices: Vec<String>,
     pub pending_toast: Option<(bool, String, String)>,
     pub pending_open_message: Option<String>,
     pub pending_scroll_log_bottom: bool,
@@ -323,13 +468,42 @@ impl DesktopApp {
         let appearance_subscription = cx.observe_window_appearance(window, |this, _window, cx| {
             this.apply_client_dark_mode(cx);
         });
-        let app = Self {
+        let initial_route = parse_app_route(&initial_browser_hash());
+        let initial_nav = initial_route.nav.clone();
+        let initial_mailbox = initial_route
+            .mailbox
+            .clone()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Default".into());
+        let initial_folder = initial_route
+            .folder
+            .clone()
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| "INBOX".into());
+        let initial_mailbox_for_folders = initial_mailbox.clone();
+        let initial_message = initial_route.message_id.clone();
+        let initial_session = initial_route.session_id.clone();
+        let initial_log_filters = if initial_nav == "log" {
+            Some((
+                initial_route.level.clone().unwrap_or_default(),
+                initial_route.source.clone().unwrap_or_default(),
+                initial_route.search.clone().unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
+        let initial_settings_tab = initial_route
+            .settings_tab
+            .clone()
+            .filter(|t| matches!(t.as_str(), "general" | "smtp" | "imap" | "pop3" | "relay" | "users" | "mailboxes" | "user" | "desktop"))
+            .unwrap_or_else(|| "general".into());
+        let mut app = Self {
             api: api.clone(),
             tx: tx.clone(),
             toaster: cx.new(ToasterState::new),
             grid: cx.new(DataGridState::new),
             session_grid: cx.new(DataGridState::new),
-            nav: "messages".into(),
+            nav: initial_nav.clone().into(),
             nav_collapsed: false,
             split_vertical: load_split_vertical(),
             message_list_pane_size: load_panel_percent(MESSAGE_LIST_PANESIZE_KEY),
@@ -343,8 +517,8 @@ impl DesktopApp {
             unread_counts: BTreeMap::new(),
             nav_open_categories: Vec::new(),
             nav_categories_initialized: false,
-            selected_mailbox: "Default".into(),
-            selected_folder: "INBOX".into(),
+            selected_mailbox: initial_mailbox,
+            selected_folder: initial_folder,
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search messages")),
             search_text: String::new(),
             page: 1,
@@ -441,7 +615,7 @@ impl DesktopApp {
             settings: Value::Null,
             settings_locked: HashMap::new(),
             settings_editable: false,
-            settings_tab: "general".into(),
+            settings_tab: initial_settings_tab.into(),
             settings_inputs,
             settings_users: Vec::new(),
             settings_mailboxes: Vec::new(),
@@ -464,6 +638,8 @@ impl DesktopApp {
             sessions_loading: false,
             sessions_error: None,
             sessions_page: 1,
+            sessions_sort_col: 0,
+            sessions_sort_desc: true,
             selected_session: None,
             session_detail: None,
             session_log: String::new(),
@@ -484,6 +660,12 @@ impl DesktopApp {
             log_level_select: cx.new(|cx| DropdownState::new(window, cx)),
             log_source_select: cx.new(|cx| DropdownState::new(window, cx)),
             log_scroll: ScrollHandle::new(),
+            log_clear_dialog: DialogHandle::new(false),
+            pending_log_route: initial_log_filters,
+            browser_route: None,
+            browser_route_suppress: false,
+            settings_field_errors: HashMap::new(),
+            compose_from_choices: Vec::new(),
             pending_toast: None,
             pending_open_message: None,
             pending_scroll_log_bottom: false,
@@ -538,9 +720,13 @@ impl DesktopApp {
         let server_api = api.clone();
         spawn(tx.clone(), async move { Msg::Server(server_api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
         let mailboxes_api = api.clone();
+        let folders_mailbox = initial_mailbox_for_folders.clone();
         spawn(tx.clone(), async move {
             let mailboxes = mailboxes_api.get_json::<Vec<Mailbox>>("/api/Mailboxes").await.unwrap_or_default();
-            let folders = mailboxes_api.get_json::<Vec<String>>("/api/Messages/folders?mailboxName=Default").await.unwrap_or_default();
+            let folders = mailboxes_api
+                .get_json::<Vec<String>>(&format!("/api/Messages/folders?mailboxName={}", encode(&folders_mailbox)))
+                .await
+                .unwrap_or_default();
             Msg::Mailboxes { mailboxes, folders }
         });
         if !app.getting_started_seen {
@@ -578,6 +764,7 @@ impl DesktopApp {
         #[cfg(target_arch = "wasm32")]
         {
             connect_web_hub(hub_url, tx.clone());
+            install_browser_route_listener(tx.clone());
         }
 
         // Native tray/menu-bar icon: starts enabled like the .NET desktop app,
@@ -602,6 +789,18 @@ impl DesktopApp {
                     true
                 }
             });
+        }
+
+        if app.nav.as_ref() == "sessions" {
+            app.refresh_sessions(cx);
+            if let Some(id) = initial_session {
+                app.open_session(id);
+            }
+        } else if app.nav.as_ref() == "log" {
+            app.refresh_logs(cx);
+        }
+        if let Some(id) = initial_message {
+            app.open_message(id);
         }
 
         app
@@ -962,6 +1161,11 @@ impl DesktopApp {
             Msg::ActionDone { ok, title, body } => {
                 self.pending_toast = Some((ok, title, body));
             }
+            Msg::RouteChanged(hash) => {
+                let route = parse_app_route(&hash);
+                self.browser_route_suppress = true;
+                self.apply_app_route(route, cx);
+            }
             Msg::ComposeResult { seq, ok, error } => {
                 if seq != self.compose_request_seq { return; }
                 self.compose_sending = false;
@@ -1124,6 +1328,26 @@ impl DesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn theme_mode_label(&self) -> &'static str {
+        match self.client_dark_mode.as_ref() {
+            "dark" => "Dark",
+            "light" => "Light",
+            _ => "System",
+        }
+    }
+
+    pub(crate) fn cycle_client_theme(&mut self, cx: &mut Context<Self>) {
+        let next = match self.client_dark_mode.as_ref() {
+            "dark" => if self.system_dark { "follow" } else { "light" },
+            "light" => if self.system_dark { "dark" } else { "follow" },
+            _ => if self.system_dark { "light" } else { "dark" },
+        };
+        self.client_dark_mode = next.into();
+        save_client_preferences(self.page_size, self.auto_view_new, next);
+        self.apply_client_dark_mode(cx);
+        cx.notify();
+    }
+
     pub(crate) fn preview_is_dark(&self) -> bool {
         match self.preview_color_scheme.as_ref() {
             "dark" => true,
@@ -1175,6 +1399,7 @@ impl DesktopApp {
         self.compose_dialog.is_open()
             || self.relay_dialog.is_open()
             || self.clear_dialog.is_open()
+            || self.log_clear_dialog.is_open()
             || self.expr_dialog.is_open()
             || self.getting_started_dialog.is_open()
     }
@@ -1630,6 +1855,7 @@ impl DesktopApp {
         self.compose_error = None;
         self.compose_attachments.clear();
         self.compose_deliver_to_all = false;
+        self.compose_from_choices.clear();
         self.compose_initial_html.clear();
         self.compose_editor_revision = self.compose_editor_revision.wrapping_add(1);
         self.pending_compose = Some(ComposePrefill { to: String::new(), cc: String::new(), from: String::new(), subject: String::new(), body: String::new() });
@@ -1657,7 +1883,12 @@ impl DesktopApp {
             to = recipients.join(", ");
             cc = detail.cc.join(", ");
         }
-        let reply_from = detail.delivered_to.first().cloned().unwrap_or_default();
+        let mut from_choices: Vec<String> = detail.delivered_to.iter().filter(|s| !s.trim().is_empty()).cloned().collect();
+        if from_choices.is_empty() && !detail.from.clone().unwrap_or_default().trim().is_empty() {
+            from_choices.push(detail.from.clone().unwrap_or_default());
+        }
+        from_choices.dedup();
+        let reply_from = from_choices.first().cloned().unwrap_or_default();
         let subject = detail.subject.clone().unwrap_or_default();
         let subject = if subject.to_ascii_lowercase().starts_with("re:") { subject } else { format!("Re: {subject}") };
         let quoted_body = if !self.html_body.is_empty() {
@@ -1679,6 +1910,7 @@ impl DesktopApp {
         self.compose_error = None;
         self.compose_attachments.clear();
         self.compose_deliver_to_all = false;
+        self.compose_from_choices = from_choices;
         self.compose_initial_html = body.clone();
         self.compose_editor_revision = self.compose_editor_revision.wrapping_add(1);
         self.pending_compose = Some(ComposePrefill { to, cc, from: reply_from, subject, body });
@@ -1843,7 +2075,7 @@ impl DesktopApp {
         cx.open_url(&url);
     }
 
-    pub(crate) fn open_attachment(&mut self, url: String, cx: &mut Context<Self>) {
+    pub(crate) fn open_attachment(&mut self, url: String, file_name: Option<String>, cx: &mut Context<Self>) {
         let base = self.api.base_url().trim_end_matches('/').to_string();
         let full = if url.starts_with("http://") || url.starts_with("https://") {
             url
@@ -1852,7 +2084,86 @@ impl DesktopApp {
         } else {
             format!("{base}/{url}")
         };
-        cx.open_url(&full);
+        // Attachment DTO URLs are emitted lower-case (`api/messages/...`),
+        // matching the case-insensitive reference server. Normalise the path
+        // for the Rust router, which matches route segments case-sensitively.
+        let full = full.replace("/api/messages/", "/api/Messages/");
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast as _;
+            let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+            let Ok(element) = document.create_element("a") else { return };
+            let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() else { return };
+            anchor.set_href(&full);
+            let download_name = file_name
+                .as_deref()
+                .map(safe_attachment_filename)
+                .unwrap_or_default();
+            anchor.set_download(&download_name);
+            anchor.set_attribute("style", "position:fixed;left:-100px;top:-100px;width:1px;height:1px;opacity:0;pointer-events:none;").ok();
+            let Some(body) = document.body() else { return };
+            if body.append_child(&anchor).is_err() { return; }
+            anchor.click();
+            let _ = anchor.remove();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = cx;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let result: Result<String, String> = (|| {
+                    let response = ureq::get(&full)
+                        .call()
+                        .map_err(|e| format!("Could not download attachment: {e}"))?;
+                    let header_name = response
+                        .header("Content-Disposition")
+                        .and_then(|value| {
+                            value.split(';').find_map(|part| {
+                                let part = part.trim();
+                                let rest = part.strip_prefix("filename=")?;
+                                Some(rest.trim_matches('"').to_string())
+                            })
+                        });
+                    let mut name = file_name
+                        .clone()
+                        .or(header_name)
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| "attachment".into());
+                    name = safe_attachment_filename(&name);
+                    let mut bytes = Vec::new();
+                    response
+                        .into_reader()
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| format!("Could not read attachment: {e}"))?;
+                    let dir = default_download_dir();
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("Could not create download folder {}: {e}", dir.display()))?;
+                    let mut path = dir.join(&name);
+                    if path.exists() {
+                        let stem = std::path::Path::new(&name)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "attachment".into());
+                        let ext = std::path::Path::new(&name)
+                            .extension()
+                            .map(|s| format!(".{}", s.to_string_lossy()))
+                            .unwrap_or_default();
+                        for i in 1..10_000 {
+                            path = dir.join(format!("{stem} ({i}){ext}"));
+                            if !path.exists() { break; }
+                        }
+                    }
+                    std::fs::write(&path, &bytes)
+                        .map_err(|e| format!("Could not save attachment: {e}"))?;
+                    Ok(path.display().to_string())
+                })();
+                let _ = tx.send(match result {
+                    Ok(path) => Msg::ActionDone { ok: true, title: "Attachment downloaded".into(), body: path },
+                    Err(error) => Msg::ActionDone { ok: false, title: "Download failed".into(), body: error },
+                });
+            });
+        }
     }
 
     fn choose_eml_files(&mut self, cx: &mut Context<Self>) {
@@ -2156,6 +2467,19 @@ impl DesktopApp {
     // Pending UI synchronisation (needs a Window)
     // ---------------------------------------------------------------------
     pub(crate) fn apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((level, source, search)) = self.pending_log_route.take() {
+            if self.log_level != level {
+                self.log_level = level;
+            }
+            if self.log_source != source {
+                self.log_source = source.clone();
+            }
+            self.log_search_text = search.clone();
+            self.log_search.update(cx, |state, cx| {
+                state.set_value(search, window, cx);
+            });
+            self.refresh_logs(cx);
+        }
         if self.pending_close_compose {
             self.pending_close_compose = false;
             rich_editor::hide();
@@ -2204,6 +2528,157 @@ impl DesktopApp {
                 .dismissible(true);
             dispatch_toast(toast, window, cx);
         }
+    }
+
+    pub(crate) fn route_from_state(&self) -> String {
+        match self.nav.as_ref() {
+            "sessions" => match self.selected_session.as_deref() {
+                Some(id) if !id.is_empty() => format!("/sessions/session/{}", percent_encode_route(id)),
+                _ => "/sessions".into(),
+            },
+            "log" => {
+                let mut query: Vec<String> = Vec::new();
+                if !self.log_level.is_empty() {
+                    query.push(format!("level={}", percent_encode_route(&self.log_level)));
+                }
+                if !self.log_source.is_empty() {
+                    query.push(format!("source={}", percent_encode_route(&self.log_source)));
+                }
+                if !self.log_search_text.is_empty() {
+                    query.push(format!("search={}", percent_encode_route(&self.log_search_text)));
+                }
+                if query.is_empty() {
+                    "/serverlog".into()
+                } else {
+                    format!("/serverlog?{}", query.join("&"))
+                }
+            }
+            "settings" => {
+                if self.settings_tab.as_ref() == "general" {
+                    "/settings".into()
+                } else {
+                    format!("/settings/{}", percent_encode_route(self.settings_tab.as_ref()))
+                }
+            }
+            _ => {
+                let mailbox = if self.selected_mailbox.is_empty() { "Default" } else { self.selected_mailbox.as_str() };
+                let folder = if self.selected_folder.is_empty() { "INBOX" } else { self.selected_folder.as_str() };
+                let mut route = format!(
+                    "/messages/mailbox/{}/folder/{}",
+                    percent_encode_route(mailbox),
+                    percent_encode_route(folder)
+                );
+                if let Some(id) = self.selected_message.as_deref().filter(|id| !id.is_empty()) {
+                    route.push_str(&format!("/message/{}", percent_encode_route(id)));
+                }
+                route
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn sync_browser_route(&mut self) {
+        let route = self.route_from_state();
+        let replace = self.browser_route.is_none() || self.browser_route_suppress;
+        self.browser_route_suppress = false;
+        if self.browser_route.as_deref() == Some(route.as_str()) {
+            return;
+        }
+        self.browser_route = Some(route.clone());
+        if let Some(window) = web_sys::window() {
+            if let Ok(history) = window.history() {
+                let url = format!("#{route}");
+                let data = wasm_bindgen::JsValue::NULL;
+                let _ = if replace {
+                    history.replace_state_with_url(&data, "", Some(&url))
+                } else {
+                    history.push_state_with_url(&data, "", Some(&url))
+                };
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_browser_route(&mut self) {}
+
+    pub(crate) fn apply_app_route(&mut self, route: AppRoute, cx: &mut Context<Self>) {
+        let AppRoute { nav, mailbox, folder, message_id, session_id, level, source, search, settings_tab } = route;
+        match nav.as_str() {
+            "sessions" => {
+                let nav_changed = self.nav.as_ref() != "sessions";
+                self.nav = "sessions".into();
+                if nav_changed {
+                    self.sessions_page = 1;
+                }
+                if let Some(id) = session_id.filter(|id| !id.is_empty()) {
+                    if self.selected_session.as_deref() != Some(id.as_str()) {
+                        self.open_session(id);
+                    }
+                } else {
+                    self.selected_session = None;
+                    self.session_detail = None;
+                    self.session_log.clear();
+                }
+                if nav_changed || self.sessions.results.is_empty() {
+                    self.refresh_sessions(cx);
+                }
+            }
+            "log" => {
+                self.nav = "log".into();
+                self.log_level = level.unwrap_or_default();
+                self.log_source = source.unwrap_or_default();
+                let search = search.unwrap_or_default();
+                self.log_search_text = search.clone();
+                self.pending_log_route = Some((self.log_level.clone(), self.log_source.clone(), search));
+            }
+            "settings" => {
+                self.nav = "settings".into();
+                if let Some(tab) = settings_tab {
+                    if matches!(tab.as_str(), "general" | "smtp" | "imap" | "pop3" | "relay" | "users" | "mailboxes" | "user" | "desktop") {
+                        self.settings_tab = tab.into();
+                    }
+                }
+                let api = self.api.clone();
+                let tx = self.tx.clone();
+                spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
+            }
+            _ => {
+                let mailbox = mailbox.filter(|m| !m.is_empty()).unwrap_or_else(|| "Default".into());
+                let folder = folder.filter(|f| !f.is_empty()).unwrap_or_else(|| "INBOX".into());
+                let changed = self.nav.as_ref() != "messages"
+                    || self.selected_mailbox != mailbox
+                    || self.selected_folder != folder;
+                self.nav = "messages".into();
+                self.selected_mailbox = mailbox.clone();
+                self.selected_folder = folder;
+                if changed {
+                    self.page = 1;
+                    self.selected_message = None;
+                    self.detail = None;
+                    self.detail_loading = false;
+                    self.message_error = None;
+                    self.refresh_mailbox_folders(mailbox, cx);
+                    self.refresh_messages(cx);
+                    self.start_notification_tracking(cx);
+                }
+                match message_id.filter(|id| !id.is_empty()) {
+                    Some(id) => {
+                        if self.selected_message.as_deref() != Some(id.as_str()) {
+                            self.open_message(id);
+                        }
+                    }
+                    None => {
+                        if self.selected_message.is_some() {
+                            self.selected_message = None;
+                            self.detail = None;
+                            self.detail_loading = false;
+                            self.message_error = None;
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     // ---------------------------------------------------------------------
@@ -2367,13 +2842,9 @@ impl DesktopApp {
                     .child(img(app_logo()).w(px(108.)).h(px(40.))),
             )
             .child(Badge::new("version-badge").label(format!("Version {version}")).with_color(BadgeColor::Informative).small())
-            .child(Button::new("title-theme").small().subtle().icon(theme_icon).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let next = if this.effective_dark_mode() { "light" } else { "dark" };
-                this.client_dark_mode = next.into();
-                save_client_preferences(this.page_size, this.auto_view_new, next);
-                this.apply_client_dark_mode(cx);
-                cx.notify();
-            })))
+            .child(Button::new("title-theme").small().subtle().icon(theme_icon).label(self.theme_mode_label())
+                .accessibility_label(format!("Theme: {} (click to switch)", self.theme_mode_label()))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cycle_client_theme(cx))))
             .when_some(hub_status, |el, badge| el.child(badge))
             .child(server_status);
 
@@ -2521,7 +2992,7 @@ impl DesktopApp {
         }
         let content = match self.nav.as_ref() {
             "sessions" => self.render_sessions(window, cx).into_any_element(),
-            "log" => self.render_logs(cx).into_any_element(),
+            "log" => self.render_logs(window, cx).into_any_element(),
             "settings" => settings::render_settings(self, cx).into_any_element(),
             _ => self.render_messages(window, cx).into_any_element(),
         };
@@ -2542,6 +3013,7 @@ impl DesktopApp {
             .child(self.render_compose_dialog(window, cx))
             .child(self.render_relay_dialog(cx))
             .child(self.render_clear_dialog(cx))
+            .child(self.render_log_clear_dialog(cx))
             .child(self.render_expression_dialog(cx))
             .child(self.render_getting_started_dialog(cx))
             // Keep the toaster's pointer surface confined to the toast area.
@@ -2579,6 +3051,18 @@ pub(crate) fn vertical_scrollbar(
         .into_any_element()
 }
 
+pub(crate) fn horizontal_scrollbar(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    cx: &App,
+) -> AnyElement {
+    Scrollbar::horizontal(handle)
+        .id(id)
+        .mode(ScrollbarMode::Always)
+        .styles(gpui_fluent_ui::component::virtual_list::scrollbar_styles(cx))
+        .into_any_element()
+}
+
 pub(crate) fn upstream_icon(data: &'static [u8], color: Hsla) -> impl IntoElement {
     gpui_fluent_ui::svg()
         .data(data)
@@ -2602,8 +3086,39 @@ pub(crate) fn app_logo() -> std::sync::Arc<gpui_fluent_ui::RenderImage> {
 impl Render for DesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_pending(window, cx);
+        self.sync_browser_route();
         self.render_shell(window, cx)
     }
+}
+
+fn safe_attachment_filename(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
+        .collect();
+    while out.starts_with('.') || out.starts_with(' ') {
+        out.remove(0);
+    }
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() { "attachment".into() } else { out }
+}
+
+fn default_download_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return std::path::PathBuf::from(profile).join("Downloads");
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return std::path::PathBuf::from(home).join("Downloads");
+        }
+    }
+    std::env::temp_dir()
 }
 
 fn html_escape_text(input: &str) -> String {
@@ -2934,6 +3449,37 @@ fn process_signalr_json_frame(frame: &str, handshake_complete: &mut bool) -> Sig
         }
     }
     SignalRFrameAction::Ignored
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{parse_app_route, AppRoute};
+
+    #[test]
+    fn parses_v3_message_session_log_and_settings_routes() {
+        let message = parse_app_route("#/messages/mailbox/Default/folder/INBOX/message/abc");
+        assert_eq!(message.nav, "messages");
+        assert_eq!(message.mailbox.as_deref(), Some("Default"));
+        assert_eq!(message.folder.as_deref(), Some("INBOX"));
+        assert_eq!(message.message_id.as_deref(), Some("abc"));
+
+        let session = parse_app_route("#/sessions/session/xyz");
+        assert_eq!(session.nav, "sessions");
+        assert_eq!(session.session_id.as_deref(), Some("xyz"));
+
+        let log = parse_app_route("#/serverlog?level=Information&source=Smtp&search=hello%20world");
+        assert_eq!(log.nav, "log");
+        assert_eq!(log.level.as_deref(), Some("Information"));
+        assert_eq!(log.source.as_deref(), Some("Smtp"));
+        assert_eq!(log.search.as_deref(), Some("hello world"));
+
+        let settings = parse_app_route("#/settings/users");
+        assert_eq!(settings.nav, "settings");
+        assert_eq!(settings.settings_tab.as_deref(), Some("users"));
+
+        let empty = parse_app_route("");
+        assert_eq!(empty, AppRoute { nav: "messages".into(), ..Default::default() });
+    }
 }
 
 #[cfg(test)]

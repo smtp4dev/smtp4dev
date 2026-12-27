@@ -52,7 +52,19 @@ pub fn focus_parent_window() {
 /// Current editor HTML. Returns `None` if the surface could not be read yet
 /// (for example before its initial document has loaded).
 pub fn html() -> Option<String> {
-    platform::html()
+    platform::html().map(|html| sanitize_compose_html(&html))
+}
+
+/// Sanitize composer HTML before it is sent. Uses the existing `ammonia`
+/// crate (the same HTML sanitiser stack used by the preview) with the rich
+/// text formatting tags plus embedded data/CID images allowed.
+pub(crate) fn sanitize_compose_html(html: &str) -> String {
+    let mut builder = ammonia::Builder::new();
+    builder.add_url_schemes(&["data", "cid"]);
+    builder.add_tag_attributes("blockquote", &["type", "cite"]);
+    builder.add_tag_attributes("a", &["target", "title"]);
+    builder.add_tag_attributes("img", &["alt", "width", "height"]);
+    builder.clean(html).to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +124,10 @@ body.dark #editor blockquote { border-color:#666; color:#bbb; }
 body.dark #editor pre, body.dark #editor code { background:#3a3a3a; }
 #editor a { color:#0f6cbd; }
 body.dark #editor a { color:#62abf5; }
+#editor img { max-width:100%; height:auto; }
+#editor.dragover { outline:2px dashed #0f6cbd; outline-offset:-2px; }
+body.dark #editor.dragover { outline-color:#62abf5; }
+#toolbar button:disabled { opacity:.35; cursor:default; }
 </style></head>
 <body class="__BODY_CLASS__">
 <div id="wrap">
@@ -132,6 +148,9 @@ body.dark #editor a { color:#62abf5; }
 <button type="button" data-cmd="insertUnorderedList" title="Bulleted list" aria-label="Bulleted list">&#8226;</button>
 <span class="sep"></span>
 <button type="button" id="cleanbtn" title="Clear formatting" aria-label="Clear formatting">T<sub>x</sub></button>
+<span class="sep"></span>
+<button type="button" id="undobtn" title="Undo (Ctrl+Z)" aria-label="Undo">&#8630;</button>
+<button type="button" id="redobtn" title="Redo (Ctrl+Y)" aria-label="Redo">&#8631;</button>
 </div>
 <div id="linkrow"><input id="linkurl" type="url" placeholder="https://example.com" aria-label="Link URL"><button type="button" id="linkapply">Apply</button><button type="button" id="linkcancel">Cancel</button></div>
 <div id="editor" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false" data-placeholder="Write your message..."></div>
@@ -142,9 +161,16 @@ body.dark #editor a { color:#62abf5; }
  const block = document.getElementById('block');
  const linkrow = document.getElementById('linkrow');
  const linkurl = document.getElementById('linkurl');
+ const undobtn = document.getElementById('undobtn');
+ const redobtn = document.getElementById('redobtn');
  let savedRange = null;
  const initialHtml = __INITIAL_JSON__;
  editor.innerHTML = initialHtml;
+ let historyEntries = [editor.innerHTML];
+ let historyIndex = 0;
+ let historyTimer = null;
+ let applyingHistory = false;
+
  function post() {
    const html = editor.innerHTML;
    if (window.ipc && window.ipc.postMessage) {
@@ -153,6 +179,53 @@ body.dark #editor a { color:#62abf5; }
    if (window.parent && window.parent !== window) {
      try { window.parent.postMessage({type:'smtp4dev-compose-html', html: html}, '*'); } catch (e) {}
    }
+ }
+ function updateHistoryButtons() {
+   if (undobtn) undobtn.disabled = historyIndex <= 0;
+   if (redobtn) redobtn.disabled = historyIndex >= historyEntries.length - 1;
+ }
+ function snapshotNow() {
+   if (applyingHistory) return;
+   if (historyTimer !== null) { clearTimeout(historyTimer); historyTimer = null; }
+   const html = editor.innerHTML;
+   if (historyEntries[historyIndex] !== html) {
+     historyEntries = historyEntries.slice(0, historyIndex + 1);
+     historyEntries.push(html);
+     if (historyEntries.length > 100) historyEntries.shift();
+     historyIndex = historyEntries.length - 1;
+   }
+   updateHistoryButtons();
+ }
+ function scheduleSnapshot() {
+   if (historyTimer !== null) clearTimeout(historyTimer);
+   historyTimer = setTimeout(snapshotNow, 300);
+ }
+ function placeCaretAtEnd() {
+   const range = document.createRange();
+   range.selectNodeContents(editor);
+   range.collapse(false);
+   const sel = window.getSelection();
+   if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+ }
+ function restoreHistory(index) {
+   if (index < 0 || index >= historyEntries.length) return;
+   applyingHistory = true;
+   editor.innerHTML = historyEntries[index];
+   historyIndex = index;
+   applyingHistory = false;
+   placeCaretAtEnd();
+   saveSelection();
+   post();
+   updateToolbar();
+   updateHistoryButtons();
+ }
+ function undo() {
+   if (historyTimer !== null) snapshotNow();
+   if (historyIndex > 0) restoreHistory(historyIndex - 1);
+ }
+ function redo() {
+   if (historyTimer !== null) snapshotNow();
+   if (historyIndex < historyEntries.length - 1) restoreHistory(historyIndex + 1);
  }
  function selectionInside() {
    const sel = window.getSelection();
@@ -175,17 +248,111 @@ body.dark #editor a { color:#62abf5; }
  }
  function focusEditor() {
    editor.focus();
-   restoreSelection();
+   if (savedRange) { restoreSelection(); }
+   else if (!selectionInside()) { placeCaretAtEnd(); }
  }
  function exec(cmd, value) {
+   snapshotNow();
    focusEditor();
    try {
      if (value === undefined) { document.execCommand(cmd, false); }
      else { document.execCommand(cmd, false, value); }
    } catch (e) {}
+   snapshotNow();
    saveSelection();
    post();
    updateToolbar();
+ }
+ function insertHtmlWithHistory(html) {
+   snapshotNow();
+   focusEditor();
+   try { document.execCommand('insertHTML', false, html); } catch (e) {}
+   snapshotNow();
+   saveSelection();
+   post();
+   updateToolbar();
+ }
+ function insertTextWithHistory(text) {
+   snapshotNow();
+   focusEditor();
+   try { document.execCommand('insertText', false, text); } catch (e) {}
+   snapshotNow();
+   saveSelection();
+   post();
+   updateToolbar();
+ }
+ const allowedTags = {P:1,BR:1,DIV:1,SPAN:1,STRONG:1,B:1,EM:1,I:1,U:1,S:1,STRIKE:1,DEL:1,INS:1,BLOCKQUOTE:1,CITE:1,PRE:1,CODE:1,H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,UL:1,OL:1,LI:1,A:1,IMG:1,TABLE:1,THEAD:1,TBODY:1,TFOOT:1,TR:1,TD:1,TH:1,HR:1,SUB:1,SUP:1,CENTER:1,SMALL:1,BIG:1,FONT:1};
+ const allowedAttrs = {A:['href','title'],IMG:['src','alt','width','height'],OL:['start'],TD:['colspan','rowspan'],TH:['colspan','rowspan'],BLOCKQUOTE:['type','cite'],FONT:['color','size','face']};
+ function safeUrl(value, isImage) {
+   const v = String(value || '').trim();
+   if (!v) return '';
+   if (/^(https?:|mailto:|tel:|cid:)/i.test(v)) return v;
+   if (/^#/.test(v)) return v;
+   if (isImage && /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(v)) return v;
+   if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return '';
+   if (isImage) return '';
+   return 'https://' + v;
+ }
+ function sanitizePastedHtml(html) {
+   const parsed = new DOMParser().parseFromString(String(html || ''), 'text/html');
+   const blocked = {SCRIPT:1,STYLE:1,META:1,LINK:1,TITLE:1,BASE:1,IFRAME:1,OBJECT:1,EMBED:1,SVG:1,MATH:1,TEMPLATE:1,FORM:1,INPUT:1,BUTTON:1,TEXTAREA:1,SELECT:1,CANVAS:1,AUDIO:1,VIDEO:1,SOURCE:1};
+   function walk(parent) {
+     const children = Array.from(parent.childNodes);
+     for (const node of children) {
+       if (node.nodeType === 3) {
+         if (parent.ownerDocument !== document) {
+           parent.replaceChild(document.createTextNode(node.nodeValue || ''), node);
+         }
+         continue;
+       }
+       if (node.nodeType !== 1) { node.remove(); continue; }
+       const tag = node.tagName.toUpperCase();
+       if (blocked[tag]) { node.remove(); continue; }
+       walk(node);
+       if (!allowedTags[tag]) {
+         while (node.firstChild) parent.insertBefore(node.firstChild, node);
+         parent.removeChild(node);
+         continue;
+       }
+       const attrs = allowedAttrs[tag] || [];
+       for (const attr of Array.from(node.attributes)) {
+         const name = attr.name.toLowerCase();
+         if (!attrs.includes(name)) { node.removeAttribute(attr.name); continue; }
+         if (name === 'href') {
+           const value = safeUrl(attr.value, false);
+           if (value) node.setAttribute('href', value); else node.removeAttribute(attr.name);
+         } else if (name === 'src') {
+           const value = safeUrl(attr.value, true);
+           if (value) node.setAttribute('src', value); else node.removeAttribute(attr.name);
+         }
+       }
+       if (tag === 'IMG' && !node.getAttribute('src')) { node.remove(); continue; }
+       if (tag === 'A') { node.setAttribute('rel', 'noopener noreferrer'); }
+     }
+   }
+   walk(parsed.body);
+   const container = document.createElement('div');
+   container.appendChild(document.importNode(parsed.body, true));
+   return container.innerHTML;
+ }
+ function insertImageFiles(files) {
+   const range = savedRange ? savedRange.cloneRange() : null;
+   for (const file of files) {
+     if (!file || !/^image\//i.test(file.type || '') || file.size > 10 * 1024 * 1024) continue;
+     const reader = new FileReader();
+     reader.onload = function() {
+       const data = String(reader.result || '');
+       if (!data) return;
+       focusEditor();
+       if (range) {
+         const sel = window.getSelection();
+         if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+       }
+       const alt = String(file.name || 'image').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+       insertHtmlWithHistory('<img src="' + data.replace(/"/g, '&quot;') + '" alt="' + alt + '" />');
+     };
+     reader.readAsDataURL(file);
+   }
  }
  function normalizeBlock(v) {
    return String(v || '').toLowerCase().replace(/[<>]/g, '');
@@ -219,6 +386,7 @@ body.dark #editor a { color:#62abf5; }
    linkrow.classList.remove('open');
    if (!url) { focusEditor(); return; }
    const safe = /^(https?:|mailto:|#)/i.test(url) ? url : 'https://' + url;
+   snapshotNow();
    focusEditor();
    const sel = window.getSelection();
    if (sel && sel.rangeCount > 0 && !sel.getRangeAt(0).collapsed) {
@@ -226,6 +394,7 @@ body.dark #editor a { color:#62abf5; }
    } else {
      document.execCommand('insertHTML', false, '<a href="' + safe.replace(/"/g, '&quot;') + '">' + safe.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') + '</a>');
    }
+   snapshotNow();
    saveSelection(); post(); updateToolbar();
  }
  document.getElementById('linkapply').addEventListener('click', applyLink);
@@ -233,14 +402,65 @@ body.dark #editor a { color:#62abf5; }
  document.getElementById('linkcancel').addEventListener('click', function(){ linkrow.classList.remove('open'); focusEditor(); });
  document.getElementById('cleanbtn').addEventListener('mousedown', function(e){ e.preventDefault(); saveSelection(); });
  document.getElementById('cleanbtn').addEventListener('click', function(e){
-   e.preventDefault(); focusEditor();
+   e.preventDefault();
+   snapshotNow();
+   focusEditor();
    try { document.execCommand('removeFormat'); document.execCommand('unlink'); document.execCommand('formatBlock', false, '<p>'); } catch (err) {}
+   snapshotNow();
    saveSelection(); post(); updateToolbar();
  });
- editor.addEventListener('input', function(){ post(); saveSelection(); updateToolbar(); });
+ undobtn.addEventListener('mousedown', function(e){ e.preventDefault(); });
+ undobtn.addEventListener('click', function(e){ e.preventDefault(); undo(); });
+ redobtn.addEventListener('mousedown', function(e){ e.preventDefault(); });
+ redobtn.addEventListener('click', function(e){ e.preventDefault(); redo(); });
+ editor.addEventListener('keydown', function(e){
+   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+     const key = String(e.key || '').toLowerCase();
+     if (key === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+     else if (key === 'y') { e.preventDefault(); redo(); }
+   }
+ });
+ editor.addEventListener('paste', function(e){
+   const cd = e.clipboardData;
+   if (!cd) return;
+   const files = Array.from(cd.files || []).filter(function(f){ return /^image\//i.test(f.type || ''); });
+   if (files.length) { e.preventDefault(); saveSelection(); insertImageFiles(files); return; }
+   const html = cd.getData('text/html');
+   const text = cd.getData('text/plain');
+   if (html) { e.preventDefault(); insertHtmlWithHistory(sanitizePastedHtml(html)); }
+   else if (text) { e.preventDefault(); insertTextWithHistory(text); }
+ });
+ editor.addEventListener('dragover', function(e){
+   e.preventDefault();
+   if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+   editor.classList.add('dragover');
+ });
+ editor.addEventListener('dragleave', function(){ editor.classList.remove('dragover'); });
+ editor.addEventListener('drop', function(e){
+   e.preventDefault();
+   editor.classList.remove('dragover');
+   const dt = e.dataTransfer;
+   if (!dt) return;
+   if (document.caretRangeFromPoint) {
+     const range = document.caretRangeFromPoint(e.clientX, e.clientY);
+     if (range) {
+       const sel = window.getSelection();
+       if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+       saveSelection();
+     }
+   }
+   const files = Array.from(dt.files || []).filter(function(f){ return /^image\//i.test(f.type || ''); });
+   if (files.length) { insertImageFiles(files); return; }
+   const html = dt.getData('text/html');
+   const text = dt.getData('text/plain');
+   if (html) insertHtmlWithHistory(sanitizePastedHtml(html));
+   else if (text) insertTextWithHistory(text);
+ });
+ editor.addEventListener('input', function(){ post(); saveSelection(); updateToolbar(); scheduleSnapshot(); });
  editor.addEventListener('keyup', function(){ saveSelection(); updateToolbar(); });
  editor.addEventListener('mouseup', function(){ saveSelection(); updateToolbar(); });
  document.addEventListener('selectionchange', function(){ saveSelection(); updateToolbar(); });
+ updateHistoryButtons();
  post();
 })();
 </script>
@@ -271,10 +491,14 @@ mod tests {
             "data-cmd=\"insertUnorderedList\"",
             "id=\"cleanbtn\"",
             "id=\"block\"",
+            "id=\"undobtn\"",
+            "id=\"redobtn\"",
             "contenteditable=\"true\"",
         ] {
             assert!(doc.contains(marker), "missing rich editor control: {marker}");
         }
+        assert!(doc.contains("sanitizePastedHtml"));
+        assert!(doc.contains("insertImageFiles"));
     }
 
     #[test]
@@ -283,6 +507,19 @@ mod tests {
         assert!(!doc.contains("</script><script>alert"));
         assert!(doc.contains("\\u003c/script"));
         assert!(doc.contains("<body class=\"dark\">"));
+    }
+
+    #[test]
+    fn compose_html_is_sanitized_before_sending() {
+        let cleaned = super::sanitize_compose_html(
+            "<p onclick=\"evil()\">Hello <script>alert(1)</script><b>bold</b><a href=\"javascript:evil()\">bad</a><img src=\"data:image/png;base64,AAAA\" onerror=\"x()\"></p>",
+        );
+        assert!(cleaned.contains("<b>bold</b>"));
+        assert!(!cleaned.to_ascii_lowercase().contains("script"));
+        assert!(!cleaned.to_ascii_lowercase().contains("onclick"));
+        assert!(!cleaned.to_ascii_lowercase().contains("javascript:"));
+        assert!(!cleaned.to_ascii_lowercase().contains("onerror"));
+        assert!(cleaned.contains("data:image/png;base64,AAAA"));
     }
 }
 

@@ -56,22 +56,23 @@ Earlier fixes already in the same branch/commit and re-verified logically during
 
 - Rich-text compose editor (web iframe + native WebView2), reply/reply-all quoting and recipients, Deliver-to-all/Bcc, settings layout fixes, colourised logs, visible console, favicon/loading screen, macOS Metal fallback, HTML `substr` compatibility polyfill, POP3 password validation, tray icon packaging, real release/dev version reporting.
 
-## Remaining problems / bugs / UX issues (not yet fixed)
+## Follow-up fixes applied for previously reported items 1–11
 
-Prioritised for follow-up:
+1. **Browser routing/deep links/history** — added v3-compatible hash routes: `#/messages/mailbox/{mailbox}/folder/{folder}[/message/{id}]`, `#/sessions[/session/{id}]`, `#/serverlog?level=&source=&search=`, and `#/settings[/{tab}]`. Initial deep links, reload restore, pushState history, Back/Forward, hashchange/popstate handling and route state sync were implemented and tested in Edge.
+2. **`--baseappdatapath` persistence** — when `--baseappdatapath` is supplied, editable settings now save to `<baseappdatapath>/appsettings.json`, the same user settings file startup reads. Verified host name changes survive a full server restart; default non-baseappdatapath behaviour remains `%APPDATA%\smtp4dev\appsettings.json`.
+3. **Rich editor parity** — added full undo/redo stack with toolbar buttons and Ctrl+Z/Ctrl+Y/Ctrl+Shift+Z, paste HTML/file sanitisation, image paste and drag/drop (data URLs), and Rust-side final HTML sanitisation using the existing `ammonia` crate. Verified paste strips scripts/event handlers/javascript URLs, undo/redo restores snapshots, and dropped images embed successfully.
+4. **Inline settings validation** — validation errors now carry a field key, switch to the relevant settings tab, scroll/focus the field, highlight its card in red and render the message inline (verified for Hostname and Users rows; mailbox/user fields wired similarly).
+5. **Reply From choices** — Reply now captures all distinct `deliveredTo` addresses (falling back to From) and renders selectable “Send from delivered-to address” buttons in the compose dialog. Verified with a message delivered to three recipients.
+6. **Sessions sorting** — compact sessions now has a Sort bar (Started/Client/Messages/Size/Ended/Status) and the non-compact grid has sortable column headers; verified clicking Messages reorders sessions correctly.
+7. **Grid unread styling** — non-compact grid rows now use semibold From/Subject for unread messages (no `?`/bullet prefix), matching compact rows.
+8. **Server log Clear + horizontal scrolling** — Clear now opens a confirmation dialog with Cancel/Clear all and toast; long log messages use `nowrap` rows inside a horizontal scroll area with visible horizontal scrollbar. Verified clearing empties `/api/ServerLog` and the scrollbar renders/scrolls.
+9. **Theme cycling back to Follow system** — the title-bar theme button now shows the current mode label (System/Dark/Light) and cycles Follow system ↔ explicit Dark/Light; verified localStorage transitions `dark → light → follow` with OS-aware ordering.
+10. **Bulk analysis visibility** — message toolbar shows a spinner progress badge (“Analysing N messages”) that updates live as analysis completes, and the Analysis tab now shows an overall progress summary plus per-category complete/skipped/issue badges. Verified during a 20-message bulk capture.
+11. **Attachment downloads** — attachment chips now trigger an in-place browser download (no new tab), and normalise the DTO’s lower-case `api/messages/` URL to the Rust router’s `/api/Messages/` before downloading; native desktop downloads to the user’s Downloads folder and reports via toast. Verified `red.png` downloads with exact 70-byte content and no popup/new tab.
 
-1. **No browser URL routing / deep links / history** (Medium): URL stays at `/` for mailbox, folder, message, session and settings views. Reload loses the current view and browser Back does not navigate inside smtp4dev, while v3 exposes hash routes (`#/messages/.../message/{id}`).
-2. **`--baseappdatapath` settings persistence quirk** (Medium, shared with v3): runtime settings save to `%APPDATA%\smtp4dev\appsettings.json`, while startup with `--baseappdatapath` reads `data\appsettings.json`; users see “Settings saved” but settings reset after restart in that mode. Confirmed v3 3.21.0 behaves the same, so decide whether to fix as a v4 improvement.
-3. **Rich editor is not full Quill parity** (Medium): contenteditable/`execCommand` implementation lacks Quill-style paste sanitisation, full undo/redo behaviour and drag/drop image handling. Functional formatting controls work in both browser and native.
-4. **Settings validation only shows a top banner** (Low/Medium): errors such as `Required` / `Hostname is required` are not attached to the offending field and the form does not highlight/scroll to it.
-5. **Reply `From` address choices incomplete** (Low): multi-delivery `deliveredTo` messages prefill the first address but do not offer a picker of all delivered-to addresses like v3.
-6. **Sessions list lacks sorting** (Low): pagination and Clear were added, but compact session rows still do not expose v3-style sorting by End Date/Client Address/#Msgs.
-7. **Wide/grid message list unread presentation** (Low): compact rows bold unread From/Subject, while the non-compact grid marks unread subjects with a `?` prefix instead of consistent bold/unread styling.
-8. **Server log Clear has no confirmation** (Low): clicking Clear empties the log immediately; long messages still wrap into tall rows without horizontal scrolling.
-9. **Theme button cannot return to Follow system** (Low): header moon/sun toggles explicit Light/Dark; returning to Follow system requires User Settings.
-10. **Bulk analysis visibility** (Low): large imports leave per-row spinners for a while; no global analysis queue/progress indication or per-category completion summary.
-11. **Attachment chip navigation** (Low): clicking an attachment chip opens a new browser tab to trigger the download rather than saving from the current tab; verify desired browser download UX.
-12. **macOS native verification pending** (Environment limitation): Windows browser and native desktop were tested locally; macOS tray + Metal fallback paths require CI/macOS hardware validation.
+## Remaining problems / bugs / UX issues
+
+12. **macOS native verification pending** (Environment limitation): Windows browser and native desktop were tested locally; macOS tray + Metal fallback paths require CI/macOS hardware validation. All items 1–11 are fixed and verified on Windows/local automated tests.
 
 ## Limitations
 
