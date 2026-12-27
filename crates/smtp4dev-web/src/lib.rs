@@ -1,4 +1,5 @@
 //! Axum web host: compatible REST API, SignalR-compatible hub, GPUI WASM UI serving and auth.
+#![recursion_limit = "512"]
 pub mod api;
 pub mod hubs;
 pub mod server;
@@ -6,14 +7,18 @@ pub mod server;
 use api::AuthUser;
 use axum::body::Body;
 use axum::extract::{OriginalUri, Request, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use base64::Engine as _;
 use smtp4dev_core::runtime::AppState;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use tower::{Service, ServiceExt};
 use tower_http::services::ServeDir;
 
 #[derive(Clone)]
@@ -71,20 +76,30 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
         .route("/hubs/notifications/negotiate", post(hubs::negotiate).get(hubs::negotiate))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
+    // API documentation stays public (matching the reference), while the UI
+    // shell and static assets are protected when WebAuthenticationRequired is on.
     let public_router = Router::new().without_v07_checks()
+        .route("/api", get(swagger_redirect))
+        .route("/api/", get(swagger_redirect))
+        .route("/api/index.html", get(swagger_ui))
+        .route("/api/v1/swagger.json", get(api::swagger_json));
+
+    let ui_router = Router::new().without_v07_checks()
         .route("/", get(gpui_page))
         .route("/index.html", get(gpui_page))
         .route("/favicon.ico", get(favicon))
         .nest_service("/assets/gpui-web", ServeDir::new(content_root.join("wwwroot").join("assets").join("gpui-web")))
-        .route("/api", get(swagger_redirect))
-        .route("/api/index.html", get(swagger_ui))
-        .route("/api/v1/swagger.json", get(api::swagger_json));
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
-    let inner: Router<Arc<AppState>> = Router::new().without_v07_checks().merge(public_router).merge(api_router).merge(hub_router)
+    let inner: Router<Arc<AppState>> = Router::new().without_v07_checks()
+        .merge(public_router)
+        .merge(ui_router)
+        .merge(api_router)
+        .merge(hub_router)
         .layer(middleware::from_fn(nosniff_middleware));
 
     let base_trim = base_path.trim_end_matches('/');
-    if !base_path.is_empty() && base_trim != "" {
+    let app = if !base_path.is_empty() && base_trim != "" {
         let routed: Router<Arc<AppState>> = Router::new().without_v07_checks()
             .nest(base_trim, inner)
             .fallback(base_redirect)
@@ -92,7 +107,154 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
         routed.with_state(state)
     } else {
         inner.with_state(state)
+    };
+    // Normalize case and trailing slashes before routing so ASP.NET-style
+    // case-insensitive API/BasePath URLs resolve like the reference server.
+    Router::new().fallback_service(NormalizedService { inner: app, base_path: base_trim.to_string() })
+}
+
+#[derive(Clone)]
+struct NormalizedService {
+    inner: Router,
+    base_path: String,
+}
+
+impl Service<Request> for NormalizedService {
+    type Response = Response;
+    type Error = std::convert::Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
     }
+
+    fn call(&mut self, mut req: Request) -> Self::Future {
+        let new_path = normalize_request_path(req.uri().path(), &self.base_path);
+        if new_path != req.uri().path() {
+            let with_query = match req.uri().query() {
+                Some(query) => format!("{new_path}?{query}"),
+                None => new_path,
+            };
+            if let Ok(path_and_query) = with_query.parse::<axum::http::uri::PathAndQuery>() {
+                let mut parts = req.uri().clone().into_parts();
+                parts.path_and_query = Some(path_and_query);
+                if let Ok(uri) = Uri::from_parts(parts) {
+                    *req.uri_mut() = uri;
+                }
+            }
+        }
+        let inner = self.inner.clone();
+        Box::pin(async move { inner.oneshot(req).await })
+    }
+}
+
+fn normalize_request_path(path: &str, base_path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    let (prefix, inner) = if !base_path.is_empty() {
+        if let Some(head) = path.get(..base_path.len()) {
+            if head.eq_ignore_ascii_case(base_path) {
+                let rest = &path[base_path.len()..];
+                if rest.is_empty() || rest.starts_with('/') {
+                    (base_path, rest)
+                } else {
+                    ("", path)
+                }
+            } else {
+                ("", path)
+            }
+        } else {
+            ("", path)
+        }
+    } else {
+        ("", path)
+    };
+    let normalized = normalize_inner_path(inner);
+    format!("{prefix}{normalized}")
+}
+
+fn canonical_controller(segment: &str) -> Option<&'static str> {
+    for known in [
+        "Messages", "Sessions", "Mailboxes", "Server", "ServerLog", "Version",
+        "ClientSettings", "v1", "index.html",
+    ] {
+        if segment.eq_ignore_ascii_case(known) {
+            return Some(known);
+        }
+    }
+    None
+}
+
+fn canonical_message_literal(segment: &str) -> Option<&'static str> {
+    for known in [
+        "new", "folders", "send", "markAllRead", "reply", "raw", "source",
+        "plaintext", "html", "download", "relay", "markRead", "analysis",
+        "grammar", "html-compatibility", "html-validation", "part", "content",
+    ] {
+        if segment.eq_ignore_ascii_case(known) {
+            return Some(known);
+        }
+    }
+    None
+}
+
+fn normalize_inner_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if path == "/" {
+        return "/".to_string();
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return "/".to_string();
+    }
+    if segments[0].eq_ignore_ascii_case("hubs") {
+        let out: Vec<&str> = segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| match index {
+                0 => "hubs",
+                1 => "notifications",
+                2 if segment.eq_ignore_ascii_case("negotiate") => "negotiate",
+                _ => *segment,
+            })
+            .collect();
+        return format!("/{}", out.join("/"));
+    }
+    if !segments[0].eq_ignore_ascii_case("api") {
+        return path.to_string();
+    }
+    let mut out: Vec<String> = vec!["api".into()];
+    let mut controller = "";
+    for (index, segment) in segments.iter().enumerate().skip(1) {
+        if index == 1 {
+            if let Some(known) = canonical_controller(segment) {
+                controller = known;
+                out.push(known.to_string());
+            } else {
+                out.push((*segment).to_string());
+            }
+            continue;
+        }
+        let normalized = match controller {
+            "Messages" => canonical_message_literal(segment).unwrap_or(segment).to_string(),
+            "Sessions" if segment.eq_ignore_ascii_case("log") => "log".to_string(),
+            "ServerLog" => {
+                match segment.to_ascii_lowercase().as_str() {
+                    "entries" => "entries".to_string(),
+                    "sources" => "sources".to_string(),
+                    "levels" => "levels".to_string(),
+                    _ => (*segment).to_string(),
+                }
+            }
+            "v1" if segment.eq_ignore_ascii_case("swagger.json") => "swagger.json".to_string(),
+            _ => (*segment).to_string(),
+        };
+        out.push(normalized);
+    }
+    format!("/{}", out.join("/"))
 }
 
 async fn nosniff_middleware(req: Request, next: Next) -> Response {
@@ -101,7 +263,7 @@ async fn nosniff_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
-async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
     let base = {
         let s = state.settings.read().await;
         s.server.base_path.trim_end_matches('/').to_string()
@@ -117,9 +279,33 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri) -> Response
     // trailing slash, so axum sends `/base/` to the outer fallback. Serve the
     // UI index there just like upstream's BasePath hosting.
     if uri.path() == format!("{base}/") {
+        let (require, users) = {
+            let s = state.settings.read().await;
+            (s.server.web_authentication_required, s.server.users.clone())
+        };
+        if require {
+            let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+            if basic_auth_user(header_val, &users).is_none() {
+                return unauthorized_response();
+            }
+        }
         return gpui_index_response(&state).await;
     }
     (StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
+fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]) -> Option<String> {
+    let (scheme, b64) = header_val.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let decoded = String::from_utf8_lossy(&decoded);
+    let (user, pass) = decoded.split_once(':')?;
+    users
+        .iter()
+        .find(|u| u.username.eq_ignore_ascii_case(user) && u.password == pass)
+        .map(|u| u.username.clone())
 }
 
 async fn auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
@@ -129,36 +315,53 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, n
         return next.run(req).await;
     }
     let header_val = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let Some(b64) = header_val.strip_prefix("Basic ").or_else(|| header_val.strip_prefix("basic ")) else {
-        return unauthorized_response();
-    };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else { return unauthorized_response(); };
-    let decoded = String::from_utf8_lossy(&decoded);
-    let Some((user, pass)) = decoded.split_once(':') else { return unauthorized_response(); };
     let users = { state.settings.read().await.server.users.clone() };
-    if let Some(u) = users.iter().find(|u| u.username.eq_ignore_ascii_case(user) && u.password == pass) {
-        req.extensions_mut().insert(AuthUser(Some(u.username.clone())));
+    if let Some(username) = basic_auth_user(header_val, &users) {
+        req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
     }
     unauthorized_response()
 }
 
 fn unauthorized_response() -> Response {
-    let mut resp = (StatusCode::UNAUTHORIZED, "Login required").into_response();
-    resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"smtp4dev\""));
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"smtp4dev\", charset=\"UTF-8\""),
+    );
     resp
 }
 
-async fn swagger_redirect() -> Response {
+async fn swagger_redirect(State(state): State<Arc<AppState>>) -> Response {
+    let base = { state.settings.read().await.server.base_path.trim_end_matches('/').to_string() };
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::FOUND;
-    resp.headers_mut().insert(header::LOCATION, HeaderValue::from_static("/api/index.html"));
+    if let Ok(location) = HeaderValue::from_str(&format!("{base}/api/index.html")) {
+        resp.headers_mut().insert(header::LOCATION, location);
+    }
     resp
 }
 
 async fn swagger_ui(State(state): State<Arc<AppState>>) -> Response {
     let base = { state.settings.read().await.server.base_path.trim_end_matches('/').to_string() };
-    let html = format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>smtp4dev API</title><link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="swagger-ui"></div><script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script><script>window.onload=function(){{if(window.SwaggerUIBundle){{SwaggerUIBundle({{url:'{base}/api/v1/swagger.json',dom_id:'#swagger-ui'}});}}else{{document.getElementById('swagger-ui').innerHTML='<h2>smtp4dev API</h2><p>OpenAPI document: <a href="{base}/api/v1/swagger.json">{base}/api/v1/swagger.json</a></p>';}}}};</script></body></html>"#);
+    let spec_url = serde_json::to_string(&format!("{base}/api/v1/swagger.json")).unwrap_or_else(|_| "\"/api/v1/swagger.json\"".into());
+    let html = format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>smtp4dev API</title><style>body{{font-family:'Segoe UI',system-ui,sans-serif;margin:24px;color:#1b1b1b}}code{{font-family:Consolas,monospace}}table{{border-collapse:collapse;width:100%;max-width:960px}}th,td{{text-align:left;padding:6px 10px;border-bottom:1px solid #ddd}}th{{background:#f5f5f5}}a{{color:#0f6cbd}}</style></head><body><main id="app"><h1>smtp4dev API</h1><p>OpenAPI document: <a href="{base}/api/v1/swagger.json">{base}/api/v1/swagger.json</a></p><p>Loading API definition...</p></main><script>
+fetch({spec_url}).then(function(r){{return r.json();}}).then(function(doc){{
+  var rows = [];
+  var paths = doc.paths || {{}};
+  Object.keys(paths).sort().forEach(function(path) {{
+    Object.keys(paths[path] || {{}}).forEach(function(method) {{
+      rows.push('<tr><td><code>' + method.toUpperCase() + '</code></td><td><code>' + path + '</code></td></tr>');
+    }});
+  }});
+  var title = (doc.info && doc.info.title) || 'smtp4dev';
+  var link = {spec_url};
+  document.getElementById('app').innerHTML = '<h1>' + title + ' API</h1><p>OpenAPI document: <a href="' + link + '">' + link + '</a></p><table><thead><tr><th>Method</th><th>Path</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+}}).catch(function(e) {{
+  document.getElementById('app').textContent = 'Could not load API definition: ' + e;
+}});
+</script></body></html>"#);
     let mut resp = Response::new(Body::from(html));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     resp
@@ -252,4 +455,23 @@ async fn favicon() -> Response {
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/x-icon"));
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
     resp
+}
+
+#[cfg(test)]
+mod path_normalization_tests {
+    use super::normalize_request_path;
+
+    #[test]
+    fn api_and_basepath_routes_are_case_insensitive_and_ignore_trailing_slashes() {
+        assert_eq!(normalize_request_path("/api/messages", ""), "/api/Messages");
+        assert_eq!(normalize_request_path("/API/SERVER/", ""), "/api/Server");
+        assert_eq!(normalize_request_path("/api/version/", ""), "/api/Version");
+        assert_eq!(normalize_request_path("/api/messages/ABC/part/1/CONTENT", ""), "/api/Messages/ABC/part/1/content");
+        assert_eq!(normalize_request_path("/hubs/notifications/NEGOTIATE/", ""), "/hubs/notifications/negotiate");
+        assert_eq!(
+            normalize_request_path("/SMTP4DEV/api/messages/Part/Content", "/smtp4dev"),
+            "/smtp4dev/api/Messages/part/content"
+        );
+        assert_eq!(normalize_request_path("/smtp4dev/api/", "/smtp4dev"), "/smtp4dev/api");
+    }
 }

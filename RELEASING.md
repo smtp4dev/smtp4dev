@@ -18,9 +18,10 @@ settings files or database files.
 
 ## Seamless upgrade from .NET 3.x to Rust 4.x
 
-1. **Versioning** — Rust release tags are `4.x` SemVer (`4.0.0`, `4.0.1`, ...).
-   Every channel compares this as newer than `3.21.0`. `/api/Version` continues to
-   report the compatible upstream API baseline (`3.21.0.0`).
+1. **Versioning** - Rust release tags are `4.x` SemVer (`4.0.0`, `4.0.1`, ...).
+   Every channel compares this as newer than `3.21.0`. `/api/Version` reports the
+   Rust 4.x assembly version (`4.x.y.0`) and build info version; clients that
+   hard-code an exact `3.21.x` version check must be updated.
 2. **Data compatibility** - both implementations use the same
    `%APPDATA%\smtp4dev` / `$XDG_CONFIG_HOME/smtp4dev` directory, SQLite
    `database.db` schema, 26 EF migration history rows and
@@ -31,7 +32,12 @@ settings files or database files.
    existing rows fall back to their `IsUnread` seen state. The database upgrade
    test (`tests/parity/test_db_upgrade.py`) proves a 3.20.1 database migrates
    through Rust and is opened again by official 3.21.0 with data intact; existing
-   3.21.0 databases need no migration change.
+   3.21.0 databases need no migration change. When a shared database is modified
+   by 3.x after Rust (which writes only `IsUnread`), Rust reconciles `\Seen`
+   from `IsUnread` on read. Brand-new Rust mailboxes have the extra IMAP
+   special-use folders (`Drafts`, `Trash`, `Junk`, `Archive`) that 3.x will see
+   if it later opens the same database; upgraded 3.x mailboxes keep their original
+   folder set.
 3. **Settings compatibility** — `appsettings.json` (JSONC comments supported),
    environment variables (`ServerOptions__*`, `RelayOptions__*`,
    `DesktopOptions__*`, single-underscore aliases) and all CLI options retain
@@ -123,15 +129,19 @@ pre-release package and Docker `v4-prerelease` image without merging into
 Before upgrading an existing 3.x installation, take the usual backup: stop
 smtp4dev, copy `%APPDATA%\smtp4dev` (Windows), `$XDG_CONFIG_HOME/smtp4dev`
 (Linux/macOS, plus any custom `--baseappdatapath`), or snapshot the Docker
-`smtp4dev-data` volume. Restoring that directory/volume is the complete rollback
-path because Rust 4.x uses the same `database.db`, migration history and
-`appsettings.json` format as 3.21.0.
+`smtp4dev-data` volume. Restoring that directory/volume is the rollback path
+because Rust 4.x uses the same `database.db`, migration history and
+`appsettings.json` format as 3.21.0; note that saved Rust settings live in
+`<baseappdatapath>/appsettings.json` when that option is used, and settings
+files are compact non-default overlays.
 
 ## CI validation gates
 
-`ci.yml` runs `cargo test --workspace --locked` before building release
-artifacts, and the publishing `release` job depends on both that test job and
-the Docker release jobs. Every standalone archive is then extracted and
+`ci.yml` runs `cargo test --workspace --locked` and a Windows parity/browser
+E2E job (review regressions, settings/API/protocol/database parity, GPUI browser
+attachment and BasePath flows) before building release artifacts. Packaging jobs
+download the GPUI WASM bundle built by the `build_wasm` job instead of trusting
+an older checked-in bundle. Every standalone archive is then extracted and
 smoke-tested by `scripts/smoke-test-archive.ps1`, which checks the required
 layout (`smtp4dev(.exe)`, legacy shim, `appsettings.json`,
 `wwwroot/assets/gpui-web`, Rspamd and Harper WASI assets), starts the archived
@@ -156,7 +166,7 @@ binary segfaults with exit 139 at startup).
 Local Docker validation (Docker Engine 29.9.2, Linux amd64 daemon inside WSL):
 
 - Built `Dockerfile.linux` from the `Rnwood.Smtp4dev-linux-x64-<tag>.zip`
-  layout: `/api/Version` returned `3.21.0.0`, `/` referenced the GPUI bundle,
+  layout: `/api/Version` returned a Rust 4.x version, `/` referenced the GPUI bundle,
   the JS (162,828 bytes) and WASM (22,083,363 bytes) assets returned HTTP 200,
   and the Rspamd/Harper WASI files were present at `/app`.
 - Mounted a database created and populated by the official .NET 3.21.0 binary

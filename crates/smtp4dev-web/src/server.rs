@@ -139,15 +139,18 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
         locked_settings: locked.clone(),
         is_running: state.is_running.load(Ordering::SeqCst),
         exception: state.exception.read().await.clone(),
-        port: state.smtp_port.load(Ordering::SeqCst) as i32,
+        // Match the reference ServerController: expose the configured ports,
+        // not the ephemeral sockets chosen at runtime when the configured port
+        // is 0. Runtime bound ports remain in the server log.
+        port: opts.port,
         host_name: opts.host_name.clone(),
         allow_remote_connections: opts.allow_remote_connections,
         bind_address: opts.bind_address.clone(),
         number_of_messages_to_keep: opts.number_of_messages_to_keep,
         number_of_sessions_to_keep: opts.number_of_sessions_to_keep,
-        imap_port: state.imap_port.read().await.map(|p| p as i32).or(opts.imap_port),
+        imap_port: opts.imap_port,
         imap_tls_mode: opts.imap_tls_mode.as_str().into(),
-        pop3_port: state.pop3_port.read().await.map(|p| p as i32).or(opts.pop3_port),
+        pop3_port: opts.pop3_port,
         pop3_tls_mode: opts.pop3_tls_mode.as_str().into(),
         pop3_secure_connection_required: opts.pop3_secure_connection_required,
         disable_message_sanitisation: opts.disable_message_sanitisation,
@@ -218,14 +221,16 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     let old_settings = state.settings.read().await.clone();
     let mut server = old_settings.server.clone();
     // Full-object update: fields omitted in JSON deserialize to Rust defaults; value reconciliation.
-    server.port = update.port;
+    // DTOs report configured ports (including 0 for auto-assigned); keep the
+    // configured value for locked ports so saves cannot override CLI/env pins.
+    server.port = if locked.contains_key("port") { old_settings.server.port } else { update.port };
     server.allow_remote_connections = update.allow_remote_connections;
     server.bind_address = update.bind_address.clone();
     server.number_of_messages_to_keep = update.number_of_messages_to_keep;
     server.number_of_sessions_to_keep = update.number_of_sessions_to_keep;
-    server.imap_port = update.imap_port;
+    server.imap_port = if locked.contains_key("imapPort") { old_settings.server.imap_port } else { update.imap_port };
     server.imap_tls_mode = TlsMode::parse(&update.imap_tls_mode).map_err(|e| (400, e.to_string()))?;
-    server.pop3_port = update.pop3_port;
+    server.pop3_port = if locked.contains_key("pop3Port") { old_settings.server.pop3_port } else { update.pop3_port };
     server.pop3_tls_mode = TlsMode::parse(&update.pop3_tls_mode).map_err(|e| (400, e.to_string()))?;
     server.pop3_secure_connection_required = update.pop3_secure_connection_required;
     server.disable_message_sanitisation = update.disable_message_sanitisation;
@@ -280,8 +285,11 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     new_settings.server = server;
     new_settings.relay = relay;
     new_settings.desktop = desktop;
-    // Persist to the user's appsettings.json and reload raw view.
-    if let Err(e) = config::persist_settings(&old_settings, &update) {
+    // Persist only editable values (excluding CLI/environment-locked overrides)
+    // to the user's appsettings.json. Runtime settings remain the merged view
+    // (old runtime values + this update), so CLI/environment overrides stay in
+    // effect until restart without being written into the persisted file.
+    if let Err(e) = config::persist_settings(&old_settings, &update, &locked) {
         return Err((500, format!("Failed saving settings: {e}")));
     }
     if let Some(settings_path) = new_settings
@@ -290,15 +298,10 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
         .or_else(|| config::get_editable_settings_path(new_settings.no_user_settings))
     {
         if let Ok(text) = std::fs::read_to_string(settings_path) {
-            if let Ok(raw) = config::parse_jsonc(&text) { new_settings.raw = raw; }
+            if let Ok(raw) = config::parse_jsonc(&text) {
+                new_settings.base_raw = raw;
+            }
         }
-    }
-    // Rebuild runtime options from the persisted raw settings while retaining data paths.
-    if let Ok(rebuilt) = config::reload_settings_from_raw(&new_settings) {
-        new_settings.server = rebuilt.server;
-        new_settings.relay = rebuilt.relay;
-        new_settings.desktop = rebuilt.desktop;
-        new_settings.client = rebuilt.client;
     }
     let should_run = update.is_running;
     {

@@ -85,7 +85,7 @@ def main():
         sserver.pop(k, None)
     for k in ("port", "imapPort", "pop3Port"):
         rserver.pop(k, None); sserver.pop(k, None)
-    check("/api/Server identical apart from bound ports and Rust-only extensions", rserver == sserver,
+    check("/api/Server identical apart from configured ports and Rust-only extensions", rserver == sserver,
           f"diff keys={[k for k in set(rserver)|set(sserver) if rserver.get(k)!=sserver.get(k)]}")
 
     _, _, rmb = jget(REF, "/api/Mailboxes")
@@ -93,7 +93,14 @@ def main():
     check("Mailboxes identical apart from generated ids", [m["name"] for m in rmb] == [m["name"] for m in smb] and [set(m.keys()) for m in rmb] == [set(m.keys()) for m in smb])
     rf = jget(REF, "/api/Messages/folders?mailboxName=Default")[2]
     sf = jget(RUST, "/api/Messages/folders?mailboxName=Default")[2]
-    check("Mailbox folders identical", rf == sf, f"ref={rf} rust={sf}")
+    # Intentional Rust extension: new mailboxes also get IMAP special-use
+    # folders. The reference defaults (INBOX, Sent) stay first/identical.
+    check("Mailbox default folders include reference INBOX/Sent", rf == ["INBOX", "Sent"] and sf[:2] == rf, f"ref={rf} rust={sf}")
+    check(
+        "Rust adds documented special-use folders",
+        set(sf) == {"INBOX", "Sent", "Archive", "Drafts", "Junk", "Trash"},
+        f"rust={sf}",
+    )
 
     # Wait until both have completed analysis for all messages.
     deadline = time.time() + TIMEOUT
@@ -200,8 +207,11 @@ def main():
     check("Sessions rowCount identical", ra["rowCount"] == rb["rowCount"], f"{ra['rowCount']} vs {rb['rowCount']}")
     if ra["results"] and rb["results"]:
         check("Session keys identical", set(ra["results"][0]) == set(rb["results"][0]), f"{sorted(ra['results'][0])} vs {sorted(rb['results'][0])}")
-        norm = lambda s: {k: v for k, v in s.items() if k not in ("id", "startDate", "endDate")}
-        check("Session values identical apart from ids/dates", [norm(s) for s in ra["results"]] == [norm(s) for s in rb["results"]],
+        # Documented SMTP extensions (PIPELINING/CHUNKING/DSN/ENHANCEDSTATUSCODES)
+        # make the captured SMTP session transcript longer on Rust, so `size`
+        # (log character count) is intentionally not identical.
+        norm = lambda s: {k: v for k, v in s.items() if k not in ("id", "startDate", "endDate", "size")}
+        check("Session values identical apart from ids/dates/size", [norm(s) for s in ra["results"]] == [norm(s) for s in rb["results"]],
               f"{[norm(s) for s in ra['results']][:1]} vs {[norm(s) for s in rb['results']][:1]}")
 
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")

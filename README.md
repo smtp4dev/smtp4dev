@@ -26,7 +26,7 @@ The GitHub release archives for Desktop and Server are self-contained: no .NET r
 - **macOS:** Intel x64 builds target macOS 10.12+ and Apple Silicon ARM64 builds target macOS 11.0+; use a current macOS release. The Desktop edition uses the built-in WKWebView and Metal; no extra webview package is needed.
 
 ### Browser web interface
-The browser/WASM UI requires a **WebGPU-capable browser** (current Microsoft Edge or Google Chrome recommended). The SMTP, IMAP and POP3 servers, REST API and terminal UI (`--tui`) do not require a browser or GPU. A browser without WebGPU cannot start the GPUI web canvas.
+The browser/WASM UI prefers **WebGPU** and automatically falls back to **WebGL2** when WebGPU is unavailable (for example no `navigator.gpu`, no adapter, or WebGPU initialization failure). Use a current browser with WebGL2 enabled (current Microsoft Edge or Google Chrome recommended). The SMTP, IMAP and POP3 servers, REST API and terminal UI (`--tui`) do not require a browser or GPU. A browser without either WebGPU or WebGL2 cannot start the GPUI web canvas.
 
 ### Compatibility downloads and package managers
 - **No runtime (`Rnwood.Smtp4dev-noruntime-<tag>.zip`):** requires the **.NET 10 Runtime** (or .NET 10 SDK) on Windows, Linux or macOS. The archive includes the native smtp4dev binaries for supported platforms, but uses the installed .NET runtime to launch them via `dotnet smtp4dev.dll`.
@@ -139,12 +139,16 @@ smtp4dev supports many advanced features:
 ## Intentional differences from .NET 3.21.0
 
 The Rust implementation fixes several compatibility quirks deliberately. See `tests/parity/README.md` for the full list and coverage; highlights:
-- POP3 `TOP` is implemented (reference advertised it but returned `-ERR Unknown command`), `DELE` is deferred until `QUIT`, `RSET` restores deleted messages, `APOP`/SASL are available, and `Pop3SecureConnectionRequired` is enforced for plain connections.
-- IMAP has TLS (`ImapTlsMode`), live IDLE updates, persistent flags, deferred `\Deleted`/`EXPUNGE`, complete SEARCH criteria, special-use folders, MOVE/UIDPLUS/LITERAL+, AUTHENTICATE mechanisms and NAMESPACE/quota replies.
+- POP3 `TOP` is implemented (reference advertised it but returned `-ERR Unknown command`), `DELE` is deferred until `QUIT`, `RSET` restores deleted messages, `APOP`/SASL are available, `Pop3SecureConnectionRequired` is enforced for plain connections, and `USER`/`PASS` credentials are validated against configured users when authentication is required (fixing GHSA-v26h-mjqm-x6cc; v3 accepted any password after `USER <name>`).
+- IMAP has TLS (`ImapTlsMode`), live IDLE updates, persistent flags, deferred `\Deleted`/`EXPUNGE`, complete SEARCH criteria, special-use folders, MOVE/UIDPLUS/LITERAL+, AUTHENTICATE mechanisms and NAMESPACE/quota replies. Brand-new mailboxes get `INBOX`, `Sent`, `Drafts`, `Trash`, `Junk` and `Archive`, so `/api/Messages/folders` returns those extra folders for new mailboxes; existing/upgraded 3.x mailboxes keep their original folder set.
 - SMTP adds early SIZE checks, PIPELINING/CHUNKING/BDAT/DSN/ENHANCEDSTATUSCODES, SCRAM-SHA-256/SHA-1/ANONYMOUS auth, and VRFY/EXPN/HELP.
 - Invalid `/api/Messages` `sortColumn` returns `400` instead of `500`.
 - `/api/Server` and the Settings UI additionally expose `imapTlsMode`, `maxMessageSize` and the shared TLS certificate/protocol/cipher fields; the TUI preserves a non-default `ImapTlsMode` when saving settings.
+- `/api/Version` reports the Rust 4.x build version instead of pretending to be the 3.21.0 baseline.
+- With `--baseappdatapath` (and without `--nousersettings`), settings saved through the UI/API are persisted to `<baseappdatapath>/appsettings.json`, the file startup reads, so changes survive restart; the reference writes to `%APPDATA%\smtp4dev\appsettings.json` and loses changes in that mode. Saved files are compact non-default overlays like the reference, excluding CLI/environment-only overrides such as `--recreatedb`.
+- The database keeps the reference schema and 26 migrations plus a nullable `Messages.ImapFlags` extension column for persistent IMAP flags (no extra migration row). The RSS `\Seen` flag is reconciled with `IsUnread` when a shared database was last modified by 3.x.
 - Docker files set `DOTNET_RUNNING_IN_CONTAINER=true`; container ports show guidance and lock consistently (including `pop3Port`).
+- `/api/v1/swagger.json` is a hand-authored OpenAPI summary with paths/servers rather than the reference's complete NSwag-generated component schemas; `/api` serves a self-contained offline documentation viewer.
 
 *If you're looking for the older v2 Windows only GUI version. [Grab it here](https://github.com/smtp4dev/smtp4dev/releases/tag/v2.0.10).*
 

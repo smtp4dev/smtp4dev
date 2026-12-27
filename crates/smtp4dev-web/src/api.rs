@@ -743,7 +743,9 @@ pub async fn message_reply(State(state): State<Arc<AppState>>, Path(id): Path<St
 pub async fn sessions_list(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let page = qi32(&q, "page", 1);
     let page_size = qi32(&q, "pageSize", 5);
-    match state.db.sessions(page, page_size) {
+    let sort_column = q.get("sortColumn").map(String::as_str);
+    let sort_descending = qbool(&q, "sortIsDescending", true);
+    match state.db.sessions_sorted(page, page_size, sort_column, sort_descending) {
         Ok((rows, count)) => {
             let results: Vec<SessionSummary> = rows.into_iter().map(|s| SessionSummary {
                 client_address: s.client_address,
@@ -854,10 +856,18 @@ pub async fn client_settings_get(State(state): State<Arc<AppState>>) -> Response
     json_resp(&ClientSettingsDto { page_size: c.page_size, auto_view_new_messages: c.auto_view_new_messages, dark_mode: c.dark_mode })
 }
 
-pub async fn swagger_json() -> Response {
+pub async fn swagger_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let base = { state.settings.read().await.server.base_path.trim_end_matches('/').to_string() };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("localhost");
+    let server_url = format!("http://{host}{base}");
     let doc = json!({
         "openapi": "3.0.0",
         "info": {"title": "smtp4dev", "version": "1.0.0"},
+        "servers": [{"url": server_url}],
         "paths": {
             "/api/Messages": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}, "put": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}, "delete": {"tags": ["Messages"], "responses": {"405": {"description": "Method Not Allowed"}}}},
             "/api/Messages/new": {"get": {"tags": ["Messages"], "responses": {"200": {"description": "Success"}}}},

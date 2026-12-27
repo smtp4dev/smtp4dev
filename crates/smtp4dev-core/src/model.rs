@@ -412,6 +412,10 @@ impl Serialize for MailboxOptions {
     }
 }
 
+fn default_tls_mode() -> String {
+    "None".to_string()
+}
+
 /// ApiModel.Server returned by GET/POST /api/Server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -427,11 +431,14 @@ pub struct ServerDto {
     pub number_of_messages_to_keep: i32,
     pub number_of_sessions_to_keep: i32,
     pub imap_port: Option<i32>,
+    #[serde(default = "default_tls_mode")]
     pub imap_tls_mode: String,
     pub pop3_port: Option<i32>,
+    #[serde(default = "default_tls_mode")]
     pub pop3_tls_mode: String,
     pub pop3_secure_connection_required: bool,
     pub disable_message_sanitisation: bool,
+    #[serde(default = "default_tls_mode")]
     pub tls_mode: String,
     pub tls_certificate_store_thumbprint: Option<String>,
     pub tls_certificate: Option<String>,

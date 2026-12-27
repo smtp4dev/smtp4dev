@@ -333,7 +333,27 @@ impl Database {
         let state: Option<(String, i64)> = conn
             .query_row("SELECT \"Id\", \"LastUid\" FROM \"ImapState\" LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let max_uid: i64 = conn.query_row("SELECT COALESCE(MAX(\"ImapUid\"), 0) FROM \"Messages\"", [], |r| r.get(0)).unwrap_or(0);
+        let mut max_uid: i64 = conn.query_row("SELECT COALESCE(MAX(\"ImapUid\"), 0) FROM \"Messages\"", [], |r| r.get(0)).unwrap_or(0);
+        // Reference Startup.EnsureImapStateInitialized repairs invalid/zero IMAP
+        // UIDs from very old databases so IMAP clients see stable unique UIDs.
+        let invalid_uids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT \"Id\" FROM \"Messages\" WHERE \"ImapUid\" IS NULL OR \"ImapUid\" < 1 ORDER BY \"ReceivedDate\" ASC, \"ImapUid\" ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !invalid_uids.is_empty() {
+            let mut next_uid = max_uid.max(0) + 1;
+            for id in invalid_uids {
+                conn.execute(
+                    "UPDATE \"Messages\" SET \"ImapUid\" = ?2 WHERE \"Id\" = ?1",
+                    params![id, next_uid],
+                )?;
+                next_uid += 1;
+            }
+            max_uid = next_uid - 1;
+        }
         match state {
             None => {
                 conn.execute(
@@ -877,11 +897,43 @@ impl Database {
     }
 
     pub fn sessions(&self, page: i32, page_size: i32) -> Result<(Vec<SessionDb>, i32)> {
+        self.sessions_sorted(page, page_size, None, true)
+    }
+
+    /// Page sessions using an optional sort column so ordering is global across
+    /// pages rather than applied to whichever page happened to be loaded.
+    pub fn sessions_sorted(
+        &self,
+        page: i32,
+        page_size: i32,
+        sort_column: Option<&str>,
+        sort_descending: bool,
+    ) -> Result<(Vec<SessionDb>, i32)> {
         let conn = self.conn.lock();
         let count: i32 = conn.query_row("SELECT COUNT(*) FROM \"Sessions\"", [], |r| r.get(0)).unwrap_or(0);
         let page = page.max(1);
         let size = page_size.max(1);
-        let mut stmt = conn.prepare("SELECT \"Id\",\"Log\",\"NumberOfMessages\",\"ClientAddress\",\"ClientName\",\"EndDate\",\"StartDate\",\"SessionError\",\"SessionErrorType\",\"HasBareLineFeed\" FROM \"Sessions\" ORDER BY \"StartDate\" DESC LIMIT ?1 OFFSET ?2")?;
+        let order = match sort_column {
+            Some("client") => "LOWER(COALESCE(NULLIF(\"ClientAddress\",''), NULLIF(\"ClientName\",''), 'Unknown'))",
+            Some("messages") => "\"NumberOfMessages\"",
+            Some("size") => "LENGTH(COALESCE(\"Log\",''))",
+            Some("ended") => "COALESCE(\"EndDate\",'')",
+            Some("status") => "CASE WHEN \"SessionError\" IS NOT NULL THEN 2 WHEN \"HasBareLineFeed\" <> 0 THEN 1 WHEN \"EndDate\" IS NOT NULL THEN 0 ELSE 3 END",
+            Some("started") => "\"StartDate\"",
+            _ => "\"StartDate\"",
+        };
+        let direction = if sort_descending { "DESC" } else { "ASC" };
+        let order_clause = if sort_column == Some("ended") {
+            // Active sessions have no end date; keep them after ended sessions
+            // in both directions instead of treating NULL as an empty string.
+            format!("CASE WHEN \"EndDate\" IS NULL THEN 1 ELSE 0 END ASC, \"EndDate\" {direction}")
+        } else {
+            format!("{order} {direction}")
+        };
+        let sql = format!(
+            "SELECT \"Id\",\"Log\",\"NumberOfMessages\",\"ClientAddress\",\"ClientName\",\"EndDate\",\"StartDate\",\"SessionError\",\"SessionErrorType\",\"HasBareLineFeed\" FROM \"Sessions\" ORDER BY {order_clause}, \"Id\" ASC LIMIT ?1 OFFSET ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![size, (page - 1) * size], map_session_row)?;
         let mut out = Vec::new();
         for r in rows { out.push(r??); }
@@ -1234,17 +1286,24 @@ pub fn guid_to_db(id: Uuid) -> String {
 }
 
 pub fn parse_db_flags(raw: Option<&str>, is_unread: bool) -> Vec<String> {
-    match raw {
+    let mut out: Vec<String> = match raw {
         Some(text) if !text.trim().is_empty() => {
-            let mut out: Vec<String> = Vec::new();
+            let mut parsed: Vec<String> = Vec::new();
             for flag in text.split(',').map(str::trim).filter(|f| !f.is_empty()) {
-                if !out.iter().any(|x| x.eq_ignore_ascii_case(flag)) { out.push(flag.to_string()); }
+                if !parsed.iter().any(|x| x.eq_ignore_ascii_case(flag)) { parsed.push(flag.to_string()); }
             }
-            out
+            parsed
         }
-        Some(_) => Vec::new(),
-        None => if is_unread { Vec::new() } else { vec!["Seen".into()] },
+        _ => Vec::new(),
+    };
+    // Keep \Seen consistent with IsUnread even if the other implementation
+    // (which only writes IsUnread) modified a shared database in between.
+    if is_unread {
+        out.retain(|flag| !flag.eq_ignore_ascii_case("Seen"));
+    } else if !out.iter().any(|flag| flag.eq_ignore_ascii_case("Seen")) {
+        out.push("Seen".into());
     }
+    out
 }
 
 pub fn flags_to_db(flags: &[String], is_unread: bool) -> String {

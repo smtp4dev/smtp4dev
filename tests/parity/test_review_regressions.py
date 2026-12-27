@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Regression checks for adversarial review findings (no reference binary needed).
+
+Covers route/API compatibility, WebAuthenticationRequired protection of static
+assets, Basic scheme case-insensitivity, IPv4/IPv6 localhost listeners, v3-shaped
+/api/Server POSTs, configured-port DTO semantics, minimal settings overlay,
+--baseappdatapath/--nousersettings/default APPDATA persistence, restart
+persistence without --recreatedb, and lowercase attachment URLs.
+"""
+import base64
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RUST_EXE = Path(os.environ.get("RUST_EXE", str(Path(tempfile.gettempdir()) / "smtp4dev-target" / "debug" / "smtp4dev.exe")))
+RUST_CWD = Path(os.environ.get("RUST_CWD", str(ROOT)))
+failures = []
+_ENV_PREFIXES = ("ServerOptions", "RelayOptions", "DesktopOptions", "ClientOptions", "Kestrel")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+opener_no_redirect = urllib.request.build_opener(NoRedirect)
+
+
+def check(name, ok, detail=""):
+    print(("PASS " if ok else "FAIL ") + name + (f" :: {detail}" if detail and not ok else ""), flush=True)
+    if not ok:
+        failures.append(name)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def clean_env(appdata):
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith(_ENV_PREFIXES):
+            env.pop(key, None)
+    env["APPDATA"] = str(appdata)
+    return env
+
+
+def request(base, path, method="GET", data=None, headers=None, follow=True):
+    req = urllib.request.Request(base + path, method=method, data=data, headers=headers or {})
+    try:
+        if follow:
+            with urllib.request.urlopen(req, timeout=15) as response:
+                return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
+        with opener_no_redirect.open(req, timeout=15) as response:
+            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
+
+
+def wait_ready(base, proc, log_path, path="/api/Version", headers=None, timeout=180):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited ({proc.returncode}): {Path(log_path).read_text(errors='replace')[-2500:]}")
+        try:
+            if request(base, path, headers=headers)[0] == 200:
+                return
+        except Exception:
+            pass
+        time.sleep(0.25)
+    raise TimeoutError(f"server not ready: {Path(log_path).read_text(errors='replace')[-2500:]}")
+
+
+def start_server(exe_cwd, data_dir, extra_args, env, log_path, path="/api/Version", headers=None):
+    web_port = free_port()
+    log = log_path.open("wb")
+    args = [
+        str(RUST_EXE), f"--urls=http://127.0.0.1:{web_port}", "--smtpport=0",
+        "--imapport=0", "--pop3port=0",
+    ] + extra_args
+    proc = subprocess.Popen(args, cwd=str(exe_cwd), stdout=log, stderr=subprocess.STDOUT, env=env)
+    base = f"http://127.0.0.1:{web_port}"
+    try:
+        wait_ready(base, proc, log_path, path=path, headers=headers)
+    except Exception:
+        stop(proc, log)
+        raise
+    return proc, log, base, web_port
+
+
+def stop(proc, log):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=8)
+    log.close()
+
+
+def post_server(base, dto):
+    return request(base, "/api/Server", method="POST", data=json.dumps(dto).encode(), headers={"Content-Type": "application/json"})
+
+
+def strip_rust_extensions(dto):
+    out = dict(dto)
+    for key in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate",
+                "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites"):
+        out.pop(key, None)
+    return out
+
+
+EML = (
+    b"From: Sender <sender@example.test>\r\n"
+    b"To: Recipient <recipient@example.test>\r\n"
+    b"Subject: Review regression lowercase URL\r\n"
+    b"MIME-Version: 1.0\r\n"
+    b"Content-Type: multipart/mixed; boundary=\"review-boundary\"\r\n"
+    b"\r\n"
+    b"--review-boundary\r\n"
+    b"Content-Type: text/plain; charset=utf-8\r\n"
+    b"\r\n"
+    b"Regression body.\r\n"
+    b"--review-boundary\r\n"
+    b"Content-Type: application/octet-stream; name=\"payload.bin\"\r\n"
+    b"Content-Disposition: attachment; filename=\"payload.bin\"\r\n"
+    b"Content-Transfer-Encoding: base64\r\n"
+    b"\r\n"
+    b"AAECAwQ=\r\n"
+    b"--review-boundary--\r\n"
+)
+
+
+def find_attachment(parts):
+    for part in parts:
+        if part.get("attachments"):
+            return part["attachments"][0]
+        nested = find_attachment(part.get("childParts") or [])
+        if nested:
+            return nested
+    return None
+
+
+def test_api_contract_and_persistence(sqlite_free=True):
+    with tempfile.TemporaryDirectory(prefix="smtp4dev-review-contract-") as temp_name:
+        temp = Path(temp_name)
+        data = temp / "data"
+        data.mkdir()
+        env = clean_env(temp / "appdata")
+        (temp / "appdata").mkdir()
+        log_path = temp / "rust.log"
+        proc, log, base, _ = start_server(
+            RUST_CWD, data,
+            ["--baseappdatapath", str(data), "--recreatedb"],
+            env, log_path,
+        )
+        try:
+            for path in ("/api/messages", "/api/server", "/api/version", "/api/Version/", "/api/Server/", "/api/Messages/"):
+                check(f"case-insensitive/trailing-slash route {path}", request(base, path)[0] == 200)
+            st, _, body = request(base, "/api/Server")
+            server = json.loads(body)
+            check("configured port 0 is returned (not ephemeral bound port)", (server.get("port"), server.get("imapPort"), server.get("pop3Port")) == (0, 0, 0), repr((server.get("port"), server.get("imapPort"), server.get("pop3Port"))))
+            check("missing extension TLS fields default to None in GET DTO", server.get("imapTlsMode") == "None", repr(server.get("imapTlsMode")))
+
+            st, _, body = request(base, "/api/Messages", method="PUT", data=EML, headers={"Content-Type": "message/rfc822"})
+            check("EML import succeeds", st == 200, f"status={st} body={body[:200]!r}")
+            message_id = json.loads(body)
+            st, _, detail_body = request(base, f"/api/messages/{message_id}")
+            check("lowercase message detail URL resolves", st == 200)
+            detail = json.loads(detail_body)
+            attachment = find_attachment(detail.get("parts", []))
+            check("message DTO exposes v3-shaped lowercase attachment URL", attachment is not None and attachment.get("url", "").startswith("api/messages/"), repr(attachment))
+            if attachment:
+                st, _, payload = request(base, "/" + attachment["url"])
+                check("lowercase attachment URL resolves with exact bytes", st == 200 and payload == b"\x00\x01\x02\x03\x04", f"status={st} bytes={payload!r}")
+
+            v3_dto = strip_rust_extensions(server)
+            v3_dto["hostName"] = "review-contract-host"
+            st, _, body = post_server(base, v3_dto)
+            check("v3-shaped POST /api/Server without imapTlsMode succeeds", st == 200, f"status={st} body={body[:300]!r}")
+            st, _, body = request(base, "/api/Server")
+            check("updated host name is active", json.loads(body).get("hostName") == "review-contract-host")
+
+            settings_path = data / "appsettings.json"
+            overlay = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.is_file() else {}
+            server_section = overlay.get("ServerOptions", {})
+            check("saved overlay contains the edited host", server_section.get("HostName") == "review-contract-host", repr(overlay))
+            check("saved overlay is not a full defaults dump", "Serilog" not in overlay and "ClientOptions" not in overlay and "RelayOptions" not in overlay, repr(overlay.keys()))
+            check("CLI --recreatedb is not persisted into appsettings.json", "RecreateDb" not in server_section, repr(server_section))
+        finally:
+            stop(proc, log)
+
+        # Restart without --recreatedb: DB must survive and settings must reload.
+        proc2, log2, base2, _ = start_server(RUST_CWD, data, ["--baseappdatapath", str(data)], env, temp / "rust2.log")
+        try:
+            st, _, body = request(base2, "/api/Messages?page=1&pageSize=10&mailboxName=Default&folderName=INBOX")
+            check("database survives restart after settings save (no persisted RecreateDb)", st == 200 and json.loads(body).get("rowCount") == 1, body[:200])
+            st, _, body = request(base2, "/api/Server")
+            check("edited host persists across restart", json.loads(body).get("hostName") == "review-contract-host")
+        finally:
+            stop(proc2, log2)
+
+
+def test_settings_paths():
+    # --nousersettings keeps the reference behaviour of writing the default APPDATA path.
+    with tempfile.TemporaryDirectory(prefix="smtp4dev-review-nouser-") as temp_name:
+        temp = Path(temp_name)
+        data = temp / "data"; data.mkdir()
+        appdata = temp / "appdata"; appdata.mkdir()
+        env = clean_env(appdata)
+        proc, log, base, _ = start_server(
+            RUST_CWD, data,
+            ["--baseappdatapath", str(data), "--nousersettings"], env, temp / "rust.log",
+        )
+        try:
+            server = json.loads(request(base, "/api/Server")[2])
+            server["hostName"] = "nousersettings-host"
+            check("--nousersettings save succeeds", post_server(base, server)[0] == 200)
+            check("--nousersettings does not write --baseappdatapath appsettings", not (data / "appsettings.json").exists())
+            default_file = appdata / "smtp4dev" / "appsettings.json"
+            saved = json.loads(default_file.read_text(encoding="utf-8")) if default_file.is_file() else {}
+            check("--nousersettings persists to default APPDATA settings path", saved.get("ServerOptions", {}).get("HostName") == "nousersettings-host", str(default_file))
+        finally:
+            stop(proc, log)
+
+    # Default data/settings path without --baseappdatapath.
+    with tempfile.TemporaryDirectory(prefix="smtp4dev-review-default-path-") as temp_name:
+        temp = Path(temp_name)
+        appdata = temp / "appdata"; appdata.mkdir()
+        env = clean_env(appdata)
+        proc, log, base, _ = start_server(
+            RUST_CWD, temp, ["--recreatedb"], env, temp / "rust.log", path="/api/Version",
+        )
+        try:
+            server = json.loads(request(base, "/api/Server")[2])
+            server["hostName"] = "default-path-host"
+            check("default path save succeeds", post_server(base, server)[0] == 200)
+            default_file = appdata / "smtp4dev" / "appsettings.json"
+            saved = json.loads(default_file.read_text(encoding="utf-8")) if default_file.is_file() else {}
+            check("default APPDATA appsettings.json path persists", saved.get("ServerOptions", {}).get("HostName") == "default-path-host", str(default_file))
+        finally:
+            stop(proc, log)
+
+
+def test_auth_basepath_and_ipv6():
+    with tempfile.TemporaryDirectory(prefix="smtp4dev-review-auth-") as temp_name:
+        temp = Path(temp_name)
+        data = temp / "data"; data.mkdir()
+        appdata = temp / "appdata"; appdata.mkdir()
+        env = clean_env(appdata)
+        web_port = free_port()
+        log_path = temp / "rust.log"
+        log = log_path.open("wb")
+        args = [
+            str(RUST_EXE), "--baseappdatapath", str(data),
+            f"--urls=http://localhost:{web_port}", "--basepath=/smtp4dev",
+            "--smtpport=0", "--imapport=0", "--pop3port=0",
+            "--webauthenticationrequired", "--user=alice=secret",
+        ]
+        proc = subprocess.Popen(args, cwd=str(RUST_CWD), stdout=log, stderr=subprocess.STDOUT, env=env)
+        base = f"http://127.0.0.1:{web_port}"
+        try:
+            wait_ready(base, proc, log_path, path="/smtp4dev/api/v1/swagger.json")
+            st, headers, body = request(base, "/smtp4dev/")
+            check("unauthenticated base UI root is protected", st == 401, f"status={st}")
+            check("protected 401 has empty body and reference realm header",
+                  body == b"" and "charset=\"UTF-8\"" in headers.get("www-authenticate", "") and "content-type" not in headers,
+                  f"headers={headers} body={body[:80]!r}")
+            for path in ("/smtp4dev/index.html", "/smtp4dev/favicon.ico", "/smtp4dev/assets/gpui-web/smtp4dev_gpui_web.js"):
+                check(f"unauthenticated static asset {path} is protected", request(base, path)[0] == 401)
+
+            check("swagger OpenAPI stays public", request(base, "/smtp4dev/api/v1/swagger.json")[0] == 200)
+            check("swagger route is case-insensitive", request(base, "/smtp4dev/API/V1/Swagger.JSON")[0] == 200)
+            st, headers, _ = request(base, "/smtp4dev/api", follow=False)
+            check("BasePath /api redirects to BasePath Swagger UI", st == 302 and headers.get("location") == "/smtp4dev/api/index.html", f"status={st} loc={headers.get('location')!r}")
+            st, headers, _ = request(base, "/smtp4dev/api/", follow=False)
+            check("BasePath /api/ redirects to BasePath Swagger UI", st == 302 and headers.get("location") == "/smtp4dev/api/index.html", f"status={st} loc={headers.get('location')!r}")
+            st, _, ui_body = request(base, "/smtp4dev/api/index.html")
+            check("Swagger UI is self-contained offline HTML", st == 200 and b"unpkg.com" not in ui_body and b"OpenAPI document" in ui_body, ui_body[:120].decode("utf-8", "replace"))
+
+            token = base64.b64encode(b"alice:secret").decode()
+            uppercase_scheme = {"Authorization": "BASIC " + token}
+            lowercase_scheme = {"Authorization": "basic " + token}
+            check("uppercase BASIC auth scheme is accepted", request(base, "/smtp4dev/API/Version", headers=uppercase_scheme)[0] == 200)
+            check("authenticated UI root and asset load", request(base, "/smtp4dev/", headers=lowercase_scheme)[0] == 200 and request(base, "/smtp4dev/assets/gpui-web/smtp4dev_gpui_web.js", headers=lowercase_scheme)[0] == 200)
+            check("API paths remain case-insensitive under BasePath", request(base, "/smtp4dev/api/messages", headers=lowercase_scheme)[0] == 200)
+
+            if socket.has_ipv6:
+                try:
+                    socket.getaddrinfo("::1", web_port, socket.AF_INET6, socket.SOCK_STREAM)
+                    with socket.create_connection(("::1", web_port), timeout=3) as raw:
+                        raw.sendall(
+                            ("GET /smtp4dev/api/Version HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic " + token + "\r\nConnection: close\r\n\r\n").encode()
+                        )
+                        response = raw.recv(128)
+                    check("localhost listener also accepts IPv6 ::1", response.startswith(b"HTTP/1.1 200"), repr(response[:80]))
+                except OSError as error:
+                    check("localhost listener also accepts IPv6 ::1", False, str(error))
+            else:
+                print("SKIP IPv6 loopback check (socket.has_ipv6 is false)", flush=True)
+        finally:
+            stop(proc, log)
+
+
+def main():
+    if not RUST_EXE.is_file():
+        raise SystemExit(f"Rust server binary not found: {RUST_EXE}")
+    server_crates = [ROOT / "crates" / name for name in ("smtp4dev-cli", "smtp4dev-web", "smtp4dev-core")]
+    newest_source = max(path.stat().st_mtime for crate in server_crates for path in crate.rglob("*.rs"))
+    check(
+        "Rust server binary is not stale relative to Rust sources",
+        RUST_EXE.stat().st_mtime + 1 >= newest_source,
+        f"exe={RUST_EXE} mtime={RUST_EXE.stat().st_mtime} newest_source={newest_source}",
+    )
+    test_api_contract_and_persistence()
+    test_settings_paths()
+    test_auth_basepath_and_ipv6()
+    print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -48,6 +48,7 @@ pub(crate) struct AppRoute {
     pub folder: Option<String>,
     pub message_id: Option<String>,
     pub session_id: Option<String>,
+    pub sessions_page: Option<i32>,
     pub level: Option<String>,
     pub source: Option<String>,
     pub search: Option<String>,
@@ -63,6 +64,24 @@ fn percent_encode_route(value: &str) -> String {
         }
     }
     out
+}
+
+fn route_path_segment(value: &str) -> String {
+    encode(value)
+}
+
+fn sanitize_route_id(value: String) -> Option<String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.chars().any(|c| c.is_control())
+    {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 fn percent_decode_route(value: &str) -> String {
@@ -94,7 +113,13 @@ pub(crate) fn parse_app_route(hash: &str) -> AppRoute {
         "sessions" => {
             route.nav = "sessions".into();
             if segments.get(1) == Some(&"session") {
-                route.session_id = segments.get(2).map(|s| percent_decode_route(s));
+                route.session_id = segments.get(2).map(|s| percent_decode_route(s)).and_then(sanitize_route_id);
+            }
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                if key == "page" {
+                    route.sessions_page = percent_decode_route(value).parse::<i32>().ok().filter(|page| *page > 0);
+                }
             }
         }
         "serverlog" => {
@@ -128,7 +153,7 @@ pub(crate) fn parse_app_route(hash: &str) -> AppRoute {
                         idx += 2;
                     }
                     "message" if idx + 1 < segments.len() => {
-                        route.message_id = Some(percent_decode_route(segments[idx + 1]));
+                        route.message_id = sanitize_route_id(percent_decode_route(segments[idx + 1]));
                         idx += 2;
                     }
                     _ => idx += 1,
@@ -167,12 +192,6 @@ fn install_browser_route_listener(tx: UnboundedSender<Msg>) {
             send(&tx_hash);
         });
         let _ = window.add_event_listener_with_callback("hashchange", callback.as_ref().unchecked_ref());
-        callback.forget();
-        let tx_pop = tx;
-        let callback = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            send(&tx_pop);
-        });
-        let _ = window.add_event_listener_with_callback("popstate", callback.as_ref().unchecked_ref());
         callback.forget();
     }
 }
@@ -397,6 +416,7 @@ pub struct DesktopApp {
     pub pending_log_route: Option<(String, String, String)>,
     pub browser_route: Option<String>,
     pub browser_route_suppress: bool,
+    pub handled_route_hash: Option<String>,
     pub settings_field_errors: HashMap<String, String>,
     pub compose_from_choices: Vec<String>,
     pub pending_toast: Option<(bool, String, String)>,
@@ -664,6 +684,7 @@ impl DesktopApp {
             pending_log_route: initial_log_filters,
             browser_route: None,
             browser_route_suppress: false,
+            handled_route_hash: None,
             settings_field_errors: HashMap::new(),
             compose_from_choices: Vec::new(),
             pending_toast: None,
@@ -1075,7 +1096,7 @@ impl DesktopApp {
                     });
                 }
                 "serverlogreceived" => {
-                    if self.nav == "log" && !self.logs_loading { self.refresh_logs(cx); }
+                    if self.nav == "log" { self.refresh_logs(cx); }
                 }
                 _ => {}
             },
@@ -1089,7 +1110,7 @@ impl DesktopApp {
                         if !self.sessions_loading { self.refresh_sessions(cx); }
                     }
                     "log" => {
-                        if !self.logs_loading { self.refresh_logs(cx); }
+                        self.refresh_logs(cx);
                     }
                     _ => {}
                 }
@@ -1145,6 +1166,7 @@ impl DesktopApp {
                     }
                     Err(e) => {
                         self.settings_error = Some(e);
+                        self.settings_dirty = true;
                         self.settings_scroll.set_offset(gpui_fluent_ui::point(px(0.), px(0.)));
                     }
                 }
@@ -1162,6 +1184,11 @@ impl DesktopApp {
                 self.pending_toast = Some((ok, title, body));
             }
             Msg::RouteChanged(hash) => {
+                let normalized = hash.trim_start_matches('#').to_string();
+                if self.handled_route_hash.as_deref() == Some(normalized.as_str()) {
+                    return;
+                }
+                self.handled_route_hash = Some(normalized.clone());
                 let route = parse_app_route(&hash);
                 self.browser_route_suppress = true;
                 self.apply_app_route(route, cx);
@@ -1719,7 +1746,7 @@ impl DesktopApp {
         self.detail_scroll = ScrollHandle::new();
         let api = self.api.clone();
         let tx = self.tx.clone();
-        let id_for_task = id.clone();
+        let id_for_task = route_path_segment(&id);
         spawn(tx, async move {
             let result: Result<Box<DetailBundle>, String> = async {
                 let detail: MessageDetail = api.get_json(&format!("/api/Messages/{}", id_for_task)).await?;
@@ -1779,8 +1806,9 @@ impl DesktopApp {
     fn fetch_analysis(&mut self, id: String) {
         let api = self.api.clone();
         let tx = self.tx.clone();
+        let encoded_id = route_path_segment(&id);
         spawn(tx, async move {
-            let result = api.get_json::<AnalysisDetails>(&format!("/api/Messages/{}/analysis", id)).await.map_err(|e| e.to_string());
+            let result = api.get_json::<AnalysisDetails>(&format!("/api/Messages/{}/analysis", encoded_id)).await.map_err(|e| e.to_string());
             Msg::Analysis { id, result }
         });
     }
@@ -1818,8 +1846,9 @@ impl DesktopApp {
         let api = self.api.clone();
         let tx = self.tx.clone();
         let tx2 = tx.clone();
+        let encoded_id = route_path_segment(&id);
         spawn(tx, async move {
-            let res = api.delete(&format!("/api/Messages/{}", id)).await;
+            let res = api.delete(&format!("/api/Messages/{}", encoded_id)).await;
             let _ = tx2.send(Msg::ActionDone {
                 ok: res.is_ok(),
                 title: if res.is_ok() { "Message deleted".into() } else { "Delete failed".into() },
@@ -1836,7 +1865,7 @@ impl DesktopApp {
         let Some(detail) = self.detail.clone() else { return };
         let api = self.api.clone();
         let tx = self.tx.clone();
-        let id = detail.id.clone();
+        let id = route_path_segment(&detail.id);
         // There is no unread endpoint; Delete/Unread is not supported by the API, markRead is idempotent.
         spawn(tx, async move {
             let res = api.post_empty(&format!("/api/Messages/{}/markRead", id)).await;
@@ -1883,25 +1912,23 @@ impl DesktopApp {
             to = recipients.join(", ");
             cc = detail.cc.join(", ");
         }
-        let mut from_choices: Vec<String> = detail.delivered_to.iter().filter(|s| !s.trim().is_empty()).cloned().collect();
-        if from_choices.is_empty() && !detail.from.clone().unwrap_or_default().trim().is_empty() {
-            from_choices.push(detail.from.clone().unwrap_or_default());
-        }
-        from_choices.dedup();
+        let from_choices = reply_from_choices(&detail.delivered_to, detail.from.as_deref());
         let reply_from = from_choices.first().cloned().unwrap_or_default();
         let subject = detail.subject.clone().unwrap_or_default();
         let subject = if subject.to_ascii_lowercase().starts_with("re:") { subject } else { format!("Re: {subject}") };
         let quoted_body = if !self.html_body.is_empty() {
-            self.html_body.clone()
+            // Sanitise quoted HTML before it is placed into the rich editor
+            // (innerHTML can execute inline event handlers immediately).
+            rich_editor::sanitize_compose_html(&self.html_body)
         } else {
             html_escape_text(&self.plain_body).replace("\r\n", "\n").replace('\n', "<br/>")
         };
-        let body = format!(
+        let body = rich_editor::sanitize_compose_html(&format!(
             "<br/><br/>On {} {} wrote:<br/><br/><blockquote type=\"cite\">{}</blockquote>",
             short_date(&detail.received_date),
             html_escape_text(&from_label),
             quoted_body
-        );
+        ));
         self.compose_is_reply = true;
         self.compose_reply_id = Some(detail.id.clone());
         self.compose_sending = false;
@@ -1941,7 +1968,7 @@ impl DesktopApp {
             return;
         }
         let endpoint = match (&self.compose_reply_id, self.compose_is_reply) {
-            (Some(id), true) => format!("/api/Messages/{}/reply", id),
+            (Some(id), true) => format!("/api/Messages/{}/reply", route_path_segment(id)),
             _ => "/api/Messages/send".to_string(),
         };
         let url = format!(
@@ -2071,8 +2098,8 @@ impl DesktopApp {
 
     fn download_selected_message(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected_message.clone() else { return };
-        let url = format!("{}/api/Messages/{}/download", self.api.base_url(), id);
-        cx.open_url(&url);
+        let url = format!("{}/api/Messages/{}/download", self.api.base_url(), route_path_segment(&id));
+        self.download_url(url, None, cx);
     }
 
     pub(crate) fn open_attachment(&mut self, url: String, file_name: Option<String>, cx: &mut Context<Self>) {
@@ -2088,18 +2115,21 @@ impl DesktopApp {
         // matching the case-insensitive reference server. Normalise the path
         // for the Rust router, which matches route segments case-sensitively.
         let full = full.replace("/api/messages/", "/api/Messages/");
+        self.download_url(full, file_name, cx);
+    }
+
+    fn download_url(&mut self, full: String, file_name: Option<String>, cx: &mut Context<Self>) {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = cx;
             use wasm_bindgen::JsCast as _;
             let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
             let Ok(element) = document.create_element("a") else { return };
             let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() else { return };
             anchor.set_href(&full);
-            let download_name = file_name
-                .as_deref()
-                .map(safe_attachment_filename)
-                .unwrap_or_default();
-            anchor.set_download(&download_name);
+            if let Some(name) = file_name.as_deref().map(safe_attachment_filename) {
+                anchor.set_download(&name);
+            }
             anchor.set_attribute("style", "position:fixed;left:-100px;top:-100px;width:1px;height:1px;opacity:0;pointer-events:none;").ok();
             let Some(body) = document.body() else { return };
             if body.append_child(&anchor).is_err() { return; }
@@ -2111,55 +2141,9 @@ impl DesktopApp {
             let _ = cx;
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                use std::io::Read as _;
-                let result: Result<String, String> = (|| {
-                    let response = ureq::get(&full)
-                        .call()
-                        .map_err(|e| format!("Could not download attachment: {e}"))?;
-                    let header_name = response
-                        .header("Content-Disposition")
-                        .and_then(|value| {
-                            value.split(';').find_map(|part| {
-                                let part = part.trim();
-                                let rest = part.strip_prefix("filename=")?;
-                                Some(rest.trim_matches('"').to_string())
-                            })
-                        });
-                    let mut name = file_name
-                        .clone()
-                        .or(header_name)
-                        .filter(|value| !value.trim().is_empty())
-                        .unwrap_or_else(|| "attachment".into());
-                    name = safe_attachment_filename(&name);
-                    let mut bytes = Vec::new();
-                    response
-                        .into_reader()
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| format!("Could not read attachment: {e}"))?;
-                    let dir = default_download_dir();
-                    std::fs::create_dir_all(&dir)
-                        .map_err(|e| format!("Could not create download folder {}: {e}", dir.display()))?;
-                    let mut path = dir.join(&name);
-                    if path.exists() {
-                        let stem = std::path::Path::new(&name)
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "attachment".into());
-                        let ext = std::path::Path::new(&name)
-                            .extension()
-                            .map(|s| format!(".{}", s.to_string_lossy()))
-                            .unwrap_or_default();
-                        for i in 1..10_000 {
-                            path = dir.join(format!("{stem} ({i}){ext}"));
-                            if !path.exists() { break; }
-                        }
-                    }
-                    std::fs::write(&path, &bytes)
-                        .map_err(|e| format!("Could not save attachment: {e}"))?;
-                    Ok(path.display().to_string())
-                })();
+                let result = download_to_downloads_dir(&full, file_name);
                 let _ = tx.send(match result {
-                    Ok(path) => Msg::ActionDone { ok: true, title: "Attachment downloaded".into(), body: path },
+                    Ok(path) => Msg::ActionDone { ok: true, title: "Download complete".into(), body: path },
                     Err(error) => Msg::ActionDone { ok: false, title: "Download failed".into(), body: error },
                 });
             });
@@ -2443,6 +2427,7 @@ impl DesktopApp {
     fn send_relay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.relay_sending { return; }
         let Some(id) = self.relay_message_id.clone() else { return };
+        let encoded_id = route_path_segment(&id);
         let to = self.relay_to.read(cx).value().to_string();
         let targets: Vec<String> = to.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let api = self.api.clone();
@@ -2452,7 +2437,7 @@ impl DesktopApp {
         let seq = self.relay_request_seq;
         self.relay_error = None;
         spawn(tx, async move {
-            let res = api.post_json(&format!("/api/Messages/{}/relay", id), &json!({ "overrideRecipientAddresses": targets })).await;
+            let res = api.post_json(&format!("/api/Messages/{}/relay", encoded_id), &json!({ "overrideRecipientAddresses": targets })).await;
             Msg::RelayResult {
                 seq,
                 ok: res.is_ok(),
@@ -2532,10 +2517,16 @@ impl DesktopApp {
 
     pub(crate) fn route_from_state(&self) -> String {
         match self.nav.as_ref() {
-            "sessions" => match self.selected_session.as_deref() {
-                Some(id) if !id.is_empty() => format!("/sessions/session/{}", percent_encode_route(id)),
-                _ => "/sessions".into(),
-            },
+            "sessions" => {
+                let mut route = match self.selected_session.as_deref() {
+                    Some(id) if !id.is_empty() => format!("/sessions/session/{}", percent_encode_route(id)),
+                    _ => "/sessions".into(),
+                };
+                if self.sessions_page > 1 {
+                    route.push_str(&format!("?page={}", self.sessions_page));
+                }
+                route
+            }
             "log" => {
                 let mut query: Vec<String> = Vec::new();
                 if !self.log_level.is_empty() {
@@ -2579,12 +2570,18 @@ impl DesktopApp {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn sync_browser_route(&mut self) {
         let route = self.route_from_state();
-        let replace = self.browser_route.is_none() || self.browser_route_suppress;
+        let same_log = self
+            .browser_route
+            .as_deref()
+            .is_some_and(|old| old.starts_with("/serverlog") && route.starts_with("/serverlog"));
+        let replace = self.browser_route.is_none() || self.browser_route_suppress || same_log;
         self.browser_route_suppress = false;
         if self.browser_route.as_deref() == Some(route.as_str()) {
+            self.handled_route_hash = Some(route);
             return;
         }
         self.browser_route = Some(route.clone());
+        self.handled_route_hash = Some(route.clone());
         if let Some(window) = web_sys::window() {
             if let Ok(history) = window.history() {
                 let url = format!("#{route}");
@@ -2602,14 +2599,26 @@ impl DesktopApp {
     pub(crate) fn sync_browser_route(&mut self) {}
 
     pub(crate) fn apply_app_route(&mut self, route: AppRoute, cx: &mut Context<Self>) {
-        let AppRoute { nav, mailbox, folder, message_id, session_id, level, source, search, settings_tab } = route;
+        let AppRoute { nav, mailbox, folder, message_id, session_id, sessions_page, level, source, search, settings_tab } = route;
         match nav.as_str() {
             "sessions" => {
                 let nav_changed = self.nav.as_ref() != "sessions";
                 self.nav = "sessions".into();
-                if nav_changed {
-                    self.sessions_page = 1;
-                }
+                let page_changed = match sessions_page {
+                    Some(page) if page > 0 => {
+                        let changed = self.sessions_page != page;
+                        self.sessions_page = page;
+                        changed
+                    }
+                    _ => {
+                        if nav_changed {
+                            self.sessions_page = 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
                 if let Some(id) = session_id.filter(|id| !id.is_empty()) {
                     if self.selected_session.as_deref() != Some(id.as_str()) {
                         self.open_session(id);
@@ -2619,7 +2628,7 @@ impl DesktopApp {
                     self.session_detail = None;
                     self.session_log.clear();
                 }
-                if nav_changed || self.sessions.results.is_empty() {
+                if nav_changed || page_changed || self.sessions.results.is_empty() {
                     self.refresh_sessions(cx);
                 }
             }
@@ -2633,14 +2642,18 @@ impl DesktopApp {
             }
             "settings" => {
                 self.nav = "settings".into();
-                if let Some(tab) = settings_tab {
-                    if matches!(tab.as_str(), "general" | "smtp" | "imap" | "pop3" | "relay" | "users" | "mailboxes" | "user" | "desktop") {
-                        self.settings_tab = tab.into();
-                    }
+                let requested = settings_tab
+                    .filter(|tab| matches!(tab.as_str(), "general" | "smtp" | "imap" | "pop3" | "relay" | "users" | "mailboxes" | "user" | "desktop"))
+                    .unwrap_or_else(|| "general".into());
+                self.settings_tab = requested.into();
+                // Settings are loaded once at startup (and by the Reload button).
+                // Route-only changes (including browser Back/Forward) must not
+                // refetch and overwrite unsaved form edits.
+                if !self.server.is_object() {
+                    let api = self.api.clone();
+                    let tx = self.tx.clone();
+                    spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
                 }
-                let api = self.api.clone();
-                let tx = self.tx.clone();
-                spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
             }
             _ => {
                 let mailbox = mailbox.filter(|m| !m.is_empty()).unwrap_or_else(|| "Default".into());
@@ -3091,6 +3104,21 @@ impl Render for DesktopApp {
     }
 }
 
+fn reply_from_choices(delivered_to: &[String], from: Option<&str>) -> Vec<String> {
+    let mut choices: Vec<String> = Vec::new();
+    for address in delivered_to.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !choices.iter().any(|existing| existing.eq_ignore_ascii_case(address)) {
+            choices.push(address.to_string());
+        }
+    }
+    if choices.is_empty() {
+        if let Some(from) = from.map(str::trim).filter(|s| !s.is_empty()) {
+            choices.push(from.to_string());
+        }
+    }
+    choices
+}
+
 fn safe_attachment_filename(name: &str) -> String {
     let mut out: String = name
         .chars()
@@ -3102,20 +3130,185 @@ fn safe_attachment_filename(name: &str) -> String {
     while out.ends_with('.') || out.ends_with(' ') {
         out.pop();
     }
-    if out.is_empty() { "attachment".into() } else { out }
+    if out.is_empty() {
+        return "attachment".into();
+    }
+    let base = out
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && matches!(base.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        format!("_{out}")
+    } else {
+        out
+    }
+}
+
+fn percent_decode_component(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn content_disposition_filename(value: &str) -> Option<String> {
+    let mut plain = None;
+    let mut extended = None;
+    for part in value.split(';') {
+        let part = part.trim();
+        let lower = part.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let rest = part["filename*=".len()..].trim().trim_matches('"');
+            let mut pieces = rest.splitn(3, '\'');
+            let _charset = pieces.next();
+            let _lang = pieces.next();
+            if let Some(encoded) = pieces.next() {
+                extended = Some(percent_decode_component(encoded));
+            }
+        } else if lower.starts_with("filename=") {
+            let rest = part["filename=".len()..].trim();
+            let unquoted = if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+                rest[1..rest.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\")
+            } else {
+                rest.to_string()
+            };
+            plain = Some(unquoted);
+        }
+    }
+    extended
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| plain.filter(|name| !name.trim().is_empty()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_unique_download(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+    let path = std::path::Path::new(name);
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "attachment".into());
+    let ext = path.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    for i in 0..10_000 {
+        let candidate = if i == 0 { name.to_string() } else { format!("{stem} ({i}){ext}") };
+        let full = dir.join(&candidate);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
+            Ok(mut file) => {
+                file.write_all(bytes).map_err(|e| format!("Could not save attachment: {e}"))?;
+                return Ok(full);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not save attachment: {e}")),
+        }
+    }
+    Err("Could not find a unique filename for the attachment".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_to_downloads_dir(url: &str, file_name: Option<String>) -> Result<String, String> {
+    use std::io::Read as _;
+    let response = ureq::get(url).call().map_err(|e| format!("Could not download attachment: {e}"))?;
+    let header_name = response.header("Content-Disposition").and_then(content_disposition_filename);
+    let name = file_name
+        .or(header_name)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "attachment".into());
+    let name = safe_attachment_filename(&name);
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read attachment: {e}"))?;
+    let dir = default_download_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Could not create download folder {}: {e}", dir.display()))?;
+    let path = write_unique_download(&dir, &name, &bytes)?;
+    Ok(path.display().to_string())
+}
+
+#[cfg(windows)]
+fn known_downloads_dir() -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+    unsafe {
+        let mut ptr: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut ptr);
+        if hr < 0 || ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let wide = std::slice::from_raw_parts(ptr, len);
+        let path = std::path::PathBuf::from(OsString::from_wide(wide));
+        CoTaskMemFree(ptr as _);
+        Some(path)
+    }
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+fn xdg_downloads_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    let config_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(&home).join(".config"));
+    let text = std::fs::read_to_string(config_home.join("user-dirs.dirs")).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("XDG_DOWNLOAD_DIR=") else { continue };
+        let rest = rest.trim().trim_matches('"');
+        if rest.is_empty() {
+            continue;
+        }
+        let expanded = rest.replace("$HOME", &home);
+        return Some(std::path::PathBuf::from(expanded));
+    }
+    None
 }
 
 fn default_download_dir() -> std::path::PathBuf {
     #[cfg(windows)]
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return std::path::PathBuf::from(profile).join("Downloads");
+    {
+        if let Some(dir) = known_downloads_dir() {
+            return dir;
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.is_empty() {
+                return std::path::PathBuf::from(profile).join("Downloads");
+            }
         }
     }
-    #[cfg(not(windows))]
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return std::path::PathBuf::from(home).join("Downloads");
+    #[cfg(all(not(windows), not(target_arch = "wasm32")))]
+    {
+        if let Some(dir) = xdg_downloads_dir() {
+            return dir;
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return std::path::PathBuf::from(home).join("Downloads");
+            }
         }
     }
     std::env::temp_dir()
@@ -3452,6 +3645,46 @@ fn process_signalr_json_frame(frame: &str, handshake_complete: &mut bool) -> Sig
 }
 
 #[cfg(test)]
+mod download_tests {
+    use super::{content_disposition_filename, safe_attachment_filename, write_unique_download};
+
+    #[test]
+    fn attachment_filenames_are_sanitized_and_reserved_device_names_are_prefixed() {
+        assert_eq!(safe_attachment_filename("..\\evil/name.txt"), "_evil_name.txt");
+        assert_eq!(safe_attachment_filename("CON"), "_CON");
+        assert_eq!(safe_attachment_filename("con.txt"), "_con.txt");
+        assert_eq!(safe_attachment_filename("LPT1.log"), "_LPT1.log");
+        assert_eq!(safe_attachment_filename("COM9"), "_COM9");
+        assert_eq!(safe_attachment_filename("   "), "attachment");
+    }
+
+    #[test]
+    fn content_disposition_prefers_rfc5987_filename_star() {
+        assert_eq!(
+            content_disposition_filename("attachment; filename=\"fallback.txt\"; filename*=UTF-8''caf%C3%A9%20report.txt"),
+            Some("caf\u{e9} report.txt".to_string())
+        );
+        assert_eq!(
+            content_disposition_filename("attachment; filename=\"plain name.txt\""),
+            Some("plain name.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn unique_download_never_overwrites_existing_files() {
+        let dir = std::env::temp_dir().join(format!("smtp4dev-download-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = write_unique_download(&dir, "report.bin", b"first").unwrap();
+        let second = write_unique_download(&dir, "report.bin", b"second").unwrap();
+        assert_eq!(first.file_name().unwrap(), "report.bin");
+        assert_eq!(second.file_name().unwrap(), "report (1).bin");
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod route_tests {
     use super::{parse_app_route, AppRoute};
 
@@ -3479,6 +3712,32 @@ mod route_tests {
 
         let empty = parse_app_route("");
         assert_eq!(empty, AppRoute { nav: "messages".into(), ..Default::default() });
+
+        let paged_sessions = parse_app_route("#/sessions?page=3");
+        assert_eq!(paged_sessions.nav, "sessions");
+        assert_eq!(paged_sessions.sessions_page, Some(3));
+
+        let traversal = parse_app_route("#/messages/mailbox/Default/folder/INBOX/message/..%2FMessages%2FmarkAllRead");
+        assert_eq!(traversal.message_id, None);
+    }
+
+    #[test]
+    fn reply_from_choices_are_distinct_and_fall_back_to_from() {
+        let delivered = vec![
+            " a@example.test ".to_string(),
+            "b@example.test".to_string(),
+            "A@EXAMPLE.TEST".to_string(),
+            "  ".to_string(),
+            "b@example.test".to_string(),
+        ];
+        assert_eq!(
+            super::reply_from_choices(&delivered, Some("fallback@example.test")),
+            vec!["a@example.test".to_string(), "b@example.test".to_string()]
+        );
+        assert_eq!(
+            super::reply_from_choices(&[], Some("fallback@example.test")),
+            vec!["fallback@example.test".to_string()]
+        );
     }
 }
 

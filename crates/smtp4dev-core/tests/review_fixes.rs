@@ -315,5 +315,67 @@ fn partial_server_dto_deserializes_with_defaults() {
     assert!(!dto.is_running);
     assert!(dto.locked_settings.is_empty());
     let empty: ServerDto = serde_json::from_str("{}").unwrap();
-    assert_eq!(empty, ServerDto::default());
+    assert_eq!(empty.imap_tls_mode, "None");
+    assert_eq!(empty.pop3_tls_mode, "None");
+    assert_eq!(empty.tls_mode, "None");
+}
+
+#[test]
+fn v3_shaped_server_dto_without_extension_tls_modes_deserializes() {
+    // 3.21.0 clients GET /api/Server then POST the same DTO; that DTO has no
+    // imapTlsMode/pop3TlsMode extension fields. Missing values must default to
+    // valid TLS modes instead of failing TlsMode::parse("").
+    let dto: ServerDto = serde_json::from_str(
+        r#"{"port":0,"hostName":"v3-host","tlsMode":"None","imapPort":143,"pop3Port":110}"#,
+    )
+    .unwrap();
+    assert_eq!(dto.imap_tls_mode, "None");
+    assert_eq!(dto.pop3_tls_mode, "None");
+    assert_eq!(dto.tls_mode, "None");
+}
+
+#[test]
+fn sessions_sorting_is_global_across_pages_and_keeps_active_last() {
+    let db = Database::open(None, true).unwrap();
+    let base = Utc.with_ymd_and_hms(2026, 2, 1, 9, 0, 0).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..60 {
+        let session = SessionDb {
+            id: Uuid::new_v4(),
+            start_date: base + ChronoDuration::minutes(i),
+            end_date: if i == 59 { None } else { Some(base + ChronoDuration::minutes(i) + ChronoDuration::seconds(5)) },
+            number_of_messages: 100 - i as i32,
+            ..Default::default()
+        };
+        ids.push(session.id);
+        db.insert_session(&session, 0).unwrap();
+    }
+    let (page1, count) = db.sessions_sorted(1, 50, Some("messages"), true).unwrap();
+    let (page2, _) = db.sessions_sorted(2, 50, Some("messages"), true).unwrap();
+    assert_eq!(count, 60);
+    assert_eq!(page1.len(), 50);
+    assert_eq!(page1[0].number_of_messages, 100);
+    assert_eq!(page1[49].number_of_messages, 51);
+    assert_eq!(page2[0].number_of_messages, 50);
+    assert_eq!(page2[9].number_of_messages, 41);
+
+    // Ascending Ended: earliest ended first, active session remains last.
+    let (ended_asc, _) = db.sessions_sorted(1, 60, Some("ended"), false).unwrap();
+    assert!(ended_asc[0].end_date.is_some());
+    assert!(ended_asc[59].end_date.is_none());
+    assert_eq!(ended_asc[59].id, ids[59]);
+    // Descending Ended: latest ended first, active still last.
+    let (ended_desc, _) = db.sessions_sorted(1, 60, Some("ended"), true).unwrap();
+    assert!(ended_desc[0].end_date.is_some());
+    assert!(ended_desc[59].end_date.is_none());
+}
+
+#[test]
+fn imap_flags_reconcile_with_is_unread_after_other_implementation_writes() {
+    let flags = smtp4dev_core::db::parse_db_flags(Some("Flagged,Seen"), true);
+    assert!(flags.iter().any(|f| f.eq_ignore_ascii_case("Flagged")));
+    assert!(!flags.iter().any(|f| f.eq_ignore_ascii_case("Seen")));
+    let flags = smtp4dev_core::db::parse_db_flags(Some("Flagged"), false);
+    assert!(flags.iter().any(|f| f.eq_ignore_ascii_case("Flagged")));
+    assert!(flags.iter().any(|f| f.eq_ignore_ascii_case("Seen")));
 }

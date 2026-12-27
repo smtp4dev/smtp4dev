@@ -75,10 +75,10 @@ def start_server(exe, cwd, label, temp, extra_args):
         "--smtpport=0", "--imapport=0", "--pop3port=0",
     ] + extra_args
     env = os.environ.copy()
-    # Isolate user appdata for both binaries. The reference writes POST
-    # /api/Server settings to %APPDATA%\smtp4dev\appsettings.json even when
-    # --baseappdatapath is supplied; the Rust port persists into the
-    # --baseappdatapath directory so saved settings survive a restart there.
+    # APPDATA isolates the Rust server (it persists under --baseappdatapath,
+    # or under APPDATA without it). On Windows the .NET reference resolves
+    # SpecialFolder.ApplicationData via the known-folder API and ignores this
+    # override, so main() backs up/restores the real appsettings.json too.
     appdata = temp / f"appdata-{label}"
     appdata.mkdir(exist_ok=True)
     env["APPDATA"] = str(appdata)
@@ -105,86 +105,107 @@ def main():
     if not RUST_EXE.is_file():
         raise FileNotFoundError(f"Rust binary not found: {RUST_EXE}")
 
-    scenarios = [
-        ("default", []),
-        ("nousersettings", ["--nousersettings"]),
-        ("locksettings", ["--locksettings"]),
-        ("nousersettings+locksettings", ["--nousersettings", "--locksettings"]),
-        ("relaypassword", ["--relaypassword=secret"]),
-    ]
+    # Guard the developer's real user settings because the .NET reference
+    # ignores APPDATA on Windows when POSTing /api/Server.
+    real_appdata = os.environ.get("APPDATA")
+    real_settings = Path(real_appdata) / "smtp4dev" / "appsettings.json" if real_appdata else None
+    real_settings_backup = real_settings.read_bytes() if real_settings and real_settings.is_file() else None
+    if real_settings and real_settings.exists():
+        real_settings.unlink()
 
-    for name, extra in scenarios:
-        with tempfile.TemporaryDirectory(prefix=f"smtp4dev-settings-{name}-") as temp_name:
-            temp = Path(temp_name)
-            processes = []
+    try:
+        scenarios = [
+            ("default", []),
+            ("nousersettings", ["--nousersettings"]),
+            ("locksettings", ["--locksettings"]),
+            ("nousersettings+locksettings", ["--nousersettings", "--locksettings"]),
+            ("relaypassword", ["--relaypassword=secret"]),
+        ]
+
+        for name, extra in scenarios:
+            with tempfile.TemporaryDirectory(prefix=f"smtp4dev-settings-{name}-") as temp_name:
+                temp = Path(temp_name)
+                processes = []
+                try:
+                    ref_proc, ref_log, ref_url = start_server(REF_EXE, REF_CWD, "ref", temp, extra)
+                    processes.append((ref_proc, ref_log))
+                    rust_proc, rust_log, rust_url = start_server(RUST_EXE, RUST_CWD, "rust", temp, extra)
+                    processes.append((rust_proc, rust_log))
+
+                    ref = get_server(ref_url)
+                    rust = get_server(rust_url)
+                    check(
+                        f"[{name}] settingsAreEditable matches 3.21.0",
+                        ref.get("settingsAreEditable") == rust.get("settingsAreEditable"),
+                        f"ref={ref.get('settingsAreEditable')} rust={rust.get('settingsAreEditable')}",
+                    )
+                    ref_locked = ref.get("lockedSettings") or {}
+                    rust_locked = rust.get("lockedSettings") or {}
+                    # Rust-only ServerDto extensions are locked along with all other
+                    # settings when the reference is out of editable properties, but
+                    # 3.21.0 does not expose them.
+                    rust_only_fields = {"imapTlsMode", "maxMessageSize", "sslProtocols", "tlsCertificate", "tlsCertificatePassword", "tlsCertificatePrivateKey", "tlsCertificateStoreThumbprint", "tlsCipherSuites"}
+                    rust_locked_cmp = {k: v for k, v in rust_locked.items() if k not in rust_only_fields}
+                    check(
+                        f"[{name}] lockedSettings keys match 3.21.0",
+                        set(ref_locked) == set(rust_locked_cmp),
+                        f"ref_only={sorted(set(ref_locked) - set(rust_locked_cmp))} rust_only={sorted(set(rust_locked_cmp) - set(ref_locked))}",
+                    )
+                    check(
+                        f"[{name}] relayPassword visibility matches 3.21.0",
+                        ref.get("relayPassword") == rust.get("relayPassword"),
+                        f"ref={ref.get('relayPassword')!r} rust={rust.get('relayPassword')!r}",
+                    )
+
+                    if name in ("locksettings", "nousersettings+locksettings"):
+                        ref_status, ref_body = post_server(ref_url, ref)
+                        rust_status, rust_body = post_server(rust_url, rust)
+                        check(
+                            f"[{name}] locked settings POST status matches 3.21.0",
+                            ref_status == rust_status,
+                            f"ref={ref_status} rust={rust_status}",
+                        )
+                        check(
+                            f"[{name}] locked settings POST body matches 3.21.0",
+                            ref_body == rust_body,
+                            f"ref={ref_body!r} rust={rust_body!r}",
+                        )
+                    if name in ("default", "relaypassword"):
+                        ref_changed = dict(ref)
+                        rust_changed = dict(rust)
+                        if name == "default":
+                            ref_changed["port"] = int(ref.get("port") or 0) + 1
+                            rust_changed["port"] = int(rust.get("port") or 0) + 1
+                        else:
+                            ref_changed["relayPassword"] = "different-secret"
+                            rust_changed["relayPassword"] = "different-secret"
+                        ref_status, ref_body = post_server(ref_url, ref_changed)
+                        rust_status, rust_body = post_server(rust_url, rust_changed)
+                        check(
+                            f"[{name}] locked CLI property POST status matches 3.21.0",
+                            ref_status == rust_status,
+                            f"ref={ref_status} rust={rust_status}",
+                        )
+                        check(
+                            f"[{name}] locked CLI property POST body matches 3.21.0",
+                            ref_body == rust_body,
+                            f"ref={ref_body!r} rust={rust_body!r}",
+                        )
+                finally:
+                    for process, log in processes:
+                        stop(process, log)
+
+    finally:
+        if real_settings is not None:
             try:
-                ref_proc, ref_log, ref_url = start_server(REF_EXE, REF_CWD, "ref", temp, extra)
-                processes.append((ref_proc, ref_log))
-                rust_proc, rust_log, rust_url = start_server(RUST_EXE, RUST_CWD, "rust", temp, extra)
-                processes.append((rust_proc, rust_log))
-
-                ref = get_server(ref_url)
-                rust = get_server(rust_url)
-                check(
-                    f"[{name}] settingsAreEditable matches 3.21.0",
-                    ref.get("settingsAreEditable") == rust.get("settingsAreEditable"),
-                    f"ref={ref.get('settingsAreEditable')} rust={rust.get('settingsAreEditable')}",
-                )
-                ref_locked = ref.get("lockedSettings") or {}
-                rust_locked = rust.get("lockedSettings") or {}
-                # Rust-only ServerDto extensions are locked along with all other
-                # settings when the reference is out of editable properties, but
-                # 3.21.0 does not expose them.
-                rust_only_fields = {"imapTlsMode", "maxMessageSize", "sslProtocols", "tlsCertificate", "tlsCertificatePassword", "tlsCertificatePrivateKey", "tlsCertificateStoreThumbprint", "tlsCipherSuites"}
-                rust_locked_cmp = {k: v for k, v in rust_locked.items() if k not in rust_only_fields}
-                check(
-                    f"[{name}] lockedSettings keys match 3.21.0",
-                    set(ref_locked) == set(rust_locked_cmp),
-                    f"ref_only={sorted(set(ref_locked) - set(rust_locked_cmp))} rust_only={sorted(set(rust_locked_cmp) - set(ref_locked))}",
-                )
-                check(
-                    f"[{name}] relayPassword visibility matches 3.21.0",
-                    ref.get("relayPassword") == rust.get("relayPassword"),
-                    f"ref={ref.get('relayPassword')!r} rust={rust.get('relayPassword')!r}",
-                )
-
-                if name in ("locksettings", "nousersettings+locksettings"):
-                    ref_status, ref_body = post_server(ref_url, ref)
-                    rust_status, rust_body = post_server(rust_url, rust)
-                    check(
-                        f"[{name}] locked settings POST status matches 3.21.0",
-                        ref_status == rust_status,
-                        f"ref={ref_status} rust={rust_status}",
-                    )
-                    check(
-                        f"[{name}] locked settings POST body matches 3.21.0",
-                        ref_body == rust_body,
-                        f"ref={ref_body!r} rust={rust_body!r}",
-                    )
-                if name in ("default", "relaypassword"):
-                    ref_changed = dict(ref)
-                    rust_changed = dict(rust)
-                    if name == "default":
-                        ref_changed["port"] = int(ref.get("port") or 0) + 1
-                        rust_changed["port"] = int(rust.get("port") or 0) + 1
-                    else:
-                        ref_changed["relayPassword"] = "different-secret"
-                        rust_changed["relayPassword"] = "different-secret"
-                    ref_status, ref_body = post_server(ref_url, ref_changed)
-                    rust_status, rust_body = post_server(rust_url, rust_changed)
-                    check(
-                        f"[{name}] locked CLI property POST status matches 3.21.0",
-                        ref_status == rust_status,
-                        f"ref={ref_status} rust={rust_status}",
-                    )
-                    check(
-                        f"[{name}] locked CLI property POST body matches 3.21.0",
-                        ref_body == rust_body,
-                        f"ref={ref_body!r} rust={rust_body!r}",
-                    )
-            finally:
-                for process, log in processes:
-                    stop(process, log)
+                if real_settings_backup is None:
+                    if real_settings.exists():
+                        real_settings.unlink()
+                else:
+                    real_settings.parent.mkdir(parents=True, exist_ok=True)
+                    real_settings.write_bytes(real_settings_backup)
+            except OSError:
+                pass
 
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
     return 1 if failures else 0

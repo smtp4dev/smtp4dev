@@ -585,8 +585,11 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, Setting
                     "relaySmtpPort" if !(1..=65535).contains(&n) => {
                         return Err(SettingsValidationError::field(def.key, "SMTP port is required if relaying enabled"));
                     }
-                    "numberOfMessagesToKeep" | "numberOfSessionsToKeep" if n < 1 => {
-                        return Err(SettingsValidationError::field(def.key, format!("'{}' must be at least 1.", def.label)));
+                    "numberOfMessagesToKeep" | "numberOfSessionsToKeep" if n < 1 || n > i32::MAX as i64 => {
+                        return Err(SettingsValidationError::field(
+                            def.key,
+                            format!("'{}' must be between 1 and {}.", def.label, i32::MAX),
+                        ));
                     }
                     _ => {}
                 }
@@ -788,7 +791,24 @@ fn settings_scroll_offset_for_field(field: &str) -> f32 {
         "numberOfMessagesToKeep" => 250.0,
         "numberOfSessionsToKeep" => 340.0,
         "maxMessageSize" => 230.0,
-        _ => 0.0,
+        _ => {
+            let parts: Vec<&str> = field.split(':').collect();
+            match parts.as_slice() {
+                ["users", index, ..] => index
+                    .parse::<usize>()
+                    .map(|i| 130.0 + i as f32 * 260.0)
+                    .unwrap_or(130.0),
+                ["mailboxes", index, ..] => index
+                    .parse::<usize>()
+                    .map(|i| 130.0 + i as f32 * 440.0)
+                    .unwrap_or(130.0),
+                ["relayAutomaticEmails", index] => index
+                    .parse::<usize>()
+                    .map(|i| 420.0 + i as f32 * 48.0)
+                    .unwrap_or(420.0),
+                _ => 0.0,
+            }
+        }
     }
 }
 
@@ -1185,8 +1205,15 @@ fn render_section_badges(app: &DesktopApp, category: &str) -> Vec<AnyElement> {
         "smtp" => {
             let port = app.server.get("port").and_then(Value::as_i64).unwrap_or(0);
             let tls = sstr(&app.settings, "tlsMode");
+            let label = if !running {
+                "Server stopped".to_string()
+            } else if port > 0 {
+                format!("Listening on port {port}")
+            } else {
+                "Listening on auto-assigned port".to_string()
+            };
             vec![
-                settings_badge("settings-badge-smtp-status", if running { format!("Listening on port {port}") } else { "Server stopped".into() }, if running { BadgeColor::Success } else { BadgeColor::Danger }),
+                settings_badge("settings-badge-smtp-status", label, if running { BadgeColor::Success } else { BadgeColor::Danger }),
                 settings_badge("settings-badge-smtp-tls", format!("TLS: {tls}"), if tls.eq_ignore_ascii_case("None") { BadgeColor::Informative } else { BadgeColor::Success }),
             ]
         }
@@ -1196,6 +1223,8 @@ fn render_section_badges(app: &DesktopApp, category: &str) -> Vec<AnyElement> {
             let (label, color) = match port {
                 Some(p) if p > 0 && running => (format!("Listening on port {p}"), BadgeColor::Success),
                 Some(p) if p > 0 => (format!("Configured port {p}"), BadgeColor::Informative),
+                Some(0) if running => ("Listening on auto-assigned port".into(), BadgeColor::Success),
+                Some(0) => ("Configured auto-assigned".into(), BadgeColor::Informative),
                 _ => ("Disabled".into(), BadgeColor::Subtle),
             };
             vec![
@@ -1209,6 +1238,8 @@ fn render_section_badges(app: &DesktopApp, category: &str) -> Vec<AnyElement> {
             let (label, color) = match port {
                 Some(p) if p > 0 && running => (format!("Listening on port {p}"), BadgeColor::Success),
                 Some(p) if p > 0 => (format!("Configured port {p}"), BadgeColor::Informative),
+                Some(0) if running => ("Listening on auto-assigned port".into(), BadgeColor::Success),
+                Some(0) => ("Configured auto-assigned".into(), BadgeColor::Informative),
                 _ => ("Disabled".into(), BadgeColor::Subtle),
             };
             vec![
@@ -2102,6 +2133,13 @@ fn render_section_body(
                     .with_intent(MessageBarIntent::Info)
                     .into_any_element(),
             );
+            if let Some(error) = app.settings_field_errors.get("users").cloned() {
+                out.push(
+                    MessageBar::new("field-error-users", error)
+                        .with_intent(MessageBarIntent::Error)
+                        .into_any_element(),
+                );
+            }
             let users_locked = !app.settings_editable || app.settings_locked.contains_key("users");
             let default_locked = !app.settings_editable || app.settings_locked.contains_key("defaultMailbox");
             let count = app.settings_users.len();

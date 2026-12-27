@@ -4,10 +4,14 @@ The source-of-truth is the upstream `3.21.0` release tag at commit `53b660a27c80
 
 Intentional Rust improvements over 3.21.0 (deliberate non-parity fixes):
 - SMTP: early `SIZE` rejection, `PIPELINING`, `CHUNKING`/`BDAT`, `DSN` parameters, `ENHANCEDSTATUSCODES`, `SCRAM-SHA-256`/`SCRAM-SHA-1`/`ANONYMOUS` auth, and `VRFY`/`EXPN`/`HELP`.
-- IMAP: `ImapTlsMode` (`None`/`StartTls`/`ImplicitTls`) TLS support, live `IDLE` mailbox/flag updates, persistent message flags, deferred `\Deleted` with working `EXPUNGE`, full `SEARCH` criteria coverage, default special-use folders (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`), `MOVE`/`UID MOVE`, `UIDPLUS` (`COPYUID`/`APPENDUID`/`UID EXPUNGE`), `LITERAL+`, `AUTHENTICATE PLAIN`/`XOAUTH2`/`OAUTHBEARER`, working `NAMESPACE`/`GETQUOTA`/`GETQUOTAROOT`, and non-stalling connections after a STARTTLS error response. `test_protocol_parity.py` and `test_protocol_failures.py` normalize these documented extensions and assert the Rust-specific behaviour separately.
+- IMAP: `ImapTlsMode` (`None`/`StartTls`/`ImplicitTls`) TLS support, live `IDLE` mailbox/flag updates, persistent message flags (nullable `Messages.ImapFlags` extension column, no extra migration row; `\Seen` is reconciled with `IsUnread` after 3.x edits), deferred `\Deleted` with working `EXPUNGE`, full `SEARCH` criteria coverage, default special-use folders (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`). Brand-new mailboxes get `INBOX`, `Sent`, `Drafts`, `Trash`, `Junk` and `Archive` (so `/api/Messages/folders` intentionally returns the extra four folders for new mailboxes; upgraded 3.x mailboxes keep their original folder set). Also `MOVE`/`UID MOVE`, `UIDPLUS` (`COPYUID`/`APPENDUID`/`UID EXPUNGE`), `LITERAL+`, `AUTHENTICATE PLAIN`/`XOAUTH2`/`OAUTHBEARER`, working `NAMESPACE`/`GETQUOTA`/`GETQUOTAROOT`, and non-stalling connections after a STARTTLS error response. `test_protocol_parity.py` and `test_protocol_failures.py` normalize these documented extensions and assert the Rust-specific behaviour separately.
 - POP3: `TOP`, deferred `DELE` committed on `QUIT`, stable message numbering after `DELE` (RFC 1939; the reference renumbers remaining messages), working `RSET`, strict username+password validation when authentication is required (the reference accepts `PASS secret` after `USER nobody`), APOP, SASL `AUTH PLAIN`/`XOAUTH2`, `SASL`/`PIPELINING`/`IMPLEMENTATION`/`EXPIRE NEVER` capabilities, and enforced `Pop3SecureConnectionRequired`/RFC transaction-state `RSET`.
 - API/UI/config: `/api/Server` exposes Rust extensions `imapTlsMode`, `maxMessageSize` and the shared TLS certificate/protocol/cipher fields (`tlsCertificateStoreThumbprint`, `tlsCertificate`, `tlsCertificatePrivateKey`, `tlsCertificatePassword`, `sslProtocols`, `tlsCipherSuites`); the Settings UI edits them in a redesigned two-pane layout with grouped cards, radio groups for few-choice options, checkbox groups for auth mechanisms/SSL protocols, removable tag chips for TLS cipher suites, and masked secrets; the settings sample `appsettings.json` documents them, and TUI saves preserve a non-default `ImapTlsMode` (default TUI JSON stays reference-identical).
 - API: invalid `/api/Messages` `sortColumn` values return `400 Bad Request` with the valid columns instead of the reference's `500`.
+- Config/UI: when `--baseappdatapath` is supplied (and `--nousersettings` is not), saved settings are written to `<baseappdatapath>/appsettings.json`, the same user-settings file startup reads, so changes survive a restart. The reference writes to `%APPDATA%\smtp4dev\appsettings.json` while reading the base path, losing changes on restart. Default non-baseappdatapath behaviour remains `%APPDATA%\smtp4dev\appsettings.json`. Saved files are compact non-default overlays, and CLI/environment one-shot overrides (for example `--recreatedb`) are not persisted.
+- Version/API/UI compatibility: `/api/Version` reports the Rust 4.x build version rather than the 3.21.0 baseline. API/BasePath matching is case-insensitive with optional trailing slashes, and lowercase attachment URLs emitted by the v3 DTO resolve directly. `WebAuthenticationRequired` protects the UI shell and static assets as well as the API/hub, Basic auth scheme matching is case-insensitive, and the 401 response uses the reference realm/charset header with an empty body. `/api/v1/swagger.json` is a hand-authored OpenAPI summary with paths and `servers` rather than the reference's full NSwag component schemas; `/api` serves a self-contained offline documentation viewer.
+- Settings UI/runtime: configured ports (including `0` for auto-assign) are returned by `/api/Server` like the reference, so the DTO no longer exposes ephemeral bound ports; the server log still reports actual bound ports. Sessions are sorted server-side before paging.
+- Browser UI: added v3-compatible hash routes with deep links/reload/Back-Forward support, inline field validation/focus, live analysis progress indicators, in-place attachment downloads, and a self-contained compose rich-text editor with undo/redo and paste/drop sanitisation.
 
 ```powershell
 $zip = Join-Path $env:TEMP "Rnwood.Smtp4dev-win-x64-3.21.0.zip"
@@ -15,6 +19,16 @@ Invoke-WebRequest "https://github.com/smtp4dev/smtp4dev/releases/download/3.21.0
 if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne "3a7d79dc0789cd1baf24f5552e684a33f9a62302d8ac3f320d4a91199f2ccdd7") { throw "Release checksum mismatch" }
 Expand-Archive $zip (Join-Path $env:TEMP "smtp4dev-3.21.0-release") -Force
 ```
+
+## Review regression checks (`test_review_regressions.py`)
+
+```powershell
+python tests/parity/test_review_regressions.py
+```
+
+Runs against the Rust binary only (no reference download) and covers adversarial-review regressions: case-insensitive/trailing-slash routes, lowercase message/attachment URLs, configured-port DTO semantics, v3-shaped `POST /api/Server` without Rust extension fields, compact non-default settings overlays without CLI one-shot leakage (`--recreatedb`), restart persistence, `--baseappdatapath` vs `--nousersettings` vs default APPDATA paths, static-UI Basic auth protection, case-insensitive Basic scheme, public Swagger/offline UI under BasePath, and IPv4/IPv6 `localhost` listeners. CI runs this together with settings, API operations, protocol, database-upgrade and GPUI browser E2E suites in the `test_parity` job; packaging jobs use the WASM bundle built by the `build_wasm` job.
+
+Tests that start the .NET reference should not write the developer's real `%APPDATA%\smtp4dev\appsettings.json`; `test_settings_parity.py` backs up and restores it when reference POST scenarios run on Windows.
 
 ## API parity (`test_api_parity.py`)
 
@@ -33,7 +47,7 @@ python tests/parity/test_api_parity.py
 
 `seed_messages.py` sends three byte-identical MIME messages (fixed MIME boundaries) over SMTP so raw/detail/part comparisons can be exact. The API test waits for unified analysis to complete on both servers, then compares:
 
-- `/api/Version`, `/api/ClientSettings`, `/api/Server` (apart from bound ports), `/api/Mailboxes`, `/api/Messages/folders`
+- `/api/Version`, `/api/ClientSettings`, `/api/Server` (apart from configured ports), `/api/Mailboxes`, `/api/Messages/folders` (reference `INBOX`/`Sent` plus documented Rust special-use folders)
 - message summaries (warnings, spam scores/symbols/rules/thresholds, analysis categories)
 - message detail DTOs including part tree, headers, sizes, addresses and relay error
 - `/html`, `/plaintext`, `/source`, `/raw`, `/download` status, content type, body and cache headers
@@ -214,6 +228,14 @@ python tests/parity/test_gpui_attachment_e2e.py
 ```
 
 Runs GPUI in headless Edge, drives Compose, selects multiple temporary files through the actual browser file chooser, dispatches cancellation on a second picker, and sends them through an isolated local SMTP relay. It compares filenames, MIME types, exact bytes and HTML body against the 3.21.0 `/api/Messages/send` multipart contract. It edits and saves the host name through the GPUI settings screen, then delivers a local SMTP message and verifies its unread state in the message list, that selecting its row loads the detail DTO, HTML and plain-text bodies, source and analysis, that opening it clears the folder unread state, and that selecting a MIME part loads per-part source/encoded source. It then exercises User Settings (page size, auto-view, dark mode, reference `smtp4dev-client-settings` localStorage and Fluent dark appearance), structured Users and Mailboxes tabs (validation rejection, saved rows, header filters and appdata persistence), checks that the browser console has no App-borrow or font-resolution panics, and restarts the Rust server to verify SignalR reconnect. No message is sent outside localhost.
+
+## GPUI WebGL2 fallback E2E (`test_gpui_webgl2_fallback_e2e.py`)
+
+```powershell
+python tests/parity/test_gpui_webgl2_fallback_e2e.py
+```
+
+Installs a pre-navigation browser script that removes `navigator.gpu`, then verifies the GPUI WASM UI still initializes a live canvas on a `WebGL2RenderingContext` (not WebGPU), shows no graphics failure message, paints a non-trivial screenshot and connects to the notifications hub. This proves the preferred-WebGPU/automatic-WebGL2-fallback path in `gpui_platform_web`. Existing GPUI E2E helpers no longer fail solely because a WebGPU adapter is absent; CI runs this test with the attachment and BasePath browser tests.
 
 ## Database upgrade compatibility (`test_db_upgrade.py`)
 

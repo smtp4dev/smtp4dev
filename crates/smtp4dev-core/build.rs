@@ -10,6 +10,27 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=SMTP4DEV_VERSION");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    // Local dev versions embed the current git hash and dirty flag. Cargo
+    // otherwise treats the build script output as fresh after a commit, which
+    // leaves the reported version pointing at an older commit.
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let manifest_dir = std::path::PathBuf::from(manifest_dir);
+        for ancestor in manifest_dir.ancestors() {
+            let git_dir = ancestor.join(".git");
+            if git_dir.is_dir() {
+                for marker in ["HEAD", "index"] {
+                    let path = git_dir.join(marker);
+                    if path.exists() {
+                        println!("cargo:rerun-if-changed={}", path.display());
+                    }
+                }
+                break;
+            } else if git_dir.is_file() {
+                println!("cargo:rerun-if-changed={}", git_dir.display());
+                break;
+            }
+        }
+    }
     let base = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
 
     let version = match std::env::var("SMTP4DEV_VERSION") {

@@ -64,6 +64,26 @@ pub(crate) fn sanitize_compose_html(html: &str) -> String {
     builder.add_tag_attributes("blockquote", &["type", "cite"]);
     builder.add_tag_attributes("a", &["target", "title"]);
     builder.add_tag_attributes("img", &["alt", "width", "height"]);
+    builder.attribute_filter(|element, attribute, value| {
+        let lower = value.trim_start().to_ascii_lowercase();
+        if attribute == "href" && lower.starts_with("data:") {
+            return None;
+        }
+        if attribute == "src" && lower.starts_with("data:") {
+            let allowed = lower.starts_with("data:image/png;base64,")
+                || lower.starts_with("data:image/jpeg;base64,")
+                || lower.starts_with("data:image/jpg;base64,")
+                || lower.starts_with("data:image/gif;base64,")
+                || lower.starts_with("data:image/webp;base64,");
+            if !allowed {
+                return None;
+            }
+        }
+        if element == "img" && attribute == "src" && (lower.starts_with("javascript:") || lower.starts_with("vbscript:")) {
+            return None;
+        }
+        Some(value.to_string().into())
+    });
     builder.clean(html).to_string()
 }
 
@@ -90,7 +110,7 @@ impl RectF {
 }
 
 const EDITOR_TEMPLATE: &str = r#"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><style>
+<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob: http: https: cid:; script-src 'nonce-smtp4dev-editor'; connect-src 'none'; base-uri 'none'; form-action 'none'"><style>
 :root { color-scheme: light; }
 html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#fff; color:#1b1b1b; font-family:'Segoe UI',system-ui,-apple-system,sans-serif; font-size:14px; }
 body.dark { color-scheme: dark; background:#292929; color:#f5f5f5; }
@@ -155,7 +175,7 @@ body.dark #editor.dragover { outline-color:#62abf5; }
 <div id="linkrow"><input id="linkurl" type="url" placeholder="https://example.com" aria-label="Link URL"><button type="button" id="linkapply">Apply</button><button type="button" id="linkcancel">Cancel</button></div>
 <div id="editor" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false" data-placeholder="Write your message..."></div>
 </div>
-<script>
+<script nonce="smtp4dev-editor">
 (function(){
  const editor = document.getElementById('editor');
  const block = document.getElementById('block');
@@ -165,11 +185,11 @@ body.dark #editor.dragover { outline-color:#62abf5; }
  const redobtn = document.getElementById('redobtn');
  let savedRange = null;
  const initialHtml = __INITIAL_JSON__;
- editor.innerHTML = initialHtml;
- let historyEntries = [editor.innerHTML];
+ let historyEntries = [];
  let historyIndex = 0;
  let historyTimer = null;
  let applyingHistory = false;
+ let historyDirty = false;
 
  function post() {
    const html = editor.innerHTML;
@@ -181,8 +201,8 @@ body.dark #editor.dragover { outline-color:#62abf5; }
    }
  }
  function updateHistoryButtons() {
-   if (undobtn) undobtn.disabled = historyIndex <= 0;
-   if (redobtn) redobtn.disabled = historyIndex >= historyEntries.length - 1;
+   if (undobtn) undobtn.disabled = historyIndex <= 0 && !historyDirty;
+   if (redobtn) redobtn.disabled = historyDirty || historyIndex >= historyEntries.length - 1;
  }
  function snapshotNow() {
    if (applyingHistory) return;
@@ -194,6 +214,7 @@ body.dark #editor.dragover { outline-color:#62abf5; }
      if (historyEntries.length > 100) historyEntries.shift();
      historyIndex = historyEntries.length - 1;
    }
+   historyDirty = false;
    updateHistoryButtons();
  }
  function scheduleSnapshot() {
@@ -213,6 +234,7 @@ body.dark #editor.dragover { outline-color:#62abf5; }
    editor.innerHTML = historyEntries[index];
    historyIndex = index;
    applyingHistory = false;
+   historyDirty = false;
    placeCaretAtEnd();
    saveSelection();
    post();
@@ -220,11 +242,11 @@ body.dark #editor.dragover { outline-color:#62abf5; }
    updateHistoryButtons();
  }
  function undo() {
-   if (historyTimer !== null) snapshotNow();
+   if (historyTimer !== null || historyDirty) snapshotNow();
    if (historyIndex > 0) restoreHistory(historyIndex - 1);
  }
  function redo() {
-   if (historyTimer !== null) snapshotNow();
+   if (historyTimer !== null || historyDirty) snapshotNow();
    if (historyIndex < historyEntries.length - 1) restoreHistory(historyIndex + 1);
  }
  function selectionInside() {
@@ -281,8 +303,8 @@ body.dark #editor.dragover { outline-color:#62abf5; }
    post();
    updateToolbar();
  }
- const allowedTags = {P:1,BR:1,DIV:1,SPAN:1,STRONG:1,B:1,EM:1,I:1,U:1,S:1,STRIKE:1,DEL:1,INS:1,BLOCKQUOTE:1,CITE:1,PRE:1,CODE:1,H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,UL:1,OL:1,LI:1,A:1,IMG:1,TABLE:1,THEAD:1,TBODY:1,TFOOT:1,TR:1,TD:1,TH:1,HR:1,SUB:1,SUP:1,CENTER:1,SMALL:1,BIG:1,FONT:1};
- const allowedAttrs = {A:['href','title'],IMG:['src','alt','width','height'],OL:['start'],TD:['colspan','rowspan'],TH:['colspan','rowspan'],BLOCKQUOTE:['type','cite'],FONT:['color','size','face']};
+ const allowedTags = {P:1,BR:1,DIV:1,SPAN:1,STRONG:1,B:1,EM:1,I:1,U:1,S:1,STRIKE:1,DEL:1,INS:1,BLOCKQUOTE:1,CITE:1,PRE:1,CODE:1,H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,UL:1,OL:1,LI:1,A:1,IMG:1,TABLE:1,THEAD:1,TBODY:1,TFOOT:1,TR:1,TD:1,TH:1,HR:1,SUB:1,SUP:1,CENTER:1,SMALL:1};
+ const allowedAttrs = {A:['href','title'],IMG:['src','alt','width','height'],OL:['start'],TD:['colspan','rowspan'],TH:['colspan','rowspan'],BLOCKQUOTE:['type','cite']};
  function safeUrl(value, isImage) {
    const v = String(value || '').trim();
    if (!v) return '';
@@ -456,10 +478,14 @@ body.dark #editor.dragover { outline-color:#62abf5; }
    if (html) insertHtmlWithHistory(sanitizePastedHtml(html));
    else if (text) insertTextWithHistory(text);
  });
- editor.addEventListener('input', function(){ post(); saveSelection(); updateToolbar(); scheduleSnapshot(); });
+ editor.addEventListener('input', function(){ historyDirty = true; updateHistoryButtons(); post(); saveSelection(); updateToolbar(); scheduleSnapshot(); });
  editor.addEventListener('keyup', function(){ saveSelection(); updateToolbar(); });
  editor.addEventListener('mouseup', function(){ saveSelection(); updateToolbar(); });
  document.addEventListener('selectionchange', function(){ saveSelection(); updateToolbar(); });
+ editor.innerHTML = sanitizePastedHtml(initialHtml);
+ historyEntries = [editor.innerHTML];
+ historyIndex = 0;
+ historyDirty = false;
  updateHistoryButtons();
  post();
 })();
@@ -499,6 +525,9 @@ mod tests {
         }
         assert!(doc.contains("sanitizePastedHtml"));
         assert!(doc.contains("insertImageFiles"));
+        assert!(doc.contains("Content-Security-Policy"));
+        assert!(doc.contains("script-src 'nonce-smtp4dev-editor'"));
+        assert!(doc.contains("<script nonce=\"smtp4dev-editor\">"));
     }
 
     #[test]
@@ -520,6 +549,27 @@ mod tests {
         assert!(!cleaned.to_ascii_lowercase().contains("javascript:"));
         assert!(!cleaned.to_ascii_lowercase().contains("onerror"));
         assert!(cleaned.contains("data:image/png;base64,AAAA"));
+    }
+
+    #[test]
+    fn compose_html_rejects_non_image_data_and_event_handlers() {
+        let cleaned = super::sanitize_compose_html(
+            "<p><font color=\"red\">legacy</font><big>big</big><a href=\"data:text/html,evil\">link</a><img src=\"data:image/svg+xml;base64,AAAA\" onerror=\"x()\"></p>",
+        );
+        let lower = cleaned.to_ascii_lowercase();
+        assert!(!lower.contains("font"));
+        assert!(!lower.contains("onerror"));
+        assert!(!lower.contains("data:text/html"));
+        assert!(!lower.contains("data:image/svg+xml"));
+    }
+
+    #[test]
+    fn editor_document_sanitizes_initial_html_before_innerhtml_assignment() {
+        let doc = editor_document("<img src=x onerror=alert(1)>", false);
+        let assign = doc.find("editor.innerHTML = sanitizePastedHtml(initialHtml);").expect("sanitised assignment");
+        let declaration = doc.find("const initialHtml = ").expect("initial declaration");
+        assert!(declaration < assign);
+        assert!(!doc.contains("editor.innerHTML = initialHtml"));
     }
 }
 
@@ -594,12 +644,19 @@ mod platform {
             set_style(&surface.container, "top", &format!("{}px", inner.y));
             set_style(&surface.container, "width", &format!("{}px", inner.w));
             set_style(&surface.container, "height", &format!("{}px", inner.h));
-            if surface.revision != spec.revision || surface.dark != spec.dark {
+            if surface.revision != spec.revision {
                 surface.revision = spec.revision;
                 surface.dark = spec.dark;
                 surface.initial_html = spec.initial_html.clone();
                 let doc = editor_document(&spec.initial_html, spec.dark);
                 let _ = surface.iframe.set_attribute("srcdoc", &doc);
+            } else if surface.dark != spec.dark {
+                surface.dark = spec.dark;
+                if let Some(doc) = surface.iframe.content_document() {
+                    if let Some(body) = doc.body() {
+                        body.set_class_name(if spec.dark { "dark" } else { "" });
+                    }
+                }
             }
         });
     }
@@ -764,7 +821,7 @@ mod platform {
                 return;
             }
             let surface = state.surface.as_mut().expect("surface exists");
-            if surface.revision != spec.revision || surface.dark != spec.dark {
+            if surface.revision != spec.revision {
                 surface.revision = spec.revision;
                 surface.dark = spec.dark;
                 if let Ok(mut latest) = LATEST_HTML.lock() {
@@ -772,6 +829,13 @@ mod platform {
                 }
                 let doc = editor_document(&spec.initial_html, spec.dark);
                 let _ = surface.webview.load_html(&doc);
+            } else if surface.dark != spec.dark {
+                surface.dark = spec.dark;
+                let script = format!(
+                    "if (document.body) document.body.classList.toggle('dark', {});",
+                    if spec.dark { "true" } else { "false" }
+                );
+                let _ = surface.webview.evaluate_script(&script);
             }
             if surface.bounds != Some(tuple) {
                 surface.bounds = Some(tuple);

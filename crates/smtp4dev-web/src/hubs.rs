@@ -2,7 +2,7 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use smtp4dev_core::runtime::AppState;
@@ -105,7 +105,11 @@ fn handle_client_frame(frame: &str) -> Option<String> {
 }
 
 pub fn unauthorized() -> Response {
-    let mut resp = (StatusCode::UNAUTHORIZED, "Login required").into_response();
-    resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"smtp4dev\""));
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"smtp4dev\", charset=\"UTF-8\""),
+    );
     resp
 }

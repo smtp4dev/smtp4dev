@@ -15,8 +15,20 @@ impl DesktopApp {
         let api = self.api.clone();
         let tx = self.tx.clone();
         let page = self.sessions_page.max(1);
+        let sort_col = match self.sessions_sort_col.min(5) {
+            0 => "started",
+            1 => "client",
+            2 => "messages",
+            3 => "size",
+            4 => "ended",
+            _ => "status",
+        };
+        let sort_desc = self.sessions_sort_desc;
         spawn(tx, async move {
-            Msg::Sessions(api.get_json::<Paged<SessionSummary>>(&format!("/api/Sessions?page={}&pageSize=50", page)).await)
+            Msg::Sessions(api.get_json::<Paged<SessionSummary>>(&format!(
+                "/api/Sessions?page={}&pageSize=50&sortColumn={}&sortIsDescending={}",
+                page, sort_col, sort_desc
+            )).await)
         });
         cx.notify();
     }
@@ -29,9 +41,10 @@ impl DesktopApp {
         let api = self.api.clone();
         let tx = self.tx.clone();
         let id_task = id.clone();
+        let encoded_id = encode(&id_task);
         spawn(tx, async move {
-            let detail = api.get_json::<SessionDetail>(&format!("/api/Sessions/{}", id_task)).await;
-            let log = api.get_text(&format!("/api/Sessions/{}/log", id_task)).await;
+            let detail = api.get_json::<SessionDetail>(&format!("/api/Sessions/{}", encoded_id)).await;
+            let log = api.get_text(&format!("/api/Sessions/{}/log", encoded_id)).await;
             Msg::SessionDetail { id: id_task, detail, log }
         });
     }
@@ -39,39 +52,44 @@ impl DesktopApp {
     fn delete_session(&mut self, id: String, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let tx = self.tx.clone();
+        let tx_done = tx.clone();
         let id_task = id.clone();
+        let encoded_id = encode(&id_task);
         spawn(tx, async move {
-            let res = api.delete(&format!("/api/Sessions/{}", id_task)).await;
-            Msg::ActionDone {
+            let res = api.delete(&format!("/api/Sessions/{}", encoded_id)).await;
+            let _ = tx_done.send(Msg::ActionDone {
                 ok: res.is_ok(),
                 title: if res.is_ok() { "Session deleted".into() } else { "Delete failed".into() },
                 body: res.err().unwrap_or_default(),
-            }
+            });
+            Msg::Tick
         });
         if self.selected_session.as_deref() == Some(id.as_str()) {
             self.selected_session = None;
             self.session_detail = None;
             self.session_log.clear();
         }
-        self.refresh_sessions(cx);
+        cx.notify();
     }
 
     fn clear_sessions(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let tx = self.tx.clone();
+        let tx_done = tx.clone();
         spawn(tx, async move {
             let res = api.delete("/api/Sessions/*").await;
-            Msg::ActionDone {
+            let _ = tx_done.send(Msg::ActionDone {
                 ok: res.is_ok(),
                 title: if res.is_ok() { "Sessions cleared".into() } else { "Clear failed".into() },
                 body: res.err().unwrap_or_default(),
-            }
+            });
+            Msg::Tick
         });
         self.selected_session = None;
         self.session_detail = None;
         self.session_log.clear();
         self.sessions_page = 1;
-        self.refresh_sessions(cx);
+        cx.notify();
     }
 
     pub(crate) fn refresh_logs(&mut self, cx: &mut Context<Self>) {
@@ -287,7 +305,7 @@ impl DesktopApp {
                                 h_flex().id("messages-analysis-progress").items_center().gap_1().px_1()
                                     .child(Spinner::new("messages-analysis-spinner").small())
                                     .child(div().text_xs().text_color(colors.neutral_foreground_2)
-                                        .child(format!("Analysing {pending_analysis} message{}", if pending_analysis == 1 { "" } else { "s" }))),
+                                        .child(format!("Analysing {pending_analysis} message{} on this page", if pending_analysis == 1 { "" } else { "s" }))),
                             ))
                             .child(Button::new("messages-mark-all-read").small().subtle()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/finished.svg"), colors.neutral_foreground_1))
@@ -841,7 +859,7 @@ impl DesktopApp {
                         let url = if !a.url.trim().is_empty() {
                             a.url.clone()
                         } else {
-                            format!("/api/Messages/{}/part/{}/content?download=true", message_id, a.id)
+                            format!("/api/Messages/{}/part/{}/content?download=true", encode(&message_id), encode(&a.id))
                         };
                         let file_name = a.file_name.clone();
                         Button::new(format!("attachment-{}", a.id)).small().primary().icon(IconName::Attach)
@@ -936,21 +954,9 @@ impl DesktopApp {
     pub(crate) fn render_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.fluent().colors;
         let row_count = self.sessions.results.len();
-        let mut ordered_sessions = self.sessions.results.clone();
+        let ordered_sessions = self.sessions.results.clone();
         let sort_col = self.sessions_sort_col.min(5);
         let sort_desc = self.sessions_sort_desc;
-        ordered_sessions.sort_by(|a, b| {
-            let ord = match sort_col {
-                0 => a.start_date.cmp(&b.start_date),
-                1 => session_client_label(a).to_ascii_lowercase().cmp(&session_client_label(b).to_ascii_lowercase()),
-                2 => a.number_of_messages.cmp(&b.number_of_messages),
-                3 => a.size.cmp(&b.size),
-                4 => a.end_date.clone().unwrap_or_default().cmp(&b.end_date.clone().unwrap_or_default()),
-                5 => session_status_rank(a).cmp(&session_status_rank(b)),
-                _ => std::cmp::Ordering::Equal,
-            };
-            if sort_desc { ord.reverse() } else { ord }
-        });
         let grid_sessions = ordered_sessions.clone();
         let activate_sessions = ordered_sessions.clone();
         let sort_dir = if self.sessions_sort_desc { DataGridSortDirection::Descending } else { DataGridSortDirection::Ascending };
@@ -993,6 +999,8 @@ impl DesktopApp {
             .on_sort_change(cx.listener(|this, sort: &DataGridSort, _, cx| {
                 this.sessions_sort_col = sort.column();
                 this.sessions_sort_desc = matches!(sort.direction(), DataGridSortDirection::Descending);
+                this.sessions_page = 1;
+                this.refresh_sessions(cx);
                 cx.notify();
             }))
             .on_row_activate(cx.listener(move |this, event: &DataGridRowActivation, _, cx| {
@@ -1048,6 +1056,8 @@ impl DesktopApp {
                                     this.sessions_sort_col = idx;
                                     this.sessions_sort_desc = matches!(idx, 0 | 4);
                                 }
+                                this.sessions_page = 1;
+                                this.refresh_sessions(cx);
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -1208,16 +1218,16 @@ impl DesktopApp {
         let mut source_opts = vec![ListboxOption::new("", "All sources")];
         source_opts.extend(self.log_sources.iter().map(|s| ListboxOption::new(s.clone(), s.clone())));
 
-        let mut max_line_chars = 0usize;
+        let mut max_line_cols = 0usize;
         for e in &self.logs {
             for line in e.message.lines() {
-                max_line_chars = max_line_chars.max(line.chars().count());
+                max_line_cols = max_line_cols.max(unicode_width::UnicodeWidthStr::width(line));
             }
             for line in e.exception.lines() {
-                max_line_chars = max_line_chars.max(line.chars().count());
+                max_line_cols = max_line_cols.max(unicode_width::UnicodeWidthStr::width(line));
             }
         }
-        let content_width = (138. + 82. + 150. + 24. + 32. + max_line_chars as f32 * 7.3).max(600.);
+        let content_width = (138. + 82. + 150. + 24. + 32. + max_line_cols as f32 * 7.3).max(600.);
         let entries: Vec<AnyElement> = self.logs.iter().map(|e| {
             let level_color = match e.level.to_ascii_lowercase().as_str() {
                 "error" | "fatal" => colors.status_danger_foreground_1,
@@ -1308,7 +1318,6 @@ impl DesktopApp {
                     Msg::Tick
                 });
                 this.log_clear_dialog.close(window, cx);
-                this.refresh_logs(cx);
                 cx.notify();
             })))
             .child(div().text_sm().child("The server will continue logging new events."));
@@ -2335,6 +2344,37 @@ fn flatten_parts(parts: &[Part]) -> Vec<(usize, Part)> {
 // -------------------------------------------------------------------------
 // Analysis pane
 // -------------------------------------------------------------------------
+fn analysis_summary_text(
+    status: &str,
+    completed: usize,
+    skipped: usize,
+    failed: usize,
+    total: usize,
+    terminal: bool,
+) -> String {
+    if status == "notAnalyzed" {
+        "Not analysed yet".to_string()
+    } else if status == "failed" {
+        format!("Analysis failed ({failed}/{total} categories failed)")
+    } else if terminal && (failed > 0 || status == "partial") {
+        format!(
+            "Analysis complete with failures ({completed} complete, {failed} failed{})",
+            if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }
+        )
+    } else if terminal {
+        if skipped > 0 {
+            format!("Analysis complete ({completed} complete, {skipped} skipped)")
+        } else {
+            format!("Analysis complete ({completed}/{total} categories)")
+        }
+    } else {
+        format!(
+            "Analysis in progress: {completed}/{total} categories complete{}",
+            if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }
+        )
+    }
+}
+
 fn render_analysis(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) -> AnyElement {
     let colors = cx.fluent().colors;
     if let Some(err) = &app.analysis_error {
@@ -2387,19 +2427,10 @@ fn render_analysis(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) -> AnyEle
         .iter()
         .filter(|(_, key, _)| matches!(category_status(key).as_str(), "skipped" | "disabled" | "notApplicable"))
         .count();
-    let summary_text = if status == "complete" || completed + skipped == categories.len() {
-        if skipped > 0 {
-            format!("Analysis complete ({completed} complete, {skipped} skipped)")
-        } else {
-            format!("Analysis complete ({completed}/{} categories)", categories.len())
-        }
-    } else {
-        format!(
-            "Analysis in progress: {completed}/{} categories complete{}",
-            categories.len(),
-            if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }
-        )
-    };
+    let failed = categories.iter().filter(|(_, key, _)| category_status(key) == "failed").count();
+    let terminal = matches!(status.as_str(), "complete" | "partial" | "failed" | "notAnalyzed")
+        || completed + skipped + failed == categories.len();
+    let summary_text = analysis_summary_text(&status, completed, skipped, failed, categories.len(), terminal);
     let mut summary_row = h_flex().px_4().py_2().gap_2().flex_wrap().items_center()
         .border_b_1().border_color(colors.neutral_stroke_2)
         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_2).child(summary_text));
@@ -2416,6 +2447,8 @@ fn render_analysis(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) -> AnyEle
         };
         let color = if cat_status == "complete" {
             BadgeColor::Success
+        } else if cat_status == "failed" {
+            BadgeColor::Danger
         } else if cat_status == "pending" {
             BadgeColor::Warning
         } else {
@@ -2580,4 +2613,34 @@ fn render_validation(validation: Value, analysis_status: &str, colors: gpui_flue
         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{} HTML validation warning(s)", messages.len())))
         .child(v_flex().border_1().border_color(colors.neutral_stroke_2).rounded_md().children(rows))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod analysis_summary_tests {
+    use super::analysis_summary_text;
+
+    #[test]
+    fn failed_and_partial_analyses_are_terminal_not_in_progress() {
+        assert_eq!(
+            analysis_summary_text("partial", 3, 0, 1, 4, true),
+            "Analysis complete with failures (3 complete, 1 failed)"
+        );
+        assert_eq!(
+            analysis_summary_text("failed", 0, 0, 4, 4, true),
+            "Analysis failed (4/4 categories failed)"
+        );
+        assert_eq!(
+            analysis_summary_text("complete", 4, 0, 0, 4, true),
+            "Analysis complete (4/4 categories)"
+        );
+        assert_eq!(
+            analysis_summary_text("complete", 3, 1, 0, 4, true),
+            "Analysis complete (3 complete, 1 skipped)"
+        );
+        assert_eq!(analysis_summary_text("notAnalyzed", 0, 0, 0, 4, true), "Not analysed yet");
+        assert_eq!(
+            analysis_summary_text("pending", 1, 0, 0, 4, false),
+            "Analysis in progress: 1/4 categories complete"
+        );
+    }
 }

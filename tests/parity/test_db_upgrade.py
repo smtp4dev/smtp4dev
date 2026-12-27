@@ -87,6 +87,9 @@ def schema(path):
     for k, v in tables.items():
         s = " ".join(v.replace("\r\n", "\n").split())
         s = re.sub(r"\s+([,)])", r"\1", s)
+        if k == "Messages":
+            # Documented Rust-only persistent IMAP flags extension column.
+            s = s.replace('"ImapFlags" TEXT NULL, ', "")
         normalized[k] = s
     return normalized, migrations
 
@@ -94,6 +97,8 @@ def schema(path):
 def table_shape(path, table):
     con = sqlite3.connect(str(path))
     cols = [(r[1], r[2], r[3], r[4], r[5]) for r in con.execute(f'pragma table_info("{table}")')]
+    if table == "Messages":
+        cols = [c for c in cols if c[0] != "ImapFlags"]
     fks = sorted(tuple(r[2:7]) for r in con.execute(f'pragma foreign_key_list("{table}")'))
     idx = sorted((r[1], r[2], r[3]) for r in con.execute(f'pragma index_list("{table}")'))
     con.close()
@@ -160,7 +165,11 @@ def main():
     check("Fresh .NET and Rust DBs have identical table sets", set(rs) == set(ss), f"only_ref={sorted(set(rs)-set(ss))} only_rust={sorted(set(ss)-set(rs))}")
     check("Fresh .NET and Rust DBs have identical migrations", rm == sm, f"ref={len(rm)} rust={len(sm)}")
     diffs = [t for t in sorted(set(rs) & set(ss)) if rs[t] != ss[t]]
-    check("Fresh .NET and Rust DBs have identical CREATE TABLE SQL (normalized whitespace)", not diffs, f"diffs={diffs}")
+    check("Fresh .NET and Rust DBs have identical CREATE TABLE SQL apart from documented ImapFlags extension", not diffs, f"diffs={diffs}")
+    ref_has_flags = any(c[0] == "ImapFlags" for c in table_shape(data_ref / "database.db", "Messages")[0])
+    rust_cols = [c for c in sqlite3.connect(str(data_rust / "database.db")).execute('pragma table_info("Messages")')]
+    rust_has_flags = any(c[1] == "ImapFlags" for c in rust_cols)
+    check("Rust adds only the documented nullable ImapFlags extension column", not ref_has_flags and rust_has_flags, f"ref={ref_has_flags} rust={rust_has_flags}")
 
     # 4) Table structure (columns, types/nullability/defaults, FKs, indexes) after Rust
     # migrates the old APPDATA DB matches a fresh current reference DB. SQLite keeps

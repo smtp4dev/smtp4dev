@@ -28,14 +28,42 @@ Covered areas:
 
 ## Automated evidence run alongside manual testing
 
-- `python tests/parity/test_gpui_attachment_e2e.py` — `RESULT: ALL PASS`
-- `python tests/parity/test_gpui_html_preview_e2e.py` — `RESULT: ALL PASS`
-- `python tests/parity/test_gpui_notifications_welcome_e2e.py` — `RESULT: ALL PASS`
-- `python tests/parity/test_gpui_basepath_e2e.py` — `RESULT: ALL PASS`
-- `cargo test -p smtp4dev-desktop --lib` — 15 passed, 0 failed
-- `cargo test -p smtp4dev-core --lib` — 10 passed, 0 failed (including POP3 GHSA regression test and HTML doctype compatibility test)
-- `cargo test -p smtp4dev-core --lib model::tests` — null filter-array API compatibility test passed
+Automated commands run for the follow-up review round (all passing):
 
+- `python tests/parity/test_review_regressions.py` - `RESULT: ALL PASS` (routes/case/trailing slashes/lowercase attachment URL, configured-port DTO, v3-shaped Server POST, compact overlay/no `--recreatedb` leakage, restart persistence, baseappdatapath/nousersettings/default APPDATA paths, static-UI auth/Basic scheme/401 shape, offline Swagger under BasePath, IPv6 localhost)
+- `python tests/parity/test_gpui_attachment_e2e.py` - `RESULT: ALL PASS` (now also checks port 0 parity and restart-surviving settings)
+- `python tests/parity/test_gpui_webgl2_fallback_e2e.py` - `RESULT: ALL PASS` (with `navigator.gpu` removed, UI initializes on WebGL2, paints and connects to hub)
+- `python tests/parity/test_gpui_html_preview_e2e.py` - `RESULT: ALL PASS`
+- `python tests/parity/test_gpui_notifications_welcome_e2e.py` - `RESULT: ALL PASS`
+- `python tests/parity/test_gpui_basepath_e2e.py` - `RESULT: ALL PASS`
+- `python tests/parity/test_basepath_parity.py` - `RESULT: ALL PASS`
+- `python tests/parity/test_settings_parity.py` - `RESULT: ALL PASS` (backs up/restores the real `%APPDATA%\\smtp4dev\\appsettings.json` around reference POSTs)
+- `python tests/parity/test_api_operations_parity.py` - `RESULT: ALL PASS`
+- `python tests/parity/test_protocol_parity.py` - `RESULT: ALL PASS`
+- `python tests/parity/test_api_parity.py` (seeded isolated ref+Rust pair) - `RESULT: ALL PASS` (session log-size difference from documented SMTP extensions normalized)
+- `python tests/parity/test_db_upgrade.py` - `RESULT: ALL PASS` (updated for documented nullable `ImapFlags` extension)
+- `cargo test -p smtp4dev-desktop --lib` - 24 passed, 0 failed (route/reply dedup, rich-editor XSS/CSP/allowlist, download filename/filename*/collision, analysis failed/partial summary)
+- `cargo test -p smtp4dev-core --lib` - 13 passed, 0 failed (including POP3 GHSA regression, overlay diff, null filter-array and HTML doctype tests)
+- `cargo test -p smtp4dev-core --test review_fixes` - 12 passed, 0 failed (v3 Server DTO defaults, global sessions sort, IMAP flag reconciliation, DB upgrade/summary tests)
+- `cargo test -p smtp4dev-web --lib` - 1 passed, 0 failed (API/BasePath case-insensitive path normalization)
+- `cargo check --workspace --all-targets --offline --locked` - passed
+
+The manual browser/native checks below were performed through Edge CDP / Win32 automation and screenshots; only the listed automated suites are formal regression coverage. The GPUI browser E2E scripts still drive the canvas by coordinates and are supplemented (not replaced) by the new API/HTTP and Rust unit regressions.
+
+## Adversarial review round (implementation and validation process)
+
+An isolated code review, drop-in parity audit and testing-process audit challenged the implementation and the earlier validation claims. Confirmed issues were fixed:
+
+- **Critical stored XSS in reply quotes:** reply HTML is sanitised with `ammonia` before entering the rich editor, the editor sanitises `initialHtml` before `innerHTML` assignment, and the editor document now has a nonce-based CSP blocking inline event handlers. Compose HTML also rejects non-image `data:` URLs and strips `font`/`big` consistently with the send-time sanitiser.
+- **Settings persistence safety/shape:** saves start from the pre-CLI/environment configuration and persist only a compact non-default overlay, so one-shot flags such as `--recreatedb` and runtime/locked ports cannot become sticky and wipe/restart effects are avoided. `--baseappdatapath` persists into its own appsettings file subject to `--nousersettings`; default APPDATA path persists as before.
+- **Sessions sorting:** sorted server-side before paging with a whitelist and active-session ordering for the Ended column; compact and grid sort controls re-query page 1.
+- **Route/API compatibility:** API/BasePath matching is case-insensitive with optional trailing slashes; lowercase v3 attachment URLs resolve directly; route-supplied message/session IDs are validated and percent-encoded before API calls; settings Back/Forward no longer refetches/overwrites unsaved edits and resets to General, log search uses replace-history and single-event routing; sessions `?page=N` deep links work.
+- **Auth/parity:** `WebAuthenticationRequired` now protects the UI shell, index, favicon and assets as well as API/hub (Swagger remains public); Basic scheme matching is case-insensitive; 401 shape matches the reference realm/charset with empty body. v3-shaped `POST /api/Server` without Rust-only TLS extension fields succeeds. `/api/Server` returns configured ports (including 0) like the reference. `localhost`/wildcard web listeners bind IPv4+IPv6. Swagger redirect is BasePath-aware and the Swagger UI is self-contained offline HTML (OpenAPI JSON includes `servers`).
+- **Editor/UI details:** theme changes update the editor in place without discarding typed content; Undo enables immediately during snapshot debounce; paste/send allowlists align; number fields validate i32 bounds, failed server saves keep "Unsaved changes", and the top-level `users` error renders inline; server-log Clear refreshes after DELETE completes and horizontal width uses Unicode display width; analysis summary treats `failed`/`partial` as terminal and toolbar progress is labelled page-local.
+- **Downloads:** native attachment filenames reject Windows reserved device names, use create-new unique writes (no TOCTOU overwrite), parse RFC 5987 `filename*`, resolve the Windows Downloads known folder/XDG user dir, and the message `.eml` Download uses the same in-place download path.
+- **Browser rendering fallback:** browser/WASM UI uses `WebBackendPreference::Auto` (WebGPU preferred, automatic canvas recreation on WebGL2 when WebGPU/navigator.gpu or adapter initialization is unavailable), documented accordingly and covered by `test_gpui_webgl2_fallback_e2e.py`; existing GPUI E2E wait helpers accept either backend.
+- **Database/version/packaging/docs:** invalid legacy IMAP UIDs are repaired on startup; `\Seen` is reconciled from `IsUnread` after 3.x writes; parity tests document special-use folders and the `ImapFlags` extension; CI builds/uploads WASM and packaging jobs download that artifact; CI now runs parity/browser E2E suites; `build.rs` rebuilds dev versions on git HEAD/index changes; README/RELEASING/parity README document the 4.x version reporting and intentional differences.
+- **Process fixes:** added `test_review_regressions.py` with freshness check, isolated `test_settings_parity.py` from the real APPDATA file, corrected overstated automated-evidence wording in this report, and documented remaining limitations.
 ## Bugs found during manual testing and fixed
 
 1. **Clear mailbox returned HTTP 405** — browser UI deleted `/api/Messages?mailboxName=Default` instead of the v3-compatible `/api/Messages/*?mailboxName=Default`. Fixed and verified count clears to 0.
@@ -76,5 +104,9 @@ Earlier fixes already in the same branch/commit and re-verified logically during
 
 ## Limitations
 
-- No macOS toolchain/hardware was available locally, so macOS native tray and Metal fallback could not be executed here.
+- No macOS toolchain/hardware was available locally, so macOS native tray and Metal fallback (item 12) could not be executed here; it remains dependent on macOS CI/build-asset verification.
+- `/api/v1/swagger.json` is a hand-authored OpenAPI summary (paths + servers) rather than a full NSwag-generated schema with components; API clients requiring full generated schemas are not drop-in compatible for code generation.
+- Pre-3.20 database startup repairs invalid IMAP UIDs, but the reference's MIME metadata/body-text backfill for empty legacy rows is not ported; very old databases may need message re-analysis for full-text/attachment-metadata search.
+- Some manual UI behaviours (browser routing Back/Forward details, rich-editor theme change preserving draft, in-place download click path, analysis failed/partial badges) are covered by unit logic tests and manual checks rather than full browser E2E; existing GPUI browser scripts still use canvas coordinates.
+- The .NET reference ignores `APPDATA` overrides on Windows for its known-folder settings path; `test_settings_parity.py` now backs up/restores the developer file, while other reference-invoking scripts should still be run with that in mind.
 - Mobile/touch layouts and external OAuth2 providers were not part of this manual desktop/browser pass.

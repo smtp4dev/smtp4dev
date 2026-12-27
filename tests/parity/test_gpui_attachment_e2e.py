@@ -227,6 +227,16 @@ def get_server_settings(url):
         return json.loads(response.read().decode("utf-8"))
 
 
+def actual_smtp_port(log_path):
+    """Configured port is 0 in /api/Server parity mode; read the bound port from the log."""
+    import re
+    text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    matches = re.findall(r"SMTP Server is listening on port (\d+)", text)
+    if not matches:
+        raise RuntimeError(f"Could not find bound SMTP port in {log_path}: {text[-1000:]}")
+    return int(matches[-1])
+
+
 def start_server(exe, cwd, label, temp, relay_port, web_port=None):
     restart = web_port is not None
     web_port = web_port or free_port()
@@ -299,9 +309,8 @@ def wait_gpui(page, timeout=90):
         try:
             state = page.evaluate("({title:document.title, canvas:[...document.querySelectorAll('canvas')].some(c=>c.width>0&&c.height>0)})")
             if state and state["title"] == "smtp4dev" and state["canvas"]:
-                gpu = page.evaluate("(async()=>!!(await navigator.gpu.requestAdapter()))()", await_promise=True)
-                if not gpu:
-                    raise RuntimeError("Edge started the page but has no WebGPU adapter")
+                # GPUI prefers WebGPU and automatically falls back to WebGL2,
+                # so a canvas is enough regardless of which backend was chosen.
                 ready = True
                 break
         except Exception:
@@ -460,7 +469,8 @@ def main():
             # Create one SMTP session so the fresh-install getting started
             # dialog is not shown for this established server.
             rust_settings = get_server_settings(rust_url)
-            with smtplib.SMTP("127.0.0.1", int(rust_settings["port"]), timeout=10) as smtp:
+            check("Rust /api/Server reports configured port 0 like reference", rust_settings.get("port") == 0, repr(rust_settings.get("port")))
+            with smtplib.SMTP("127.0.0.1", actual_smtp_port(rust_log_path), timeout=10) as smtp:
                 smtp.quit()
 
             debug_port = free_port()
@@ -550,10 +560,14 @@ def main():
                 str(rust_updated.get("hostName")),
             )
             saved_settings = temp / "data-rust" / "appsettings.json"
+            try:
+                saved_settings_json = json.loads(saved_settings.read_text(encoding="utf-8"))
+            except Exception:
+                saved_settings_json = {}
             check(
                 "GPUI settings save writes the user settings path inside --baseappdatapath",
-                saved_settings.is_file() and expected_host in saved_settings.read_text(encoding="utf-8"),
-                str(saved_settings),
+                saved_settings_json.get("ServerOptions", {}).get("HostName") == expected_host,
+                f"{saved_settings}: {saved_settings_json.get('ServerOptions', {}).get('HostName')!r}",
             )
             page.click(1144, 835)  # Dismiss the settings toast before the detail-flow test.
             time.sleep(0.25)
@@ -565,7 +579,7 @@ def main():
             detail_message["Subject"] = detail_subject
             detail_message.set_content("The plain text message detail.")
             detail_message.add_alternative("<p>The HTML message detail.</p>", subtype="html")
-            with smtplib.SMTP("127.0.0.1", int(rust_updated["port"]), timeout=10) as smtp:
+            with smtplib.SMTP("127.0.0.1", actual_smtp_port(rust_log_path), timeout=10) as smtp:
                 smtp.send_message(detail_message)
 
             list_query = urllib.parse.urlencode({
@@ -815,10 +829,15 @@ def main():
                 and alice.get("defaultMailbox") == "Default",
                 repr(alice),
             )
+            try:
+                saved_settings_json = json.loads(saved_settings.read_text(encoding="utf-8"))
+            except Exception:
+                saved_settings_json = {}
+            saved_file_users = saved_settings_json.get("ServerOptions", {}).get("Users") or []
             check(
                 "GPUI saved user is written to the --baseappdatapath appsettings file",
-                saved_settings.is_file() and "alice" in saved_settings.read_text(encoding="utf-8"),
-                str(saved_settings),
+                any(u.get("username") == "alice" and u.get("password") == "secret" for u in saved_file_users),
+                f"{saved_settings}: {saved_file_users!r}",
             )
             page.click(1144, 835)
             time.sleep(0.25)
@@ -898,6 +917,19 @@ def main():
                 check("GPUI reconnects its SignalR socket after server restart", bool(reconnected.get("requestId")))
             except TimeoutError:
                 check("GPUI reconnects its SignalR socket after server restart", False)
+            try:
+                restarted_settings = get_server_settings(rust_url)
+            except Exception:
+                restarted_settings = {}
+            persisted_users = restarted_settings.get("users") or []
+            persisted_mailboxes = restarted_settings.get("mailboxes") or []
+            check(
+                "GPUI settings saved under --baseappdatapath survive a server restart",
+                restarted_settings.get("hostName") == expected_host
+                and any(u.get("username") == "alice" for u in persisted_users)
+                and any(m.get("name") == "Support" for m in persisted_mailboxes),
+                f"host={restarted_settings.get('hostName')!r} users={persisted_users!r} mailboxes={persisted_mailboxes!r}",
+            )
         finally:
             for page in pages:
                 page.close()

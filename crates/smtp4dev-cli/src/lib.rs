@@ -251,11 +251,13 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
     let mut listeners = Vec::new();
     let mut base_url = String::new();
     for spec in &specs {
-        match bind_web_spec(spec).await {
-            Ok((listener, url)) => {
-                if base_url.is_empty() { base_url = url.clone(); }
-                listeners.push(listener);
-                state.log.info_detailed("Rnwood.Smtp4dev.Program", format!("Now listening on: \"{url}\""), format!("Now listening on: {url}"));
+        match bind_web_specs(spec).await {
+            Ok(bound) => {
+                for (listener, url) in bound {
+                    if base_url.is_empty() { base_url = url.clone(); }
+                    listeners.push(listener);
+                    state.log.info_detailed("Rnwood.Smtp4dev.Program", format!("Now listening on: \"{url}\""), format!("Now listening on: {url}"));
+                }
             }
             Err(e) => {
                 state.log.error("Program", format!("Failed to bind web URL '{}': {e}", spec.url));
@@ -458,7 +460,23 @@ fn build_web_tls(cert: &WebCertConfig) -> Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
-pub async fn bind_web_spec(spec: &WebListenerSpec) -> Result<(WebListener, String)> {
+fn bind_web_socket(ip: IpAddr, dual: bool, port: u16) -> Result<TcpListener> {
+    let domain = match ip { IpAddr::V4(_) => Domain::IPV4, IpAddr::V6(_) => Domain::IPV6 };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if ip.is_ipv6() {
+        socket.set_only_v6(!dual)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&SocketAddr::new(ip, port).into())?;
+    socket.listen(512)?;
+    socket.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(socket.into())?)
+}
+
+/// Bind one configured Kestrel-style URL. `localhost` and wildcard hosts bind
+/// both IPv6/IPv4 (dual-stack where possible) like Kestrel; explicit IPv4/IPv6
+/// literals bind only that family.
+pub async fn bind_web_specs(spec: &WebListenerSpec) -> Result<Vec<(WebListener, String)>> {
     let url = spec.url.trim();
     let lower = url.to_ascii_lowercase();
     let (is_https, rest) = if let Some(r) = lower.strip_prefix("http://") {
@@ -480,13 +498,25 @@ pub async fn bind_web_spec(spec: &WebListenerSpec) -> Result<(WebListener, Strin
     } else {
         (rest, default_port)
     };
-    let (ip, dual) = match host.as_str() {
-        "*" | "+" | "0.0.0.0" => (IpAddr::V4(Ipv4Addr::UNSPECIFIED), false),
-        "" => (IpAddr::V6(Ipv6Addr::UNSPECIFIED), true),
-        "localhost" | "127.0.0.1" => (IpAddr::V4(Ipv4Addr::LOCALHOST), false),
-        "::" => (IpAddr::V6(Ipv6Addr::UNSPECIFIED), true),
-        "::1" => (IpAddr::V6(Ipv6Addr::LOCALHOST), true),
-        h => (h.parse::<IpAddr>().map_err(|_| anyhow!("Invalid host in URL: {url}"))?, false),
+    let host_lower = host.to_ascii_lowercase();
+    // (ip, dual_stack, display_host)
+    let candidates: Vec<(IpAddr, bool, String)> = match host_lower.as_str() {
+        "*" | "+" | "::" => {
+            vec![(IpAddr::V6(Ipv6Addr::UNSPECIFIED), true, "localhost".into())]
+        }
+        "" => vec![(IpAddr::V6(Ipv6Addr::UNSPECIFIED), true, "localhost".into())],
+        "0.0.0.0" => vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false, "0.0.0.0".into())],
+        "localhost" => vec![
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), false, "localhost".into()),
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), false, "localhost".into()),
+        ],
+        "127.0.0.1" => vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), false, "127.0.0.1".into())],
+        "::1" => vec![(IpAddr::V6(Ipv6Addr::LOCALHOST), false, "[::1]".into())],
+        h => {
+            let ip = h.parse::<IpAddr>().map_err(|_| anyhow!("Invalid host in URL: {url}"))?;
+            let display = if ip.is_ipv6() { format!("[{h}]") } else { h.to_string() };
+            vec![(ip, false, display)]
+        }
     };
     let tls = if is_https {
         let cert = spec.cert.as_ref().ok_or_else(|| anyhow!("Unable to configure HTTPS endpoint for '{url}'. No server certificate was specified."))?;
@@ -494,36 +524,67 @@ pub async fn bind_web_spec(spec: &WebListenerSpec) -> Result<(WebListener, Strin
     } else {
         None
     };
-    let domain = match ip { IpAddr::V4(_) => Domain::IPV4, IpAddr::V6(_) => Domain::IPV6 };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    if ip.is_ipv6() { socket.set_only_v6(!dual)?; }
-    socket.set_reuse_address(true)?;
-    socket.bind(&SocketAddr::new(ip, port).into())?;
-    socket.listen(512)?;
-    socket.set_nonblocking(true)?;
-    let listener = TcpListener::from_std(socket.into())?;
-    let bound_addr = listener.local_addr()?;
-    let actual_port = bound_addr.port();
-    let display_host = if host == "localhost" { "localhost" } else if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) || ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) { if ip.is_ipv6() { "localhost" } else { "0.0.0.0" } } else { host.as_str() };
     let scheme = if is_https { "https" } else { "http" };
-    let url_out = format!("{scheme}://{display_host}:{actual_port}");
-    let web_listener = match tls {
-        Some(acceptor) => WebListener::Tls(TlsWebListener { inner: listener, acceptor }),
-        None => WebListener::Plain(listener),
-    };
-    let _ = bound_addr;
-    Ok((web_listener, url_out))
+    let mut bound = Vec::new();
+    let mut actual_port = port;
+    let mut first_error: Option<anyhow::Error> = None;
+    let wildcard_dual = matches!(host_lower.as_str(), "*" | "+" | "::" | "");
+    for (index, (ip, dual, display_host)) in candidates.iter().enumerate() {
+        let listener = match bind_web_socket(*ip, *dual, actual_port) {
+            Ok(listener) => listener,
+            Err(error) => {
+                if wildcard_dual && index == 0 {
+                    // IPv6 may be unavailable (e.g. minimal container): fall back
+                    // to IPv4 wildcard like Kestrel.
+                    if let Ok(listener) = bind_web_socket(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false, actual_port) {
+                        let addr = listener.local_addr()?;
+                        actual_port = addr.port();
+                        let url_out = format!("{scheme}://0.0.0.0:{actual_port}");
+                        let web_listener = match tls.as_ref() {
+                            Some(acceptor) => WebListener::Tls(TlsWebListener { inner: listener, acceptor: acceptor.clone() }),
+                            None => WebListener::Plain(listener),
+                        };
+                        bound.push((web_listener, url_out));
+                        first_error = None;
+                        continue;
+                    }
+                }
+                if index == 0 && candidates.len() > 1 {
+                    // localhost without IPv6: continue with the IPv4 candidate.
+                    first_error = Some(error);
+                    continue;
+                }
+                first_error = Some(error);
+                break;
+            }
+        };
+        let addr = listener.local_addr()?;
+        if actual_port == 0 {
+            actual_port = addr.port();
+        }
+        let url_out = format!("{scheme}://{display_host}:{actual_port}");
+        let web_listener = match tls.as_ref() {
+            Some(acceptor) => WebListener::Tls(TlsWebListener { inner: listener, acceptor: acceptor.clone() }),
+            None => WebListener::Plain(listener),
+        };
+        bound.push((web_listener, url_out));
+        first_error = None;
+    }
+    if bound.is_empty() {
+        return Err(first_error.unwrap_or_else(|| anyhow!("Failed to bind web URL '{url}'")));
+    }
+    Ok(bound)
 }
 
 pub async fn bind_web_url(url: &str) -> Result<(TcpListener, SocketAddr, String)> {
-    let (listener, url_out) = bind_web_spec(&WebListenerSpec { url: url.to_string(), cert: None }).await?;
-    match listener {
-        WebListener::Plain(l) => {
+    let bound = bind_web_specs(&WebListenerSpec { url: url.to_string(), cert: None }).await?;
+    for (listener, url_out) in bound {
+        if let WebListener::Plain(l) = listener {
             let addr = l.local_addr()?;
-            Ok((l, addr, url_out))
+            return Ok((l, addr, url_out));
         }
-        WebListener::Tls(_) => unreachable!(),
     }
+    unreachable!()
 }
 
 pub async fn stop_app(mut app: RunningApp) {

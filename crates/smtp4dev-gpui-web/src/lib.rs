@@ -22,6 +22,11 @@ pub fn start() {
     let base_path = api_base_path(&path);
     let api_base = format!("{origin}{base_path}");
 
+    // `single_threaded_web()` constructs gpui_platform_web::WebPlatform with
+    // WebBackendPreference::Auto: it tries browser WebGPU first and
+    // automatically recreates the canvas on WebGL2 if WebGPU/navigator.gpu or
+    // adapter initialization is unavailable. The WebGL2 fallback is covered by
+    // tests/parity/test_gpui_webgl2_fallback_e2e.py.
     gpui_platform::single_threaded_web()
         .with_assets(smtp4dev_desktop::AppAssets)
         .run(move |cx| {

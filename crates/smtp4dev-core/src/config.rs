@@ -225,6 +225,11 @@ pub struct Settings {
     pub desktop: DesktopOptions,
     pub client: ClientOptions,
     pub raw: Value,
+    /// Configuration tree after loading defaults + the user settings file,
+    /// before environment/CLI overrides. Persisting editable settings starts
+    /// from this tree so one-shot/overridden runtime options (for example
+    /// `--recreatedb`) are never accidentally written into the user file.
+    pub base_raw: Value,
     pub data_dir: PathBuf,
     pub content_root: PathBuf,
     pub editable_settings_path: Option<PathBuf>,
@@ -772,6 +777,7 @@ pub fn load_settings(cli: &CliOptions, content_root_override: Option<&Path>, is_
             }
         }
     }
+    let base_raw = root.clone();
     // 3. environment variables
     apply_env(&mut root);
     // 4. command line
@@ -799,14 +805,21 @@ pub fn load_settings(cli: &CliOptions, content_root_override: Option<&Path>, is_
     }
 
     let mut settings = settings_from_value(&root, data_dir.clone(), content_root, cli, is_desktop)?;
-    // When an explicit --baseappdatapath is supplied, persist to the same
-    // user-settings file that startup reads, so saved changes survive restart.
-    settings.editable_settings_path = if cli.base_app_data_path.as_deref().filter(|s| !s.is_empty()).is_some() {
+    settings.base_raw = base_raw;
+    settings.editable_settings_path = resolve_editable_settings_path(cli, &data_dir);
+    Ok(settings)
+}
+
+/// When an explicit --baseappdatapath is supplied (and user settings are
+/// enabled), persist to the same user-settings file that startup reads, so
+/// saved changes survive restart. `--nousersettings` keeps the reference
+/// behaviour of targeting the default APPDATA settings file.
+fn resolve_editable_settings_path(cli: &CliOptions, data_dir: &Path) -> Option<PathBuf> {
+    if !cli.no_user_settings && cli.base_app_data_path.as_deref().filter(|s| !s.is_empty()).is_some() {
         Some(data_dir.join("appsettings.json"))
     } else {
         get_editable_settings_path(cli.no_user_settings)
-    };
-    Ok(settings)
+    }
 }
 
 
@@ -841,6 +854,7 @@ pub fn reload_settings_from_raw(old: &Settings) -> Result<Settings> {
     };
     let mut settings =
         settings_from_value(&old.raw, old.data_dir.clone(), old.content_root.clone(), &cli, old.desktop_options_hint())?;
+    settings.base_raw = old.base_raw.clone();
     settings.editable_settings_path = old.editable_settings_path.clone();
     Ok(settings)
 }
@@ -944,6 +958,7 @@ fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cl
         desktop,
         client,
         raw: raw.clone(),
+        base_raw: raw.clone(),
         data_dir,
         content_root,
         editable_settings_path: None,
@@ -1330,16 +1345,79 @@ fn parse_mailboxes(v: &Value) -> Result<Vec<MailboxOptions>> {
     Ok(out)
 }
 
+fn first_lower_setting_key(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn setting_is_locked(
+    locked: &std::collections::BTreeMap<String, String>,
+    section: &str,
+    key: &str,
+) -> bool {
+    let camel = first_lower_setting_key(key);
+    let candidate = match section {
+        "ServerOptions" => camel,
+        "RelayOptions" => format!("relay{camel}"),
+        "DesktopOptions" => format!("desktop{camel}"),
+        _ => camel,
+    };
+    locked.keys().any(|k| k.eq_ignore_ascii_case(&candidate) || k.eq_ignore_ascii_case(key))
+}
+
+fn settings_defaults_root(settings: &Settings) -> Value {
+    let content_file = settings.content_root.join("appsettings.json");
+    let text = std::fs::read_to_string(content_file).unwrap_or_else(|_| DEFAULT_APPSETTINGS.to_string());
+    parse_jsonc(&text).unwrap_or_else(|_| Value::Object(Map::new()))
+}
+
+fn value_overlay_diff(value: &Value, defaults: &Value) -> Option<Value> {
+    if value == defaults {
+        return None;
+    }
+    match (value, defaults) {
+        (Value::Object(values), Value::Object(default_values)) => {
+            let mut out = Map::new();
+            for (key, val) in values {
+                match default_values.get(key) {
+                    Some(def) => {
+                        if let Some(changed) = value_overlay_diff(val, def) {
+                            out.insert(key.clone(), changed);
+                        }
+                    }
+                    None => {
+                        out.insert(key.clone(), val.clone());
+                    }
+                }
+            }
+            if out.is_empty() { None } else { Some(Value::Object(out)) }
+        }
+        _ => Some(value.clone()),
+    }
+}
+
 /// Persist editable settings to the reference-compatible user settings path in the same section layout as .NET.
-pub fn persist_settings(settings: &Settings, server: &ServerDto) -> Result<()> {
-    let mut root = settings.raw.clone();
+pub fn persist_settings(
+    settings: &Settings,
+    server: &ServerDto,
+    locked: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    // Start from the configuration loaded from defaults + the existing user
+    // file, not the runtime-merged tree: CLI/environment overrides (including
+    // one-shot options such as RecreateDb) must not become sticky on disk.
+    let mut root = settings.base_raw.clone();
     let old_s = root.get("ServerOptions").cloned().unwrap_or(Value::Object(Map::new()));
     let mut s = Map::new();
     for (k, v) in old_s.as_object().cloned().unwrap_or_default() {
         s.insert(k, v);
     }
     let mut put = |key: &str, value: Value| {
-        s.insert(key.to_string(), value);
+        if !setting_is_locked(locked, "ServerOptions", key) {
+            s.insert(key.to_string(), value);
+        }
     };
     put("LockSettings", json!(settings.server.lock_settings));
     put("Port", json!(server.port));
@@ -1391,19 +1469,34 @@ pub fn persist_settings(settings: &Settings, server: &ServerDto) -> Result<()> {
     for (k, v) in old_r.as_object().cloned().unwrap_or_default() {
         r.insert(k, v);
     }
-    r.insert("SmtpServer".into(), json!(server.relay_smtp_server));
-    r.insert("SmtpPort".into(), json!(server.relay_smtp_port));
-    r.insert("AutomaticEmails".into(), json!(server.relay_automatic_emails));
-    r.insert("AutomaticRelayExpression".into(), json!(server.relay_automatic_relay_expression));
-    r.insert("SenderAddress".into(), json!(server.relay_sender_address));
-    r.insert("Login".into(), json!(server.relay_login));
+    let mut put_relay = |key: &str, value: Value| {
+        if !setting_is_locked(locked, "RelayOptions", key) {
+            r.insert(key.to_string(), value);
+        }
+    };
+    put_relay("SmtpServer", json!(server.relay_smtp_server));
+    put_relay("SmtpPort", json!(server.relay_smtp_port));
+    put_relay("AutomaticEmails", json!(server.relay_automatic_emails));
+    put_relay("AutomaticRelayExpression", json!(server.relay_automatic_relay_expression));
+    put_relay("SenderAddress", json!(server.relay_sender_address));
+    put_relay("Login", json!(server.relay_login));
     if let Some(p) = &server.relay_password {
-        r.insert("Password".into(), json!(p));
+        put_relay("Password", json!(p));
     }
-    r.insert("TlsMode".into(), json!(server.relay_tls_mode));
+    put_relay("TlsMode", json!(server.relay_tls_mode));
     root["RelayOptions"] = Value::Object(r);
 
-    root["DesktopOptions"] = json!({"MinimiseToTrayIcon": server.desktop_minimise_to_tray_icon});
+    if !setting_is_locked(locked, "DesktopOptions", "MinimiseToTrayIcon") {
+        let mut d = root
+            .get("DesktopOptions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        d.insert("MinimiseToTrayIcon".into(), json!(server.desktop_minimise_to_tray_icon));
+        root["DesktopOptions"] = Value::Object(d);
+    } else if !root.get("DesktopOptions").is_some_and(Value::is_object) {
+        root["DesktopOptions"] = Value::Object(Map::new());
+    }
 
     let file = settings
         .editable_settings_path
@@ -1414,7 +1507,12 @@ pub fn persist_settings(settings: &Settings, server: &ServerDto) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Creating settings directory {}", parent.display()))?;
     }
-    let text = serde_json::to_string_pretty(&root)?;
+    // Write only the non-default overlay so saving once does not freeze all
+    // current defaults into the user file (matching the reference's compact
+    // appsettings.json shape and keeping future default changes effective).
+    let defaults_root = settings_defaults_root(settings);
+    let overlay = value_overlay_diff(&root, &defaults_root).unwrap_or_else(|| Value::Object(Map::new()));
+    let text = serde_json::to_string_pretty(&overlay)?;
     std::fs::write(&file, text).with_context(|| format!("Saving settings to {}", file.display()))?;
     Ok(())
 }
@@ -1422,4 +1520,54 @@ pub fn persist_settings(settings: &Settings, server: &ServerDto) -> Result<()> {
 pub fn resolve_relative_to_data_dir(data_dir: &Path, path: &str) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
+}
+
+#[cfg(test)]
+mod editable_settings_path_tests {
+    use super::value_overlay_diff;
+    use serde_json::json;
+
+    #[test]
+    fn overlay_only_persists_values_that_differ_from_defaults() {
+        let defaults = json!({
+            "ServerOptions": {"Port": 25, "HostName": "localhost", "Users": []},
+            "RelayOptions": {"SmtpServer": ""},
+            "Serilog": {"MinimumLevel": "Information"}
+        });
+        let changed = json!({
+            "ServerOptions": {"Port": 0, "HostName": "audit-host", "Users": [{"username": "alice"}]},
+            "RelayOptions": {"SmtpServer": ""},
+            "Serilog": {"MinimumLevel": "Information"},
+            "CustomSection": {"Keep": true}
+        });
+        let overlay = value_overlay_diff(&changed, &defaults).unwrap();
+        assert_eq!(overlay, json!({
+            "ServerOptions": {"Port": 0, "HostName": "audit-host", "Users": [{"username": "alice"}]},
+            "CustomSection": {"Keep": true}
+        }));
+        assert!(value_overlay_diff(&defaults, &defaults).is_none());
+    }
+
+    use super::resolve_editable_settings_path;
+    use super::CliOptions;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn baseappdatapath_persists_into_data_dir_unless_nousersettings() {
+        let data_dir = Path::new("smtp4dev-data");
+        let expected = data_dir.join("appsettings.json");
+        let cli = CliOptions {
+            base_app_data_path: Some("smtp4dev-data".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_editable_settings_path(&cli, data_dir), Some(expected.clone()));
+        let cli_no_settings = CliOptions {
+            base_app_data_path: Some("smtp4dev-data".into()),
+            no_user_settings: true,
+            ..Default::default()
+        };
+        let path = resolve_editable_settings_path(&cli_no_settings, data_dir);
+        assert_ne!(path, Some(expected));
+        assert!(path.is_some());
+    }
 }
