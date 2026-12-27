@@ -1,4 +1,4 @@
-//! Message analysis: bundled Rspamd/Harper WASI scanners, server-side HTML checks (Boa JS
+//! Message analysis: bundled Rspamd WASI scanner, native Harper grammar checker, server-side HTML checks (Boa JS
 //! engine), unified runner and background queue semantics matching PR #2201.
 use crate::config::{ServerOptions, DEFAULT_APPSETTINGS};
 use crate::db::{MessageDb, SpamUpdate};
@@ -90,6 +90,7 @@ impl RspamdService {
         if !runtime_dir.is_dir() { bail!("Rspamd WASI runtime directory not found: {}", runtime_dir.display()); }
         let mut config_engine = wasmtime::Config::new();
         config_engine.wasm_exceptions(true);
+        config_engine.consume_fuel(true);
         let engine = Engine::new(&config_engine)?;
         let module = Module::from_file(&engine, wasm)?;
         let mut linker = Linker::<WasiP1Ctx>::new(&engine);
@@ -113,6 +114,7 @@ impl RspamdService {
             candidates.push(cwd.join("rspamd-wasi"));
             candidates.push(cwd.join("assets").join("rspamd-wasi"));
         }
+        #[cfg(debug_assertions)]
         candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/rspamd-wasi"));
         for dir in candidates {
             let wasm = dir.join("rspamd-wasi-scan.wasm");
@@ -126,9 +128,14 @@ impl RspamdService {
 
     pub async fn check(&self, data: &[u8]) -> Result<Option<RspamdScanResult>> {
         let Some(inner) = self.inner.clone() else { return Ok(None) };
+        const MAX_RSPAMD_INPUT: usize = 50 * 1024 * 1024;
+        if data.len() > MAX_RSPAMD_INPUT { bail!("Message exceeds Rspamd scanner input limit"); }
         let permit = inner.semaphore.clone().acquire_owned().await?;
         let data = data.to_vec();
-        let json = tokio::task::spawn_blocking(move || { let _permit = permit; inner.scan_rspamd(&data) }).await??;
+        let json = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::task::spawn_blocking(move || { let _permit = permit; inner.scan_rspamd(&data) }),
+        ).await.map_err(|_| anyhow!("Rspamd WASI scan timed out"))???;
         Ok(Some(parse_rspamd_response(&json)?))
     }
 
@@ -149,6 +156,7 @@ impl RspamdInner {
     fn scan_rspamd(&self, data: &[u8]) -> Result<String> {
         let temp_dir = std::env::temp_dir().join("smtp4dev-rspamd-wasm").join(Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(&temp_dir)?;
+        let _guard = TempDirGuard(temp_dir.clone());
         let result = (|| -> Result<String> {
             let input = temp_dir.join("message.eml");
             let output = temp_dir.join("result.json");
@@ -172,6 +180,7 @@ impl RspamdInner {
             builder.preopened_dir(&self.runtime_dir, "/", FsPerms::ReadOnly)?;
             let wasi = builder.build_p1();
             let mut store = Store::new(&self.engine, wasi);
+            store.set_fuel(100_000_000_000).map_err(|e| anyhow!("Setting Rspamd WASI fuel failed: {e}"))?;
             let instance = self.linker.instantiate(&mut store, &self.module)?;
             let start = instance.get_typed_func::<(), ()>(&mut store, "_start").map_err(|_| anyhow!("Rspamd WASI module exports no _start"))?;
             let call = start.call(&mut store, ());
@@ -191,8 +200,14 @@ impl RspamdInner {
             serde_json::from_str::<Value>(&json).context("Rspamd output was not valid JSON")?;
             Ok(json)
         })();
-        let _ = std::fs::remove_dir_all(&temp_dir);
         result
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -298,130 +313,94 @@ pub fn parse_rspamd_response(json: &str) -> Result<RspamdScanResult> {
 }
 
 // ---------------------------------------------------------------------------
-// Harper grammar WASI scanner
+// Harper grammar checker (native harper-core integration)
 // ---------------------------------------------------------------------------
 
 pub struct HarperService {
-    engine: Engine,
-    module: Module,
-    linker: Linker<WasiP1Ctx>,
     semaphore: Arc<Semaphore>,
     pub is_available: bool,
 }
 
 impl HarperService {
-    pub fn new(log: &ServerLog) -> Option<Self> {
-        let Some(wasm) = Self::find_runtime() else {
-            log.info(ANALYSIS_STAGE, "Bundled Harper WASI runtime not found; grammar checking will be skipped");
-            return None;
-        };
-        match Self::build(&wasm) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                log.warn(ANALYSIS_STAGE, format!("Failed to initialise bundled Harper WASI runtime; grammar checking will be skipped: {e}"));
-                None
-            }
-        }
-    }
-
-    fn build(wasm: &Path) -> Result<Self> {
-        let mut config_engine = wasmtime::Config::new();
-        config_engine.wasm_exceptions(true);
-        let engine = Engine::new(&config_engine)?;
-        let module = Module::from_file(&engine, wasm)?;
-        let mut linker = Linker::<WasiP1Ctx>::new(&engine);
-        p1::add_to_linker_sync(&mut linker, |t| t)?;
+    pub fn new(_log: &ServerLog) -> Option<Self> {
         let conc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4) as usize;
-        Ok(Self { engine, module, linker, semaphore: Arc::new(Semaphore::new(conc)), is_available: true })
-    }
-
-    pub fn find_runtime() -> Option<PathBuf> {
-        let mut candidates = Vec::new();
-        if let Ok(dir) = std::env::var("SMTP4DEV_HARPER_WASI_DIR") { if !dir.trim().is_empty() { candidates.push(PathBuf::from(dir)); } }
-        if let Ok(exe) = std::env::current_exe() { if let Some(p) = exe.parent() { candidates.push(p.join("harper-wasi")); } }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("harper-wasi"));
-            candidates.push(cwd.join("assets").join("harper-wasi"));
-        }
-        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/harper-wasi"));
-        for dir in candidates {
-            let wasm = dir.join("harper-wasi-scan.wasm");
-            if wasm.is_file() { return Some(wasm); }
-        }
-        None
+        Some(Self { semaphore: Arc::new(Semaphore::new(conc)), is_available: true })
     }
 
     pub async fn check(&self, text: &str, dialect: &str) -> Result<HarperScanResult> {
         if text.trim().is_empty() {
             return Ok(HarperScanResult { status: "complete".into(), error: None, lints: Vec::new(), count: 0 });
         }
-        let _permit = self.semaphore.acquire().await?;
-        let text = text.to_string();
-        let dialect = if dialect.trim().is_empty() { "american".to_string() } else { dialect.to_string() };
-        let engine = self.engine.clone();
-        let module = self.module.clone();
-        let linker = self.linker.clone();
-        let json = tokio::task::spawn_blocking(move || scan_harper_blocking(&engine, &module, &linker, &text, &dialect)).await??;
-        Ok(parse_harper_response(&json))
-    }
-}
-
-fn scan_harper_blocking(engine: &Engine, module: &Module, linker: &Linker<WasiP1Ctx>, text: &str, dialect: &str) -> Result<String> {
-    let temp_dir = std::env::temp_dir().join("smtp4dev-harper-wasm").join(Uuid::new_v4().simple().to_string());
-    std::fs::create_dir_all(&temp_dir)?;
-    let result = (|| -> Result<String> {
-        let input = temp_dir.join("input.txt");
-        let output = temp_dir.join("result.json");
-        let stderr = temp_dir.join("stderr.log");
-        std::fs::write(&input, text.as_bytes())?;
-        let args = vec!["harper-wasi-scan".to_string(), "--dialect".into(), dialect.to_string()];
-        let mut builder = WasiCtxBuilder::new();
-        builder.args(&args);
-        builder.stdin(InputFile::new(std::fs::File::open(&input)?));
-        builder.stdout(OutputFile::new(std::fs::File::create(&output)?));
-        builder.stderr(OutputFile::new(std::fs::File::create(&stderr)?));
-        let wasi = builder.build_p1();
-        let mut store = Store::new(engine, wasi);
-        let instance = linker.instantiate(&mut store, module)?;
-        let start = instance.get_typed_func::<(), ()>(&mut store, "_start").map_err(|_| anyhow!("Harper WASI module exports no _start"))?;
-        let call = start.call(&mut store, ());
-        let exit_code = match call {
-            Ok(()) => 0,
-            Err(e) => match e.downcast_ref::<I32Exit>() {
-                Some(code) => code.0,
-                None => bail!("Harper WASI check failed: {e}\n{}", read_stderr(&stderr)),
-            },
-        };
-        if exit_code != 0 { bail!("Harper WASI check failed (exit {exit_code}): {}\n{}", "process exited", read_stderr(&stderr)); }
-        if !output.is_file() { bail!("Harper WASI check produced no output"); }
-        let json = std::fs::read_to_string(&output)?.trim().to_string();
-        if json.is_empty() { bail!("Harper WASI check returned an empty result.\n{}", read_stderr(&stderr)); }
-        Ok(json)
-    })();
-    let _ = std::fs::remove_dir_all(&temp_dir);
-    result
-}
-
-pub fn parse_harper_response(json: &str) -> HarperScanResult {
-    let Ok(root) = serde_json::from_str::<Value>(json) else {
-        return HarperScanResult { status: "complete".into(), error: None, lints: Vec::new(), count: 0 };
-    };
-    let mut lints = Vec::new();
-    if let Some(arr) = root.get("lints").and_then(Value::as_array) {
-        for item in arr {
-            let suggestions = item.get("suggestions").and_then(Value::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
-            lints.push(HarperLint {
-                message: item.get("message").and_then(Value::as_str).unwrap_or("").into(),
-                kind: item.get("kind").and_then(Value::as_str).unwrap_or("").into(),
-                problem_text: item.get("problem_text").and_then(Value::as_str).unwrap_or("").into(),
-                suggestions,
-                start: item.get("start").and_then(Value::as_i64).unwrap_or(0) as i32,
-                end: item.get("end").and_then(Value::as_i64).unwrap_or(0) as i32,
-            });
+        const MAX_HARPER_INPUT_CHARS: usize = 1_000_000;
+        let mut text = text.to_string();
+        if text.chars().count() > MAX_HARPER_INPUT_CHARS {
+            text = text.chars().take(MAX_HARPER_INPUT_CHARS).collect();
         }
+        let permit = self.semaphore.clone().acquire_owned().await?;
+        let dialect = if dialect.trim().is_empty() { "american".to_string() } else { dialect.to_string() };
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                scan_harper_native(&text, &dialect)
+            }),
+        ).await.map_err(|_| anyhow!("Harper grammar check timed out"))???;
+        Ok(result)
     }
-    let count = lints.len() as i32;
-    HarperScanResult { status: "complete".into(), error: None, lints, count }
+}
+
+fn harper_dialect(value: &str) -> harper_core::Dialect {
+    match value.to_lowercase().as_str() {
+        "british" => harper_core::Dialect::British,
+        "australian" => harper_core::Dialect::Australian,
+        "canadian" => harper_core::Dialect::Canadian,
+        "indian" => harper_core::Dialect::Indian,
+        _ => harper_core::Dialect::American,
+    }
+}
+
+fn harper_suggestion_text(suggestion: &harper_core::linting::Suggestion) -> String {
+    use harper_core::linting::Suggestion;
+    match suggestion {
+        Suggestion::ReplaceWith(chars) => chars.iter().collect(),
+        Suggestion::InsertAfter(chars) => chars.iter().collect(),
+        Suggestion::Remove => String::new(),
+    }
+}
+
+fn scan_harper_native(text: &str, dialect: &str) -> Result<HarperScanResult> {
+    use harper_core::linting::{LintGroup, Linter as _};
+    use harper_core::spell::FstDictionary;
+    use harper_core::Document;
+
+    let dictionary = FstDictionary::curated();
+    let mut lint_group = LintGroup::new_curated(dictionary.clone(), harper_dialect(dialect));
+    let document = Document::new_plain_english(text, &*dictionary);
+    let source: Vec<char> = text.chars().collect();
+    let lints = lint_group.lint(&document);
+
+    let output_lints: Vec<HarperLint> = lints
+        .into_iter()
+        .map(|lint| {
+            let mut suggestions: Vec<String> = Vec::new();
+            for suggestion in &lint.suggestions {
+                let text = harper_suggestion_text(suggestion).trim().to_string();
+                if !suggestions.iter().any(|existing| existing.eq_ignore_ascii_case(&text)) {
+                    suggestions.push(text);
+                }
+            }
+            HarperLint {
+                message: lint.message.clone(),
+                kind: lint.lint_kind.to_string(),
+                problem_text: lint.get_str(&source),
+                suggestions,
+                start: lint.span.start as i32,
+                end: lint.span.end as i32,
+            }
+        })
+        .collect();
+    let count = output_lints.len() as i32;
+    Ok(HarperScanResult { status: "complete".into(), error: None, lints: output_lints, count })
 }
 
 // ---------------------------------------------------------------------------
@@ -824,10 +803,14 @@ impl AnalysisQueue {
     }
 
     pub fn enqueue(&self, id: Uuid, force_rerun: bool) -> bool {
+        const MAX_QUEUE_DEPTH: usize = 10_000;
         let mut pending = self.pending.lock();
         if pending.contains(&id) {
             if force_rerun { self.rerun.lock().insert(id); }
             return true;
+        }
+        if pending.len() >= MAX_QUEUE_DEPTH {
+            return false;
         }
         pending.insert(id);
         if self.tx.send(id).is_err() {

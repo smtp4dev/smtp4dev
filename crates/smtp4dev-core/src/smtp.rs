@@ -50,6 +50,9 @@ fn bind_listener(ip: IpAddr, port: u16, dual_stack: bool) -> Result<TcpListener>
     if ip.is_ipv6() {
         socket.set_only_v6(!dual_stack)?;
     }
+    // On Windows SO_REUSEADDR permits another process to bind the same port;
+    // only enable quick-restart reuse on Unix.
+    #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     let addr = SocketAddr::new(ip, port);
     socket.bind(&addr.into())?;
@@ -85,9 +88,9 @@ async fn bind_smtp_listeners(opts: &ServerOptions) -> Result<(Vec<TcpListener>, 
 }
 
 impl SmtpServer {
-    pub async fn bind(opts: &ServerOptions) -> Result<Self> {
+    pub async fn bind(opts: &ServerOptions, data_dir: Option<&std::path::Path>) -> Result<Self> {
         let (listeners, port, desc) = bind_smtp_listeners(opts).await?;
-        let tls = if opts.tls_mode != TlsMode::None { Some(Arc::new(build_tls_config(opts)?)) } else { None };
+        let tls = if opts.tls_mode != TlsMode::None { Some(Arc::new(build_tls_config_with_dir(opts, data_dir)?)) } else { None };
         let inner = Arc::new(SmtpInner { opts: opts.clone(), tls });
         Ok(Self { listeners, port, bound_desc: desc, inner })
     }
@@ -121,13 +124,15 @@ async fn accept_loop(listener: TcpListener, inner: Arc<SmtpInner>, state: Arc<Ap
 }
 
 pub fn build_tls_config(opts: &ServerOptions) -> Result<ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let loaded = load_or_generate_certificate(opts)?;
-    let config = ServerConfig::builder().with_no_client_auth().with_single_cert(loaded.certs, loaded.key).context("Building TLS server config")?;
-    Ok(config)
+    build_tls_config_with_dir(opts, None)
 }
 
-fn load_or_generate_certificate(opts: &ServerOptions) -> Result<crate::certstore::LoadedCertificate> {
+pub fn build_tls_config_with_dir(opts: &ServerOptions, data_dir: Option<&std::path::Path>) -> Result<ServerConfig> {
+    let loaded = load_or_generate_certificate(opts, data_dir)?;
+    crate::tls::build_server_config(opts, loaded.certs, loaded.key, Vec::new())
+}
+
+fn load_or_generate_certificate(opts: &ServerOptions, data_dir: Option<&std::path::Path>) -> Result<crate::certstore::LoadedCertificate> {
     let thumbprint = opts.tls_certificate_store_thumbprint.as_deref().unwrap_or("").trim();
     if !thumbprint.is_empty() {
         return crate::certstore::load_store(Some(thumbprint), None, "My", "LocalMachine")
@@ -157,7 +162,9 @@ fn load_or_generate_certificate(opts: &ServerOptions) -> Result<crate::certstore
         return crate::certstore::load_pfx(&cert_bytes, &opts.tls_certificate_password);
     }
     // Self-signed certificate generated and reused per hostname, mirroring CertificateHelper.
-    let data_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    // Store it in the configured data directory (never the process working directory).
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let data_dir = data_dir.map(std::path::Path::to_path_buf).unwrap_or(cwd);
     let hostname = opts.host_name.clone();
     let pfx = data_dir.join("selfsigned-certificate.pfx");
     if pfx.is_file() {
@@ -191,7 +198,8 @@ fn load_or_generate_certificate(opts: &ServerOptions) -> Result<crate::certstore
                         if !pfx.exists() {
                             let key_der = loaded.key.secret_der().to_vec();
                             if let Ok(pfx_bytes) = crate::certstore::write_pfx(first.as_ref(), &key_der) {
-                                let _ = std::fs::write(&pfx, pfx_bytes);
+                                crate::fsutil::write_atomic_private(&pfx, &pfx_bytes)
+                                    .with_context(|| format!("Writing self-signed certificate {}", pfx.display()))?;
                             }
                         }
                         return Ok(loaded);
@@ -204,10 +212,13 @@ fn load_or_generate_certificate(opts: &ServerOptions) -> Result<crate::certstore
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
     let key_der = certified.signing_key.serialize_der();
     let key_pem = certified.signing_key.serialize_pem();
-    let _ = std::fs::write(&cer, certified.cert.der().as_ref());
-    let _ = std::fs::write(&keyfile, key_pem);
+    crate::fsutil::write_atomic_private(&cer, certified.cert.der().as_ref())
+        .with_context(|| format!("Writing self-signed certificate {}", cer.display()))?;
+    crate::fsutil::write_atomic_private(&keyfile, key_pem.as_bytes())
+        .with_context(|| format!("Writing self-signed private key {}", keyfile.display()))?;
     if let Ok(pfx_bytes) = crate::certstore::write_pfx(cert_der.as_ref(), &key_der) {
-        let _ = std::fs::write(&pfx, pfx_bytes);
+        crate::fsutil::write_atomic_private(&pfx, &pfx_bytes)
+            .with_context(|| format!("Writing self-signed PKCS#12 {}", pfx.display()))?;
     }
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
     Ok(crate::certstore::LoadedCertificate { certs: vec![cert_der], key })
@@ -425,7 +436,8 @@ async fn connection_task(stream: TcpStream, peer: SocketAddr, inner: Arc<SmtpInn
     };
     let session_id = db_session.id;
     let keep_sessions = inner.opts.number_of_sessions_to_keep;
-    let _ = state.db.insert_session(&db_session, keep_sessions);
+    let insert_session = db_session.clone();
+    let _ = state.db.run(move |db| db.insert_session(&insert_session, keep_sessions)).await;
 
     let mut session = SessionState {
         id: session_id,
@@ -451,15 +463,19 @@ async fn connection_task(stream: TcpStream, peer: SocketAddr, inner: Arc<SmtpInn
         let Some(tls) = inner.tls.clone() else { return Ok(()) };
         let acceptor = TlsAcceptor::from(tls);
         let tcp = match wire.take_stream() { SmtpStream::Plain(s) => s, SmtpStream::Tls(_) => unreachable!() };
-        match acceptor.accept(tcp).await {
-            Ok(tls_stream) => {
+        match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(tcp)).await {
+            Ok(Ok(tls_stream)) => {
                 wire.set_stream(SmtpStream::Tls(Box::new(tls_stream)));
                 session.secure = true;
                 session.db.client_address = Some(peer.ip().to_string());
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 state.log.warn("Rnwood.Smtp4dev.Server.Smtp4devServer", format!("SMTP implicit TLS handshake failed: {e}"));
                 finalize_session(&state, &mut session, Some(e.to_string()), Some(1), keep_sessions).await;
+                return Ok(());
+            }
+            Err(_) => {
+                finalize_session(&state, &mut session, Some("TLS handshake timed out".into()), Some(1), keep_sessions).await;
                 return Ok(());
             }
         }
@@ -495,7 +511,7 @@ async fn connection_task(stream: TcpStream, peer: SocketAddr, inner: Arc<SmtpInn
                 "isEmpty": true,
                 "text": line
             });
-            match sh.validate_command(command_json, session_json) {
+            match sh.validate_command_async(command_json, session_json).await {
                 HookAction::Accept => {}
                 HookAction::Response(resp) => {
                     if let Err(e) = conn.write_response(resp.code, &resp.message).await {
@@ -557,8 +573,9 @@ async fn finalize_session(state: &AppState, session: &mut SessionState, error: O
     // (0 == None) for every session, so the API serializes "None" normally.
     session.db.session_error_type = Some(error_type.unwrap_or(0));
     session.db.has_bare_line_feed = false;
-    let _ = state.db.update_session(&session.db);
-    let _ = state.db.trim_sessions(keep_sessions);
+    let session_snapshot = session.db.clone();
+    let _ = state.db.run(move |db| db.update_session(&session_snapshot)).await;
+    let _ = state.db.run(move |db| db.trim_sessions(keep_sessions)).await;
     let client = session.db.client_address.clone().unwrap_or_default();
     let now = Utc::now();
     let duration_ms = (now - session.db.start_date).num_microseconds().unwrap_or(0) as f64 / 1000.0;
@@ -818,7 +835,7 @@ impl Conn {
         let sh = self.state.scripting_host().await;
         if !sh.recipient_validation_expression.trim().is_empty() {
             let session_json = self.session.as_api_session();
-            match sh.validate_recipient(&address, session_json) {
+            match sh.validate_recipient_async(&address, session_json).await {
                 HookAction::Accept => {}
                 HookAction::Response(resp) => return Err(VerbError::Response(resp.code, resp.message)),
                 HookAction::Disconnect => return Err(VerbError::Disconnect),
@@ -934,7 +951,7 @@ impl Conn {
             let temp_db = db_message_from_new(&converted, id);
             let api_message = mime::build_message_dto(&temp_db);
             let session_json = self.session.as_api_session();
-            match sh.validate_message(serde_json::to_value(&api_message).unwrap_or(Value::Null), session_json) {
+            match sh.validate_message_async(serde_json::to_value(&api_message).unwrap_or(Value::Null), session_json).await {
                 HookAction::Accept => {}
                 HookAction::Response(resp) => {
                     self.message = None;
@@ -978,8 +995,10 @@ impl Conn {
                 format!("Processing received message for mailbox '\"{mailbox_name}\"' for recipients '{recipient_json}'"),
                 format!("Processing received message for mailbox '{mailbox_name}' for recipients '{recipient_json}'"),
             );
-            let mailbox = self.state.db.ensure_mailbox_and_folders(&mailbox_name)?;
-            let inbox = self.state.db.ensure_folder(&mailbox_name, "INBOX")?;
+            let mailbox_name_db = mailbox_name.clone();
+            let mailbox = self.state.db.run(move |db| db.ensure_mailbox_and_folders(&mailbox_name_db)).await?;
+            let inbox_name_db = mailbox_name.clone();
+            let inbox = self.state.db.run(move |db| db.ensure_folder(&inbox_name_db, "INBOX")).await?;
             let mut msg = mime::convert_message(&inflight.data, Some(&inflight.from), &inflight.recipients, &recipients, inflight.secure, inflight.eight_bit.unwrap_or(false), inflight.has_bare_lf, inflight.received_date)?;
             msg.mailbox_id = mailbox.id;
             msg.mailbox_folder_id = Some(inbox.id);
@@ -1002,7 +1021,7 @@ impl Conn {
                         targets.push(normalized);
                     }
                     let api_val = serde_json::to_value(&api_message).unwrap_or(Value::Null);
-                    for extra in sh.get_auto_relay_recipients(api_val, r, session_json.clone()) {
+                    for extra in sh.get_auto_relay_recipients_async(api_val, r, session_json.clone()).await {
                         targets.push(extra.trim().trim_start_matches('<').trim_end_matches('>').to_string());
                     }
                 }
@@ -1015,9 +1034,12 @@ impl Conn {
                 }
             }
             msg.relay_error = relay_error;
-            let inserted = self.state.db.insert_message(msg, self.inner.opts.number_of_messages_to_keep)?;
+            let keep_messages = self.inner.opts.number_of_messages_to_keep;
+            let inserted = self.state.db.run(move |db| db.insert_message(msg, keep_messages)).await?;
             for r in &relayed {
-                let _ = self.state.db.add_relay(inserted.id, &r.email);
+                let relay_id = inserted.id;
+                let email = r.email.clone();
+                let _ = self.state.db.run(move |db| db.add_relay(relay_id, &email)).await;
             }
             self.state.notify("messageschanged", vec![json!(mailbox_name)]);
             self.state.log.info_detailed(
@@ -1087,14 +1109,15 @@ impl Conn {
             SmtpStream::Tls(_) => return Err(VerbError::Fatal(anyhow!("Connection is already secure"))),
         };
         let acceptor = TlsAcceptor::from(tls);
-        match acceptor.accept(tcp).await {
-            Ok(s) => {
+        match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(tcp)).await {
+            Ok(Ok(s)) => {
                 self.wire.set_stream(SmtpStream::Tls(Box::new(s)));
                 self.wire.buf.clear();
                 self.session.secure = true;
                 Ok(())
             }
-            Err(e) => Err(VerbError::Fatal(anyhow!("TLS handshake failed: {e}"))),
+            Ok(Err(e)) => Err(VerbError::Fatal(anyhow!("TLS handshake failed: {e}"))),
+            Err(_) => Err(VerbError::Fatal(anyhow!("TLS handshake timed out"))),
         }
     }
 
@@ -1288,7 +1311,7 @@ impl Conn {
     async fn validate_credentials(&mut self, username: String, password: String, kind: String, cred_json: Value) -> std::result::Result<AuthResult, VerbError> {
         let session_json = self.session.as_api_session();
         let sh = self.state.scripting_host().await;
-        match sh.validate_credentials(cred_json.clone(), session_json) {
+        match sh.validate_credentials_async(cred_json.clone(), session_json).await {
             CredentialAction::NoScript => {}
             CredentialAction::Result(r) => return Ok(r),
             CredentialAction::Response(resp) => return Err(VerbError::Response(resp.code, resp.message)),
@@ -1306,7 +1329,7 @@ impl Conn {
                     let digest = mac.finalize().into_bytes();
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                     if hex.eq_ignore_ascii_case(&password) { Ok(AuthResult::Success) } else { Ok(AuthResult::Failure) }
-                } else if user.password == password { Ok(AuthResult::Success) } else { Ok(AuthResult::Failure) }
+                } else if crate::config::constant_time_str_eq(&user.password, &password) { Ok(AuthResult::Success) } else { Ok(AuthResult::Failure) }
             }
             "SCRAM-SHA-256" | "SCRAM-SHA-1" => {
                 let Some(user) = self.inner.opts.users.iter().find(|u| u.username.eq_ignore_ascii_case(&username)) else { return Ok(AuthResult::Failure); };

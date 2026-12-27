@@ -41,6 +41,16 @@ fn main() {
     let assembly = assembly_version(&version, &base);
     println!("cargo:rustc-env=SMTP4DEV_BUILD_VERSION={version}");
     println!("cargo:rustc-env=SMTP4DEV_ASSEMBLY_VERSION={assembly}");
+    let rustc = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("rustc {}", env!("CARGO_PKG_VERSION")));
+    println!("cargo:rustc-env=SMTP4DEV_RUSTC_VERSION={rustc}");
 }
 
 fn dev_version(base: &str) -> String {

@@ -21,9 +21,23 @@ pub struct HubEvent {
 }
 
 struct RunningServers {
-    shutdown: Option<watch::Sender<bool>>,
     service_shutdowns: Vec<watch::Sender<bool>>,
     handles: Vec<JoinHandle<()>>,
+}
+
+impl RunningServers {
+    async fn shutdown(&mut self) {
+        for tx in self.service_shutdowns.drain(..) {
+            let _ = tx.send(true);
+        }
+        let handles = std::mem::take(&mut self.handles);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        for mut handle in handles {
+            if tokio::time::timeout_at(deadline, &mut handle).await.is_err() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 pub struct AppState {
@@ -47,6 +61,8 @@ pub struct AppState {
     pub is_editable_file: AtomicBool,
     pub parse_error: RwLock<Option<String>>,
     servers: Mutex<RunningServers>,
+    /// Serializes read-modify-write settings persistence + server restart.
+    pub settings_update_lock: Mutex<()>,
     pub deliver_to_stdout_count: std::sync::atomic::AtomicI32,
     pub cert_available: AtomicBool,
 }
@@ -65,7 +81,7 @@ impl Drop for AbortOnDrop {
 }
 
 impl AppState {
-    pub async fn new(settings: Settings, desktop_app: bool, locked: BTreeMap<String, String>, all_locked: bool, editable_file: bool) -> Arc<Self> {
+    pub async fn new(settings: Settings, desktop_app: bool, locked: BTreeMap<String, String>, all_locked: bool, editable_file: bool) -> Result<Arc<Self>> {
         let log = Arc::new(ServerLog::new(500));
         log.info_detailed(
             "Rnwood.Smtp4dev.Program",
@@ -75,13 +91,13 @@ impl AppState {
         log.info("Rnwood.Smtp4dev.Program", "https://github.com/smtp4dev/smtp4dev");
         log.info_detailed(
             "Rnwood.Smtp4dev.Program",
-            "Rust runtime version: \"rustc 1.101.0\"",
-            "Rust runtime version: rustc 1.101.0",
+            format!("Rust runtime version: \"{}\"", crate::config::RUSTC_VERSION),
+            format!("Rust runtime version: {}", crate::config::RUSTC_VERSION),
         );
         Self::new_with_log(settings, desktop_app, locked, all_locked, editable_file, log).await
     }
 
-    pub async fn new_with_log(settings: Settings, desktop_app: bool, locked: BTreeMap<String, String>, all_locked: bool, editable_file: bool, log: Arc<ServerLog>) -> Arc<Self> {
+    pub async fn new_with_log(settings: Settings, desktop_app: bool, locked: BTreeMap<String, String>, all_locked: bool, editable_file: bool, log: Arc<ServerLog>) -> Result<Arc<Self>> {
         let db_path = if settings.server.database.is_empty() { None } else { Some(crate::config::resolve_relative_to_data_dir(&settings.data_dir, &settings.server.database)) };
         if let Some(p) = &db_path {
             let exists = p.exists();
@@ -95,12 +111,12 @@ impl AppState {
         } else {
             log.info("Unknown", "Using in-memory database for message storage");
         }
-        let db = Arc::new(Database::open_with_log(db_path.as_deref(), settings.server.recreate_db, Some(&log)).expect("initializing database"));
+        let db = Arc::new(Database::open_with_log(db_path.as_deref(), settings.server.recreate_db, Some(&log))?);
         let (queue, rx) = AnalysisQueue::new();
         let rspamd = std::sync::Arc::new(RspamdService::new(&settings.server.spam_scoring_config_path, &log));
         let rspamd_opt = if rspamd.is_available { Some(rspamd) } else { None };
         let harper = HarperService::new(&log).map(Arc::new);
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(4096);
         log.attach_hub(tx.clone());
         let scripting = ScriptingHost::new(&settings.server, &settings.relay);
         let state = Arc::new(Self {
@@ -123,13 +139,14 @@ impl AppState {
             all_locked: AtomicBool::new(all_locked),
             is_editable_file: AtomicBool::new(editable_file),
             parse_error: RwLock::new(None),
-            servers: Mutex::new(RunningServers { shutdown: None, service_shutdowns: Vec::new(), handles: Vec::new() }),
+            servers: Mutex::new(RunningServers { service_shutdowns: Vec::new(), handles: Vec::new() }),
+            settings_update_lock: Mutex::new(()),
             deliver_to_stdout_count: std::sync::atomic::AtomicI32::new(0),
             cert_available: AtomicBool::new(false),
         });
         state.sync_mailboxes().await;
         state.start_analysis_worker(rx).await;
-        state
+        Ok(state)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
@@ -166,19 +183,21 @@ impl AppState {
                 names.push(configured.to_string());
             }
         }
+        let existing_mailboxes = self.db.run(|db| db.mailboxes()).await.unwrap_or_default();
         for name in &names {
-            let mailbox_existed = self.db.mailbox(name).ok().flatten().is_some();
-            if !mailbox_existed {
+            let existing = existing_mailboxes.iter().find(|m| m.name.eq_ignore_ascii_case(name));
+            if existing.is_none() {
                 self.log.info_detailed(
                     "Rnwood.Smtp4dev.Server.Smtp4devServer",
                     format!("Creating mailbox \"{name}\""),
                     format!("Creating mailbox {name}"),
                 );
             }
-            let existing_folders: Vec<String> = self.db.mailbox(name).ok().flatten()
+            let existing_folders: Vec<String> = existing
                 .map(|m| m.folders.iter().filter_map(|f| f.name.clone()).collect())
                 .unwrap_or_default();
-            if let Err(e) = self.db.ensure_mailbox_and_folders(name) {
+            let name_for_db = name.to_string();
+            if let Err(e) = self.db.run(move |db| db.ensure_mailbox_and_folders(&name_for_db)).await {
                 self.log.warn("Rnwood.Smtp4dev.Server.Smtp4devServer", format!("Failed to ensure mailbox '{name}': {e}"));
             } else {
                 for folder in ["INBOX", "Sent"] {
@@ -192,7 +211,8 @@ impl AppState {
                 }
             }
         }
-        if let Ok(deleted) = self.db.delete_mailboxes_not_named(&names) {
+        let names_for_db = names.clone();
+        if let Ok(deleted) = self.db.run(move |db| db.delete_mailboxes_not_named(&names_for_db)).await {
             for name in deleted {
                 self.log.info_detailed(
                     "Rnwood.Smtp4dev.Server.Smtp4devServer",
@@ -204,13 +224,13 @@ impl AppState {
         // Trim messages/sessions according to retention.
         let keep_msgs = settings.number_of_messages_to_keep;
         let keep_sessions = settings.number_of_sessions_to_keep;
-        let _ = self.db.trim_all(keep_msgs, keep_sessions);
-        let _ = self.db.cleanup_orphan_messages();
+        let _ = self.db.run(move |db| db.trim_all(keep_msgs, keep_sessions)).await;
+        let _ = self.db.run(|db| db.cleanup_orphan_messages()).await;
     }
 
     async fn start_analysis_worker(self: &Arc<Self>, rx: tokio::sync::mpsc::UnboundedReceiver<Uuid>) {
         // Backfill existing unanalysed messages.
-        if let Ok(ids) = self.db.analysis_backfill_ids() {
+        if let Ok(ids) = self.db.run(|db| db.analysis_backfill_ids()).await {
             if !ids.is_empty() {
                 self.log.info("MessageAnalysisWorker", format!("Backfilling analysis for {} messages", ids.len()));
                 for id in ids { self.analysis_queue.enqueue(id, false); }
@@ -229,8 +249,13 @@ impl AppState {
     }
 
     pub async fn start_servers(self: &Arc<Self>) {
-        self.stop_servers().await;
+        // Serialize the complete stop/bind/start transition. Concurrent settings
+        // updates cannot double-bind ports or orphan listener tasks.
+        let mut servers = self.servers.lock().await;
+        servers.shutdown().await;
+        self.is_running.store(false, Ordering::SeqCst);
         let opts = self.server_options().await;
+        let data_dir = self.settings.read().await.data_dir.clone();
         let mut shutdowns = Vec::new();
         let mut handles = Vec::new();
 
@@ -243,7 +268,7 @@ impl AppState {
         // SMTP
         {
             let (tx, rx) = watch::channel(false);
-            match crate::smtp::SmtpServer::bind(&opts).await {
+            match crate::smtp::SmtpServer::bind(&opts, Some(&data_dir)).await {
                 Ok(server) => {
                     self.smtp_port.store(server.port, Ordering::SeqCst);
                     self.exception.write().await.take();
@@ -283,7 +308,7 @@ impl AppState {
         // IMAP
         if let Some(port) = opts.imap_port {
             let (tx, rx) = watch::channel(false);
-            match crate::imap::ImapServer::bind(&opts, port).await {
+            match crate::imap::ImapServer::bind(&opts, port, Some(&data_dir)).await {
                 Ok(server) => {
                     *self.imap_port.write().await = Some(server.port);
                     for addr in advertised_addrs(&opts) {
@@ -309,7 +334,7 @@ impl AppState {
         // POP3
         if let Some(port) = opts.pop3_port {
             let (tx, rx) = watch::channel(false);
-            match crate::pop3::Pop3Server::bind(&opts, port).await {
+            match crate::pop3::Pop3Server::bind(&opts, port, Some(&data_dir)).await {
                 Ok(server) => {
                     *self.pop3_port.write().await = Some(server.port);
                     let addr = advertised_addrs(&opts).into_iter().next().unwrap_or_else(|| "::".into());
@@ -330,19 +355,13 @@ impl AppState {
             self.log.info("Rnwood.Smtp4dev.Server.Pop3.Pop3Server", "POP3 server disabled - no port configured");
         }
 
-        let mut servers = self.servers.lock().await;
-        servers.shutdown = None;
         servers.service_shutdowns = shutdowns;
-        servers.handles.extend(handles);
+        servers.handles = handles;
     }
 
     pub async fn stop_servers(&self) {
         let mut servers = self.servers.lock().await;
-        if let Some(tx) = servers.shutdown.take() { let _ = tx.send(true); }
-        for tx in servers.service_shutdowns.drain(..) { let _ = tx.send(true); }
-        for h in servers.handles.drain(..) {
-            h.abort();
-        }
+        servers.shutdown().await;
         self.is_running.store(false, Ordering::SeqCst);
     }
 
@@ -371,13 +390,16 @@ impl AppState {
         if setting.is_empty() { return; }
         let matches = setting == "*" || setting.split(',').map(str::trim).any(|m| m.eq_ignore_ascii_case(mailbox));
         if !matches { return; }
-        use std::io::Write;
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "--- BEGIN SMTP4DEV MESSAGE ---");
-        let _ = stdout.write_all(data);
-        let _ = writeln!(stdout);
-        let _ = writeln!(stdout, "--- END SMTP4DEV MESSAGE ---");
-        let _ = stdout.flush();
+        let data = data.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "--- BEGIN SMTP4DEV MESSAGE ---");
+            let _ = stdout.write_all(&data);
+            let _ = writeln!(stdout);
+            let _ = writeln!(stdout, "--- END SMTP4DEV MESSAGE ---");
+            let _ = stdout.flush();
+        }).await;
         let count = self.deliver_to_stdout_count.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(exit_after) = opts.exit_after_messages {
             if count >= exit_after {
@@ -391,12 +413,12 @@ impl AppState {
 }
 
 async fn analyze_and_save(state: &Arc<AppState>, id: Uuid) -> Option<AnalysisSummary> {
-    let message = state.db.message_by_id(id).ok().flatten()?;
+    let message = state.db.run(move |db| db.message_by_id(id)).await.ok().flatten()?;
     let mailbox = message.mailbox_name.clone();
     let opts = state.server_options().await;
     let previous = message.analysis_status.clone();
     if previous.as_deref() != Some("pending") {
-        let _ = state.db.set_analysis_status(id, "pending");
+        let _ = state.db.run(move |db| db.set_analysis_status(id, "pending")).await;
     }
     if let Some(delay) = analysis::analysis_delay() {
         tokio::time::sleep(delay).await;
@@ -414,11 +436,13 @@ async fn analyze_and_save(state: &Arc<AppState>, id: Uuid) -> Option<AnalysisSum
             symbols: Some(serde_json::to_string(&spam.symbols).unwrap_or_else(|_| "[]".into())),
             thresholds: Some(serde_json::to_string(&spam.thresholds).unwrap_or_else(|_| "{}".into())),
         };
-        let _ = state.db.set_spam(id, &update);
+        let _ = state.db.run(move |db| db.set_spam(id, &update)).await;
     }
     let summary_json = serde_json::to_string(&outcome.summary).unwrap_or_else(|_| "{}".into());
     let results_json = serde_json::to_string(&outcome.results).unwrap_or_else(|_| "{}".into());
-    if let Err(e) = state.db.set_analysis(id, &outcome.summary.status, outcome.summary.warning_count, &summary_json, &results_json) {
+    let status = outcome.summary.status.clone();
+    let warning_count = outcome.summary.warning_count;
+    if let Err(e) = state.db.run(move |db| db.set_analysis(id, &status, warning_count, &summary_json, &results_json)).await {
         state.log.warn("MessageAnalysisService", format!("Failed saving analysis for {id}: {e}"));
     } else if mailbox.is_some() {
         state.update_analysis_change(id, mailbox, &outcome.summary).await;

@@ -168,7 +168,12 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
         recipient_validation_expression: opts.recipient_validation_expression.clone(),
         message_validation_expression: opts.message_validation_expression.clone(),
         disable_ipv6: opts.disable_ipv6,
-        users: opts.users.clone(),
+        users: if editable {
+            opts.users.clone()
+        } else {
+            // Read-only settings cannot be saved; never disclose stored passwords.
+            opts.users.iter().map(|u| UserOptions { password: String::new(), ..u.clone() }).collect()
+        },
         mailboxes: opts.mailboxes.clone(),
         relay_smtp_server: s.relay.smtp_server.clone(),
         relay_smtp_port: s.relay.smtp_port,
@@ -199,22 +204,19 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
     }
 }
 
-fn equals_old(s: &ServerDto, new: &ServerDto, key: &str) -> bool {
-    let old_v = serde_json::to_value(s).unwrap_or_default();
-    let new_v = serde_json::to_value(new).unwrap_or_default();
-    let get = |v: &serde_json::Value, k: &str| -> Option<serde_json::Value> {
-        v.as_object()?.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)).map(|(_, val)| val.clone())
-    };
-    get(&old_v, key) == get(&new_v, key)
-}
-
 pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> std::result::Result<(), (u16, String)> {
+    let _update_guard = state.settings_update_lock.lock().await;
     let editable = !state.all_locked.load(Ordering::SeqCst) && state.is_editable_file.load(Ordering::SeqCst);
     if !editable { return Err((401, "Settings are locked".into())); }
     let current = build_server_dto(state, None).await;
     let locked = state.locked_settings.read().await.clone();
+    let current_json = serde_json::to_value(&current).unwrap_or_default();
+    let update_json = serde_json::to_value(&update).unwrap_or_default();
+    let get = |v: &serde_json::Value, k: &str| -> Option<serde_json::Value> {
+        v.as_object()?.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)).map(|(_, val)| val.clone())
+    };
     for (key, reason) in &locked {
-        if !equals_old(&current, &update, key) {
+        if get(&current_json, key) != get(&update_json, key) {
             return Err((401, format!("The property '{key}' is locked because '{reason}'")));
         }
     }
@@ -249,7 +251,14 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     server.message_validation_expression = update.message_validation_expression.clone();
     server.command_validation_expression = update.command_validation_expression.clone();
     server.disable_ipv6 = update.disable_ipv6;
-    server.users = update.users.clone();
+    server.users = update.users.iter().map(|incoming| {
+        if incoming.password.is_empty() {
+            if let Some(existing) = old_settings.server.users.iter().find(|u| u.username.eq_ignore_ascii_case(&incoming.username)) {
+                return UserOptions { password: existing.password.clone(), ..incoming.clone() };
+            }
+        }
+        incoming.clone()
+    }).collect();
     server.mailboxes = update.mailboxes.clone();
     server.web_authentication_required = update.web_authentication_required;
     server.deliver_messages_to_users_default_mailbox = update.deliver_messages_to_users_default_mailbox;
@@ -310,11 +319,7 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     }
     state.on_settings_changed().await;
     if should_run {
-        if !state.is_running.load(Ordering::SeqCst) {
-            state.restart_servers().await;
-        } else {
-            state.restart_servers().await;
-        }
+        state.restart_servers().await;
     } else {
         state.stop_servers().await;
     }

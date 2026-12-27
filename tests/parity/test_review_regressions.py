@@ -325,11 +325,11 @@ def test_auth_basepath_and_ipv6():
             st, _, spec_body = request(base, "/smtp4dev/api/v1/swagger.json")
             check("swagger OpenAPI stays public", st == 200)
             spec = json.loads(spec_body) if st == 200 else {}
-            check("OpenAPI document is 3.0.0 with reference info and BasePath server URL",
+            check("OpenAPI document is 3.0.0 with reference info and relative BasePath server URL",
                   spec.get("openapi") == "3.0.0"
                   and spec.get("info", {}).get("title") == "smtp4dev"
                   and spec.get("info", {}).get("version") == "v1"
-                  and any("/smtp4dev" in server.get("url", "") for server in spec.get("servers", [])),
+                  and [server.get("url") for server in spec.get("servers", [])] == ["/smtp4dev"],
                   repr((spec.get("openapi"), spec.get("info"), spec.get("servers"))))
             expected_paths = {
                 "/api/ClientSettings", "/api/Mailboxes", "/api/Messages", "/api/Messages/*",
@@ -394,6 +394,9 @@ def test_auth_basepath_and_ipv6():
             check("Swagger UI is embedded offline HTML",
                   st == 200 and b"unpkg.com" not in ui_body and b"swagger-ui/swagger-ui-bundle.js" in ui_body and b"swagger-ui/swagger-ui.css" in ui_body,
                   ui_body[:200].decode("utf-8", "replace"))
+            check("Swagger UI index only rewrites asset attributes",
+                  b"./swagger-ui/./" not in ui_body and b"href=\"./swagger-ui/" in ui_body,
+                  ui_body[:300].decode("utf-8", "replace"))
             st, _, initializer = request(base, "/smtp4dev/api/swagger-ui/swagger-initializer.js")
             check("Swagger UI loads the BasePath OpenAPI URL",
                   st == 200 and b"/smtp4dev/api/v1/swagger.json" in initializer and b"tryItOutEnabled" in initializer,
@@ -408,6 +411,51 @@ def test_auth_basepath_and_ipv6():
             check("uppercase BASIC auth scheme is accepted", request(base, "/smtp4dev/API/Version", headers=uppercase_scheme)[0] == 200)
             check("authenticated UI root and asset load", request(base, "/smtp4dev/", headers=lowercase_scheme)[0] == 200 and request(base, "/smtp4dev/assets/gpui-web/smtp4dev_gpui_web.js", headers=lowercase_scheme)[0] == 200)
             check("API paths remain case-insensitive under BasePath", request(base, "/smtp4dev/api/messages", headers=lowercase_scheme)[0] == 200)
+
+            st, headers, _ = request(base, "/smtp4dev/api/Version", headers=lowercase_scheme)
+            check("security headers are present on API responses",
+                  st == 200 and headers.get("x-content-type-options") == "nosniff"
+                  and headers.get("x-frame-options") == "SAMEORIGIN"
+                  and headers.get("referrer-policy") == "no-referrer"
+                  and "camera=()" in headers.get("permissions-policy", ""),
+                  repr({k: v for k, v in headers.items() if k in ("x-content-type-options", "x-frame-options", "referrer-policy", "permissions-policy")}))
+            evil_headers = dict(lowercase_scheme, Origin="http://evil.example")
+            check("cross-origin unsafe request is rejected by CSRF guard",
+                  request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=evil_headers)[0] == 403)
+            check("Sec-Fetch-Site cross-site unsafe request is rejected",
+                  request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=dict(lowercase_scheme, **{"Sec-Fetch-Site": "cross-site"}))[0] == 403)
+            same_origin = dict(lowercase_scheme, Origin=f"http://127.0.0.1:{web_port}")
+            check("same-origin unsafe request is allowed",
+                  request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=same_origin)[0] == 200)
+
+            st, _, _ = request(base, "/smtp4dev/hubs/notifications/negotiate", method="POST")
+            check("hub negotiate requires authentication", st == 401, f"status={st}")
+            st, _, negotiate_body = request(base, "/smtp4dev/hubs/notifications/negotiate", method="POST", headers=lowercase_scheme)
+            connection_token = json.loads(negotiate_body).get("connectionToken") if st == 200 else None
+            check("authenticated hub negotiate issues a connection token",
+                  st == 200 and isinstance(connection_token, str) and len(connection_token) >= 16,
+                  f"status={st} body={negotiate_body[:160]!r}")
+            if connection_token:
+                ws_key = base64.b64encode(os.urandom(16)).decode()
+                with socket.create_connection(("127.0.0.1", web_port), timeout=5) as ws_sock:
+                    ws_sock.sendall((
+                        f"GET /smtp4dev/hubs/notifications?id={connection_token} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{web_port}\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode())
+                    ws_response = ws_sock.recv(512)
+                check("hub WebSocket accepts negotiate connection token without Authorization header",
+                      ws_response.startswith(b"HTTP/1.1 101"), repr(ws_response[:80]))
+                with socket.create_connection(("127.0.0.1", web_port), timeout=5) as ws_sock:
+                    ws_sock.sendall((
+                        f"GET /smtp4dev/hubs/notifications?id={connection_token} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{web_port}\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode())
+                    replay_response = ws_sock.recv(128)
+                check("hub connection token cannot be replayed", replay_response.startswith(b"HTTP/1.1 401"), repr(replay_response[:80]))
 
             if socket.has_ipv6:
                 try:

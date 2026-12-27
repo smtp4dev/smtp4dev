@@ -29,6 +29,7 @@ fn bind_listener(ip: std::net::IpAddr, port: u16, dual_stack: bool) -> Result<Tc
     let domain = match ip { std::net::IpAddr::V4(_) => socket2::Domain::IPV4, std::net::IpAddr::V6(_) => socket2::Domain::IPV6 };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     if ip.is_ipv6() { socket.set_only_v6(!dual_stack)?; }
+    #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     socket.bind(&std::net::SocketAddr::new(ip, port).into())?;
     socket.listen(128)?;
@@ -58,10 +59,10 @@ async fn bind_imap_listeners(opts: &ServerOptions, port: i32) -> Result<(Vec<Tcp
 }
 
 impl ImapServer {
-    pub async fn bind(opts: &ServerOptions, port: i32) -> Result<Self> {
+    pub async fn bind(opts: &ServerOptions, port: i32, data_dir: Option<&std::path::Path>) -> Result<Self> {
         let (listeners, actual) = bind_imap_listeners(opts, port).await?;
         let tls = if opts.imap_tls_mode != TlsMode::None {
-            Some(Arc::new(crate::smtp::build_tls_config(opts)?))
+            Some(Arc::new(crate::smtp::build_tls_config_with_dir(opts, data_dir)?))
         } else {
             None
         };
@@ -225,7 +226,8 @@ impl ImapSession {
 
     async fn load_messages(&self, folder: &str) -> Result<Vec<MessageDb>> {
         let mailbox = self.mailbox_name();
-        self.state.db.messages_in_mailbox_with_status(&mailbox, folder)
+        let folder = folder.to_string();
+        self.state.db.run(move |db| db.messages_in_mailbox_with_status(&mailbox, &folder)).await
     }
 
     fn base_flags(m: &MessageDb) -> Vec<String> {
@@ -304,7 +306,9 @@ impl ImapSession {
                     AppendCommand::Literal { folder_token, flags, date, size, non_sync } => {
                         let folder = normalize_folder(&folder_token);
                         let mailbox = self.mailbox_name();
-                        if self.state.db.get_folder(&mailbox, &folder)?.is_none() {
+                        let mb_q = mailbox.clone();
+                        let folder_q = folder.clone();
+                        if self.state.db.run(move |db| db.get_folder(&mb_q, &folder_q)).await?.is_none() {
                             self.write(&format!("{tag} NO [TRYCREATE] Folder '{folder}' does not exist\r\n")).await?;
                             self.stalled = true;
                             continue;
@@ -379,16 +383,21 @@ impl ImapSession {
                     };
                     self.write(&format!("{tag} OK Begin TLS negotiation now.\r\n")).await?;
                     let plain = match self.io.take_stream() { ImapStream::Plain(s) => s, ImapStream::Tls(_) => return Ok(true) };
-                    match TlsAcceptor::from(tls_cfg).accept(plain).await {
-                        Ok(tls_stream) => {
+                    match tokio::time::timeout(Duration::from_secs(15), TlsAcceptor::from(tls_cfg).accept(plain)).await {
+                        Ok(Ok(tls_stream)) => {
                             self.io.set_stream(ImapStream::Tls(Box::new(tls_stream)));
                             self.io.buf.clear();
                             self.secure = true;
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             // The failed TLS handshake consumed the TCP stream, so
                             // no tagged response can be written; just close.
                             self.state.log.warn("Rnwood.Smtp4dev.Server.ImapServer", format!("IMAP TLS handshake failed: {e}"));
+                            self.io.buf.clear();
+                            self.finished = true;
+                        }
+                        Err(_) => {
+                            self.state.log.warn("Rnwood.Smtp4dev.Server.ImapServer", "IMAP TLS handshake timed out");
                             self.io.buf.clear();
                             self.finished = true;
                         }
@@ -418,7 +427,9 @@ impl ImapSession {
                 if name.is_empty() { self.write(&format!("{tag} NO Invalid folder name\r\n")).await?; }
                 else {
                     let mailbox = self.mailbox_name();
-                    if self.state.db.folders(&mailbox)?.iter().any(|x| x.name.as_deref() == Some(name.as_str())) {
+                    let mb_q = mailbox.clone();
+                    let folders = self.state.db.run(move |db| db.folders(&mb_q)).await?;
+                    if folders.iter().any(|x| x.name.as_deref() == Some(name.as_str())) {
                         self.write(&format!("{tag} NO Folder '{name}' already exists\r\n")).await?;
                     } else {
                         let mut to_create = Vec::new();
@@ -426,9 +437,14 @@ impl ImapSession {
                         to_create.push(name.clone());
                         let mut err = None;
                         for f in to_create {
-                            let existing = self.state.db.folders(&mailbox)?.iter().any(|x| x.name.as_deref() == Some(f.as_str()));
+                            let mb_q = mailbox.clone();
+                            let f_q = f.clone();
+                            let existing = self.state.db.run(move |db| db.folders(&mb_q)).await?.iter().any(|x| x.name.as_deref() == Some(f_q.as_str()));
                             if existing { continue; }
-                            if let Err(e) = self.state.db.create_folder(&mailbox, &f) { err = Some(e); break; }
+                            let mb_q = mailbox.clone();
+                            let f_q = f.clone();
+                            let created = self.state.db.run(move |db| Ok(db.create_folder(&mb_q, &f_q).map_err(|e| anyhow!(e))?)).await;
+                            if let Err(e) = created.map_err(|e| e.to_string()) { err = Some(e); break; }
                         }
                         if let Some(e) = err { self.write(&format!("{tag} NO {e}\r\n")).await?; }
                         else {
@@ -444,10 +460,20 @@ impl ImapSession {
                 let name = normalize_folder(&unquote(&args));
                 let mailbox = self.mailbox_name();
                 let resp = if matches!(name.as_str(), "INBOX" | "Sent") { Err(format!("Folder '{name}' cannot be deleted")) }
-                    else if self.state.db.get_folder(&mailbox, &name)?.is_none() { Err(format!("Folder '{name}' does not exist")) }
-                    else if self.selected_folder.as_deref() == Some(name.as_str()) { Err(format!("Folder '{name}' is currently selected")) }
-                    else if self.state.db.folders(&mailbox)?.iter().any(|f| f.name.as_deref().map(|n| n.starts_with(&format!("{name}/"))).unwrap_or(false)) { Err(format!("Folder '{name}' has inferior hierarchical names")) }
-                    else { self.state.db.delete_folder(&mailbox, &name) };
+                    else {
+                        let mb_q = mailbox.clone(); let name_q = name.clone();
+                        if self.state.db.run(move |db| db.get_folder(&mb_q, &name_q)).await?.is_none() { Err(format!("Folder '{name}' does not exist")) }
+                        else if self.selected_folder.as_deref() == Some(name.as_str()) { Err(format!("Folder '{name}' is currently selected")) }
+                        else {
+                            let mb_q = mailbox.clone();
+                            let folders = self.state.db.run(move |db| db.folders(&mb_q)).await?;
+                            if folders.iter().any(|f| f.name.as_deref().map(|n| n.starts_with(&format!("{name}/"))).unwrap_or(false)) { Err(format!("Folder '{name}' has inferior hierarchical names")) }
+                            else {
+                                let mb_q = mailbox.clone(); let name_q = name.clone();
+                                self.state.db.run(move |db| Ok(db.delete_folder(&mb_q, &name_q).map_err(|e| anyhow!(e))?)).await.map_err(|e| e.to_string())
+                            }
+                        }
+                    };
                 match resp {
                     Ok(()) => {
                         self.state.notify("messageschanged", vec![json!(mailbox)]);
@@ -465,18 +491,23 @@ impl ImapSession {
                     let old = normalize_folder(&a[0]);
                     let new = normalize_folder(&a[1]);
                     let mailbox = self.mailbox_name();
+                    let old_exists = { let mb_q = mailbox.clone(); let old_q = old.clone(); self.state.db.run(move |db| db.get_folder(&mb_q, &old_q)).await?.is_none() };
+                    let new_exists = { let mb_q = mailbox.clone(); let new_q = new.clone(); self.state.db.run(move |db| db.get_folder(&mb_q, &new_q)).await?.is_some() };
                     let resp = if matches!(old.as_str(), "INBOX" | "Sent") { Err(format!("Folder '{old}' cannot be renamed")) }
-                        else if self.state.db.get_folder(&mailbox, &old)?.is_none() { Err(format!("Folder '{old}' does not exist")) }
+                        else if old_exists { Err(format!("Folder '{old}' does not exist")) }
                         else if new.is_empty() || new == old || new.starts_with(&format!("{old}/")) { Err("Invalid new folder name".into()) }
                         else if self.selected_folder.as_deref().map(|s| s == old || s.starts_with(&format!("{old}/"))).unwrap_or(false) { Err(format!("Folder '{old}' or one of its descendants is currently selected")) }
-                        else if self.state.db.get_folder(&mailbox, &new)?.is_some() { Err(format!("Renaming '{old}' would overwrite an existing folder")) }
+                        else if new_exists { Err(format!("Renaming '{old}' would overwrite an existing folder")) }
                         else {
-                            let descendants: Vec<String> = self.state.db.folders(&mailbox)?.into_iter().filter_map(|f| f.name).filter(|n| n.starts_with(&format!("{old}/"))).collect();
-                            let mut result = self.state.db.rename_folder(&mailbox, &old, &new);
+                            let mb_q = mailbox.clone();
+                            let descendants: Vec<String> = self.state.db.run(move |db| db.folders(&mb_q)).await?.into_iter().filter_map(|f| f.name).filter(|n| n.starts_with(&format!("{old}/"))).collect();
+                            let mb_q = mailbox.clone(); let old_q = old.clone(); let new_q = new.clone();
+                            let result = self.state.db.run(move |db| Ok(db.rename_folder(&mb_q, &old_q, &new_q).map_err(|e| anyhow!(e))?)).await.map_err(|e| e.to_string());
                             if result.is_ok() {
                                 for d in descendants {
-                                    let suffix = d.strip_prefix(&old).unwrap_or("");
-                                    let _ = self.state.db.rename_folder(&mailbox, &d, &format!("{new}{suffix}"));
+                                    let suffix = d.strip_prefix(&old).unwrap_or("").to_string();
+                                    let mb_q = mailbox.clone(); let d_q = d.clone(); let new_q = format!("{new}{suffix}");
+                                    let _ = self.state.db.run(move |db| Ok(db.rename_folder(&mb_q, &d_q, &new_q).map_err(|e| anyhow!(e))?)).await;
                                 }
                             }
                             result.map_err(|e| if e.contains("already exists") { format!("Folder '{new}' already exists") } else { e })
@@ -563,7 +594,12 @@ impl ImapSession {
                         if let Ok(set) = SeqSet::parse(rest.trim(), max) {
                             if !self.read_only {
                                 let ids: Vec<Uuid> = self.messages.iter().filter(|m| set.contains(m.imap_uid) && Self::base_flags(m).iter().any(|f| f.eq_ignore_ascii_case("Deleted"))).map(|m| m.id).collect();
-                                for id in ids { let _ = self.state.db.delete_message(id); }
+                                if !ids.is_empty() {
+                                    let _ = self.state.db.run(move |db| {
+                                        for id in ids { let _ = db.delete_message(id)?; }
+                                        Ok(())
+                                    }).await;
+                                }
                                 self.sync_selected().await?;
                             }
                         }
@@ -656,7 +692,7 @@ impl ImapSession {
         let username = parts[0].clone();
         let password = parts[1].clone();
         let ok = if !self.opts.authentication_required { true } else {
-            self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(&username) && u.password == password)
+            self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(&username) && crate::config::constant_time_str_eq(&u.password, &password))
         };
         if ok {
             self.authenticated = true;
@@ -739,7 +775,7 @@ impl ImapSession {
         if !self.opts.authentication_required {
             return true;
         }
-        self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && u.password == password)
+        self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && crate::config::constant_time_str_eq(&u.password, &password))
     }
 
     async fn cmd_list(&mut self, tag: &str, args: &str, lsub: bool) -> Result<()> {
@@ -758,7 +794,8 @@ impl ImapSession {
             return Ok(());
         }
         let mailbox = self.mailbox_name();
-        let mut folders: Vec<String> = self.state.db.folders(&mailbox)?.into_iter().filter_map(|f| f.name).filter(|n| !n.is_empty()).collect();
+        let mb_q = mailbox.clone();
+        let mut folders: Vec<String> = self.state.db.run(move |db| db.folders(&mb_q)).await?.into_iter().filter_map(|f| f.name).filter(|n| !n.is_empty()).collect();
         folders.sort_by_key(|f| if f == "INBOX" { 0 } else if f == "Sent" { 1 } else { 2 });
         let ancestors_set: HashSet<String> = folders.iter().flat_map(|f| ancestors(f)).collect();
         let combined = format!("{reference}{pattern}");
@@ -797,12 +834,13 @@ impl ImapSession {
             return Ok(());
         }
         let mailbox = self.mailbox_name();
-        if self.state.db.get_folder(&mailbox, &folder)?.is_none() {
+        let mb_q = mailbox.clone(); let folder_q = folder.clone();
+        if self.state.db.run(move |db| db.get_folder(&mb_q, &folder_q)).await?.is_none() {
             self.write(&format!("{tag} NO Folder '{folder}' does not exist\r\n")).await?;
             return Ok(());
         }
         let msgs = self.load_messages(&folder).await?;
-        let uidnext = self.state.db.next_imap_uid_preview()?;
+        let uidnext = self.state.db.run(|db| db.next_imap_uid_preview()).await?;
         let unseen = msgs.iter().filter(|m| m.is_unread).count();
         let mut want_messages = false;
         let mut want_recent = false;
@@ -842,7 +880,8 @@ impl ImapSession {
         }
         let folder = normalize_folder(&parts[0]);
         let mailbox = self.mailbox_name();
-        if self.state.db.get_folder(&mailbox, &folder)?.is_none() {
+        let mb_q = mailbox.clone(); let folder_q = folder.clone();
+        if self.state.db.run(move |db| db.get_folder(&mb_q, &folder_q)).await?.is_none() {
             self.write(&format!("{tag} NO Folder '{folder}' does not exist\r\n")).await?;
             return Ok(());
         }
@@ -851,7 +890,7 @@ impl ImapSession {
         self.read_only = examine;
         self.messages = self.load_messages(&folder).await?;
         let n = self.messages.len();
-        let uidnext = self.state.db.next_imap_uid_preview()?;
+        let uidnext = self.state.db.run(|db| db.next_imap_uid_preview()).await?;
         self.write(&format!("* {n} EXISTS\r\n* 0 RECENT\r\n")).await?;
         if let Some(pos) = self.messages.iter().position(|m| m.is_unread) {
             self.write(&format!("* OK [UNSEEN {}] Message {} is the first unseen.\r\n", pos + 1, pos + 1)).await?;
@@ -978,7 +1017,7 @@ impl ImapSession {
         // Reload message list state to reflect Seen changes for subsequent FETCH in same command? Next sync does.
         self.write(&format!("{tag} OK FETCH command completed in 0.00 seconds.\r\n")).await?;
         for id in mark_seen {
-            if self.state.db.mark_read(id).is_ok() {
+            if self.state.db.run(move |db| db.mark_read(id)).await.is_ok() {
                 if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
                     msg.is_unread = false;
                     if !msg.flags.iter().any(|f| f.eq_ignore_ascii_case("Seen")) { msg.flags.push("Seen".into()); }
@@ -1030,7 +1069,9 @@ impl ImapSession {
                 }
                 _ => base.into_iter().filter(|x| !flags_list.iter().any(|f| x.eq_ignore_ascii_case(f))).collect(),
             };
-            let _ = self.state.db.set_message_flags(m.id, &current);
+            let msg_id = m.id;
+            let flags_for_db = current.clone();
+            let _ = self.state.db.run(move |db| db.set_message_flags(msg_id, &flags_for_db)).await;
             if let Some(msg) = self.messages.iter_mut().find(|x| x.id == m.id) {
                 msg.flags = current.clone();
                 msg.is_unread = !current.iter().any(|f| f.eq_ignore_ascii_case("Seen"));
@@ -1097,7 +1138,13 @@ impl ImapSession {
                 removals.push((idx, m.id));
             }
         }
-        for (_, id) in &removals { let _ = self.state.db.delete_message(*id); }
+        let removal_ids: Vec<Uuid> = removals.iter().map(|(_, id)| *id).collect();
+        if !removal_ids.is_empty() {
+            let _ = self.state.db.run(move |db| {
+                for id in removal_ids { let _ = db.delete_message(id)?; }
+                Ok(())
+            }).await;
+        }
         for (pos, _) in removals.into_iter().rev() {
             if send_responses {
                 self.write(&format!("* {} EXPUNGE\r\n", pos + 1)).await?;
@@ -1125,11 +1172,13 @@ impl ImapSession {
         let max = if uid_mode { self.messages.iter().map(|m| m.imap_uid).max().unwrap_or(0) } else { self.messages.len() as i64 };
         let Ok(set) = SeqSet::parse(seq_raw, max) else { self.write(&format!("{tag} BAD Error in arguments.\r\n")).await?; return Ok(()); };
         let mailbox = self.mailbox_name();
-        let Some(target_folder) = self.state.db.get_folder(&mailbox, &target)? else {
+        let mb_q = mailbox.clone(); let target_q = target.clone();
+        let Some(target_folder) = self.state.db.run(move |db| db.get_folder(&mb_q, &target_q)).await? else {
             self.write(&format!("{tag} NO [TRYCREATE] Folder '{target}' does not exist\r\n")).await?;
             return Ok(());
         };
-        let mb = self.state.db.ensure_mailbox_and_folders(&mailbox)?;
+        let mb_q = mailbox.clone();
+        let mb = self.state.db.run(move |db| db.ensure_mailbox_and_folders(&mb_q)).await?;
         let msgs = self.messages.clone();
         let mut src_uids: Vec<String> = Vec::new();
         let mut dst_uids: Vec<String> = Vec::new();
@@ -1137,8 +1186,11 @@ impl ImapSession {
         for (i, m) in msgs.iter().enumerate() {
             let key = if uid_mode { m.imap_uid } else { i as i64 + 1 };
             if set.contains(key) {
-                if let Some(new_id) = self.state.db.copy_message_to_folder(m.id, mb.id, target_folder.id)? {
-                    let new_uid = self.state.db.message_by_id(new_id)?.map(|n| n.imap_uid).unwrap_or(0);
+                let source_id = m.id;
+                let mb_id = mb.id;
+                let target_folder_id = target_folder.id;
+                if let Some(new_id) = self.state.db.run(move |db| db.copy_message_to_folder(source_id, mb_id, target_folder_id)).await? {
+                    let new_uid = self.state.db.run(move |db| db.message_by_id(new_id)).await?.map(|n| n.imap_uid).unwrap_or(0);
                     src_uids.push(m.imap_uid.to_string());
                     dst_uids.push(new_uid.to_string());
                     moved_ids.push(m.id);
@@ -1150,7 +1202,11 @@ impl ImapSession {
         }
         if moving && !moved_ids.is_empty() {
             let mut positions: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| moved_ids.contains(&m.id)).map(|(i, _)| i).collect();
-            for id in &moved_ids { let _ = self.state.db.delete_message(*id); }
+            let delete_ids = moved_ids.clone();
+            let _ = self.state.db.run(move |db| {
+                for id in delete_ids { let _ = db.delete_message(id)?; }
+                Ok(())
+            }).await;
             for pos in positions.drain(..).rev() {
                 self.write(&format!("* {} EXPUNGE\r\n", pos + 1)).await?;
                 if pos < self.messages.len() { self.messages.remove(pos); }
@@ -1171,11 +1227,13 @@ impl ImapSession {
         }
         let folder = normalize_folder(folder_token);
         let mailbox = self.mailbox_name();
-        let Some(target_folder) = self.state.db.get_folder(&mailbox, &folder)? else {
+        let mb_q = mailbox.clone(); let folder_q = folder.clone();
+        let Some(target_folder) = self.state.db.run(move |db| db.get_folder(&mb_q, &folder_q)).await? else {
             self.write(&format!("{tag} NO [TRYCREATE] Folder '{folder}' does not exist\r\n")).await?;
             return Ok(());
         };
-        let mb = self.state.db.ensure_mailbox_and_folders(&mailbox)?;
+        let mb_q = mailbox.clone();
+        let mb = self.state.db.run(move |db| db.ensure_mailbox_and_folders(&mb_q)).await?;
         let parsed = mailparse::parse_mail(literal).ok();
         let (from, to, subject) = if let Some(p) = &parsed {
             let from = p.headers.iter().find(|h| h.get_key().eq_ignore_ascii_case("From")).map(|h| h.get_value()).unwrap_or_default();
@@ -1193,7 +1251,8 @@ impl ImapSession {
         msg.is_unread = !flags.iter().any(|f| f.eq_ignore_ascii_case("Seen"));
         msg.flags = flags.to_vec();
         msg.analysis_status = Some("pending".into());
-        let inserted = self.state.db.insert_message(msg, self.opts.number_of_messages_to_keep)?;
+        let keep_messages = self.opts.number_of_messages_to_keep;
+        let inserted = self.state.db.run(move |db| db.insert_message(msg, keep_messages)).await?;
         self.state.notify("messageschanged", vec![json!(mailbox)]);
         self.state.analysis_queue.enqueue(inserted.id, false);
         self.write(&format!("{tag} OK [APPENDUID {} {}] APPEND completed\r\n", Self::uidvalidity(&folder), inserted.imap_uid)).await?;
@@ -1207,9 +1266,9 @@ async fn handle_connection(stream: TcpStream, _peer: std::net::SocketAddr, opts:
     if opts.imap_tls_mode == TlsMode::ImplicitTls {
         let Some(cfg) = tls_cfg.clone() else { return Ok(()); };
         let plain = match io.take_stream() { ImapStream::Plain(s) => s, ImapStream::Tls(_) => return Ok(()) };
-        match TlsAcceptor::from(cfg).accept(plain).await {
-            Ok(tls_stream) => { io.set_stream(ImapStream::Tls(Box::new(tls_stream))); secure = true; }
-            Err(_) => return Ok(()),
+        match tokio::time::timeout(Duration::from_secs(15), TlsAcceptor::from(cfg).accept(plain)).await {
+            Ok(Ok(tls_stream)) => { io.set_stream(ImapStream::Tls(Box::new(tls_stream))); secure = true; }
+            Ok(Err(_)) | Err(_) => return Ok(()),
         }
     }
     let mut session = ImapSession {

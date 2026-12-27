@@ -34,14 +34,12 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
 
     let (api_router, openapi_document) = api::api_openapi_router().split_for_parts();
     api::set_openapi_document(openapi_document);
-    let api_router = api_router
-        .layer(middleware::from_fn(api_compat_middleware))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+    let api_router = api_router.layer(middleware::from_fn(api_compat_middleware));
 
     let hub_router = Router::new().without_v07_checks()
         .route("/hubs/notifications", get(hubs::websocket))
         .route("/hubs/notifications/negotiate", post(hubs::negotiate))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+        .layer(middleware::from_fn_with_state(state.clone(), hub_auth_middleware));
 
     // API documentation stays public (matching the reference), while the UI
     // shell and static assets are protected when WebAuthenticationRequired is on.
@@ -56,25 +54,32 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(gpui_page))
         .route("/index.html", get(gpui_page))
         .route("/favicon.ico", get(favicon))
-        .nest_service("/assets/gpui-web", ServeDir::new(content_root.join("wwwroot").join("assets").join("gpui-web")))
+        .nest_service("/assets/gpui-web", ServeDir::new(content_root.join("wwwroot").join("assets").join("gpui-web")));
+
+    // One shared authentication boundary for both the UI and REST API.
+    let protected_router = Router::new().without_v07_checks()
+        .merge(ui_router)
+        .merge(api_router)
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let inner: Router<Arc<AppState>> = Router::new().without_v07_checks()
         .merge(public_router)
-        .merge(ui_router)
-        .merge(api_router)
-        .merge(hub_router)
-        .layer(middleware::from_fn(nosniff_middleware));
+        .merge(protected_router)
+        .merge(hub_router);
 
     let base_trim = base_path.trim_end_matches('/');
     let app = if !base_path.is_empty() && base_trim != "" {
         let routed: Router<Arc<AppState>> = Router::new().without_v07_checks()
             .nest(base_trim, inner)
             .fallback(base_redirect)
-            .layer(middleware::from_fn(nosniff_middleware));
+            .layer(middleware::from_fn(csrf_middleware))
+            .layer(middleware::from_fn(security_headers_middleware));
         routed.with_state(state)
     } else {
-        inner.with_state(state)
+        inner
+            .layer(middleware::from_fn(csrf_middleware))
+            .layer(middleware::from_fn(security_headers_middleware))
+            .with_state(state)
     };
     // Normalize case and trailing slashes before routing so ASP.NET-style
     // case-insensitive API/BasePath URLs resolve like the reference server.
@@ -142,29 +147,37 @@ fn normalize_request_path(path: &str, base_path: &str) -> String {
     format!("{prefix}{normalized}")
 }
 
-fn canonical_controller(segment: &str) -> Option<&'static str> {
-    for known in [
+/// Canonical casing for route segments, shared by request normalization and
+/// compatibility tests. Table-driven so new API literals are added in one place.
+const ROUTE_TABLES: &[(&str, &[&str])] = &[
+    ("api", &[
         "Messages", "Sessions", "Mailboxes", "Server", "ServerLog", "Version",
         "ClientSettings", "v1", "index.html", "swagger-ui",
-    ] {
-        if segment.eq_ignore_ascii_case(known) {
-            return Some(known);
-        }
-    }
-    None
-}
-
-fn canonical_message_literal(segment: &str) -> Option<&'static str> {
-    for known in [
+    ]),
+    ("messages", &[
         "new", "folders", "send", "markAllRead", "reply", "raw", "source",
         "plaintext", "html", "download", "relay", "markRead", "analysis",
         "grammar", "html-compatibility", "html-validation", "part", "content",
-    ] {
-        if segment.eq_ignore_ascii_case(known) {
-            return Some(known);
-        }
-    }
-    None
+    ]),
+    ("sessions", &["log"]),
+    ("serverlog", &["entries", "sources", "levels"]),
+    ("v1", &["swagger.json"]),
+    ("hubs", &["hubs", "notifications", "negotiate"]),
+];
+
+fn canonical_from_table(table: &str, segment: &str) -> Option<&'static str> {
+    ROUTE_TABLES
+        .iter()
+        .find(|(name, _)| *name == table)
+        .and_then(|(_, known)| known.iter().copied().find(|candidate| segment.eq_ignore_ascii_case(candidate)))
+}
+
+fn canonical_controller(segment: &str) -> Option<&'static str> {
+    canonical_from_table("api", segment)
+}
+
+fn canonical_message_literal(segment: &str) -> Option<&'static str> {
+    canonical_from_table("messages", segment)
 }
 
 fn normalize_inner_path(path: &str) -> String {
@@ -183,9 +196,9 @@ fn normalize_inner_path(path: &str) -> String {
             .iter()
             .enumerate()
             .map(|(index, segment)| match index {
-                0 => "hubs",
-                1 => "notifications",
-                2 if segment.eq_ignore_ascii_case("negotiate") => "negotiate",
+                0 => canonical_from_table("hubs", "hubs").unwrap_or("hubs"),
+                1 => canonical_from_table("hubs", "notifications").unwrap_or("notifications"),
+                2 if segment.eq_ignore_ascii_case("negotiate") => canonical_from_table("hubs", "negotiate").unwrap_or("negotiate"),
                 _ => *segment,
             })
             .collect();
@@ -208,16 +221,9 @@ fn normalize_inner_path(path: &str) -> String {
         }
         let normalized = match controller {
             "Messages" => canonical_message_literal(segment).unwrap_or(segment).to_string(),
-            "Sessions" if segment.eq_ignore_ascii_case("log") => "log".to_string(),
-            "ServerLog" => {
-                match segment.to_ascii_lowercase().as_str() {
-                    "entries" => "entries".to_string(),
-                    "sources" => "sources".to_string(),
-                    "levels" => "levels".to_string(),
-                    _ => (*segment).to_string(),
-                }
-            }
-            "v1" if segment.eq_ignore_ascii_case("swagger.json") => "swagger.json".to_string(),
+            "Sessions" => canonical_from_table("sessions", segment).unwrap_or(segment).to_string(),
+            "ServerLog" => canonical_from_table("serverlog", segment).unwrap_or(segment).to_string(),
+            "v1" => canonical_from_table("v1", segment).unwrap_or(segment).to_string(),
             _ => (*segment).to_string(),
         };
         out.push(normalized);
@@ -245,10 +251,60 @@ async fn api_compat_middleware(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-async fn nosniff_middleware(req: Request, next: Next) -> Response {
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
-    resp.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    let headers = resp.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
     resp
+}
+
+fn authority_of_url(value: &str) -> Option<&str> {
+    let (_, rest) = value.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    Some(authority)
+}
+
+/// Rejects browser-initiated cross-site state changes. Requests without
+/// Origin/Sec-Fetch-Site (CLI, SDK, same-host tools) remain allowed.
+async fn csrf_middleware(req: Request, next: Next) -> Response {
+    use axum::http::Method;
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let forbidden = || {
+        let mut resp = Response::new(Body::from("Cross-site request forbidden"));
+        *resp.status_mut() = StatusCode::FORBIDDEN;
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        resp
+    };
+    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or("");
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) {
+        if !origin.eq_ignore_ascii_case("null") && !host.is_empty() {
+            if !authority_of_url(origin).is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
+                return forbidden();
+            }
+        } else if origin.eq_ignore_ascii_case("null") {
+            return forbidden();
+        }
+    } else if headers
+        .get(header::HeaderName::from_static("sec-fetch-site"))
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
+    {
+        return forbidden();
+    } else if let Some(referer) = headers.get(header::REFERER).and_then(|value| value.to_str().ok()) {
+        if !host.is_empty() && !authority_of_url(referer).is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
+            return forbidden();
+        }
+    }
+    next.run(req).await
 }
 
 async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
@@ -271,11 +327,8 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: He
             let s = state.settings.read().await;
             (s.server.web_authentication_required, s.server.users.clone())
         };
-        if require {
-            let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-            if basic_auth_user(header_val, &users).is_none() {
-                return unauthorized_response();
-            }
+        if require && !request_authenticated(&headers, &users) {
+            return unauthorized_response();
         }
         return gpui_index_response(&state).await;
     }
@@ -290,10 +343,30 @@ fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]
     let decoded = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
     let decoded = String::from_utf8_lossy(&decoded);
     let (user, pass) = decoded.split_once(':')?;
-    users
-        .iter()
-        .find(|u| u.username.eq_ignore_ascii_case(user) && u.password == pass)
-        .map(|u| u.username.clone())
+    let mut matched = None;
+    for candidate in users {
+        if candidate.username.eq_ignore_ascii_case(user)
+            && smtp4dev_core::config::constant_time_str_eq(&candidate.password, pass)
+        {
+            matched = Some(candidate.username.clone());
+        }
+    }
+    matched
+}
+
+fn request_authenticated(headers: &HeaderMap, users: &[smtp4dev_core::model::UserOptions]) -> bool {
+    let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    basic_auth_user(header_val, users).is_some()
+}
+
+fn query_token<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
+    for pair in query?.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key.eq_ignore_ascii_case(name) && !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
 }
 
 async fn auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
@@ -302,11 +375,36 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, n
         req.extensions_mut().insert(AuthUser(None));
         return next.run(req).await;
     }
-    let header_val = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     let users = { state.settings.read().await.server.users.clone() };
-    if let Some(username) = basic_auth_user(header_val, &users) {
+    if let Some(username) = basic_auth_user(
+        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
+        &users,
+    ) {
         req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
+    }
+    unauthorized_response()
+}
+
+async fn hub_auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+    let require = { state.settings.read().await.server.web_authentication_required };
+    if !require {
+        req.extensions_mut().insert(AuthUser(None));
+        return next.run(req).await;
+    }
+    let users = { state.settings.read().await.server.users.clone() };
+    if let Some(username) = basic_auth_user(
+        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
+        &users,
+    ) {
+        req.extensions_mut().insert(AuthUser(Some(username)));
+        return next.run(req).await;
+    }
+    if let Some(token) = query_token(req.uri().query(), "id").or_else(|| query_token(req.uri().query(), "access_token")) {
+        if let Some(username) = hubs::consume_ticket(token) {
+            req.extensions_mut().insert(AuthUser(username));
+            return next.run(req).await;
+        }
     }
     unauthorized_response()
 }
@@ -343,19 +441,26 @@ async fn swagger_ui(State(state): State<Arc<AppState>>) -> Response {
     let config = Arc::new(swagger_config(&state).await);
     match utoipa_swagger_ui::serve("index.html", config) {
         Ok(Some(file)) => {
-            let mut html = String::from_utf8_lossy(&file.bytes).into_owned();
-            // The bundled Swagger UI index uses paths relative to /api/, while
-            // its embedded assets are served under /api/swagger-ui/ so they do
-            // not collide with REST API routes.
-            html = html.replace("./", "./swagger-ui/");
-            html = html.replace("href=\"index.css\"", "href=\"./swagger-ui/index.css\"");
+            let html = String::from_utf8_lossy(&file.bytes);
+            let html = rewrite_swagger_index_html(&html);
             let mut resp = Response::new(Body::from(html));
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
             resp
         }
         Ok(None) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        Err(error) => {
+            tracing::error!(error = %error, "Swagger UI asset load failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+        }
     }
+}
+
+/// Rewrites Swagger UI index asset attributes to the /api/swagger-ui/ mount
+/// without touching unrelated text in the template.
+fn rewrite_swagger_index_html(html: &str) -> String {
+    html.replace("href=\"./", "href=\"./swagger-ui/")
+        .replace("src=\"./", "src=\"./swagger-ui/")
+        .replace("href=\"index.css\"", "href=\"./swagger-ui/index.css\"")
 }
 
 async fn swagger_ui_asset(State(state): State<Arc<AppState>>, axum::extract::Path(path): axum::extract::Path<String>) -> Response {
@@ -372,7 +477,10 @@ async fn swagger_ui_asset(State(state): State<Arc<AppState>>, axum::extract::Pat
             resp
         }
         Ok(None) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        Err(error) => {
+            tracing::error!(error = %error, "Swagger UI asset load failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+        }
     }
 }
 
@@ -468,7 +576,16 @@ async fn favicon() -> Response {
 
 #[cfg(test)]
 mod path_normalization_tests {
-    use super::normalize_request_path;
+    use super::{normalize_request_path, rewrite_swagger_index_html};
+
+    #[test]
+    fn swagger_index_rewrite_only_touches_asset_attributes() {
+        let html = r#"<link href="./swagger-ui.css"><script src="./swagger-ui-bundle.js"></script><p>keep ./text</p>"#;
+        let out = rewrite_swagger_index_html(html);
+        assert!(out.contains("href=\"./swagger-ui/swagger-ui.css\""));
+        assert!(out.contains("src=\"./swagger-ui/swagger-ui-bundle.js\""));
+        assert!(out.contains("<p>keep ./text</p>"), "unrelated text must not be rewritten: {out}");
+    }
 
     #[test]
     fn api_and_basepath_routes_are_case_insensitive_and_ignore_trailing_slashes() {

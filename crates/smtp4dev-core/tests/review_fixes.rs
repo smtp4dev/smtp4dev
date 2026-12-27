@@ -379,3 +379,96 @@ fn imap_flags_reconcile_with_is_unread_after_other_implementation_writes() {
     assert!(flags.iter().any(|f| f.eq_ignore_ascii_case("Flagged")));
     assert!(flags.iter().any(|f| f.eq_ignore_ascii_case("Seen")));
 }
+
+
+#[test]
+fn pagination_inputs_are_clamped_and_overflow_safe() {
+    let db = Database::open(None, true).unwrap();
+    let base = Utc.with_ymd_and_hms(2026, 2, 1, 9, 0, 0).unwrap();
+    for i in 0..5 {
+        let session = SessionDb {
+            id: Uuid::new_v4(),
+            start_date: base + ChronoDuration::minutes(i),
+            end_date: Some(base + ChronoDuration::minutes(i) + ChronoDuration::seconds(1)),
+            ..Default::default()
+        };
+        db.insert_session(&session, 0).unwrap();
+    }
+    let (rows, count) = db
+        .sessions_sorted(i32::MAX, i32::MAX, Some("started"), true)
+        .unwrap();
+    assert_eq!(count, 5);
+    assert!(rows.is_empty(), "huge page offset must not wrap or return rows");
+    let (rows, count) = db.sessions_sorted(1, 100_000, Some("started"), true).unwrap();
+    assert_eq!(count, 5);
+    assert_eq!(rows.len(), 5);
+}
+
+#[test]
+fn file_database_supports_concurrent_reads_and_recreate_removes_sidecars() {
+    let dir = std::env::temp_dir().join(format!("smtp4dev-db-test-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("smtp4dev.db");
+    let db = std::sync::Arc::new(Database::open(Some(&path), true).unwrap());
+    let session_id = Uuid::new_v4();
+    db.ensure_mailbox_and_folders("Concurrent").unwrap();
+    db.insert_session(&SessionDb { id: session_id, start_date: Utc::now(), ..Default::default() }, 0).unwrap();
+
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        let db = db.clone();
+        readers.push(std::thread::spawn(move || {
+            for _ in 0..50 {
+                assert!(!db.mailboxes().unwrap().is_empty());
+                assert!(db.session(session_id).unwrap().is_some());
+            }
+        }));
+    }
+    for _ in 0..20 {
+        db.ensure_mailbox_and_folders("Concurrent").unwrap();
+    }
+    for reader in readers { reader.join().unwrap(); }
+    drop(db);
+
+    // A fresh database must not replay stale WAL/SHM contents.
+    let wal = dir.join("smtp4dev.db-wal");
+    let shm = dir.join("smtp4dev.db-shm");
+    std::fs::write(&wal, b"stale-wal").unwrap();
+    std::fs::write(&shm, b"stale-shm").unwrap();
+    let recreated = Database::open(Some(&path), true).unwrap();
+    // Reopening may create fresh WAL/SHM files, but stale contents must never
+    // survive the recreate or be replayed into the new database.
+    assert!(std::fs::read(&wal).ok().as_deref() != Some(b"stale-wal".as_slice()), "stale -wal sidecar survived recreate");
+    assert!(std::fs::read(&shm).ok().as_deref() != Some(b"stale-shm".as_slice()), "stale -shm sidecar survived recreate");
+    assert!(recreated.session(session_id).unwrap().is_none());
+    drop(recreated);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analysis_queue_is_bounded_and_recovers_after_completion() {
+    let (queue, _rx) = smtp4dev_core::analysis::AnalysisQueue::new();
+    let first = Uuid::new_v4();
+    assert!(queue.enqueue(first, false));
+    for _ in 1..10_000 {
+        assert!(queue.enqueue(Uuid::new_v4(), false));
+    }
+    assert!(!queue.enqueue(Uuid::new_v4(), false), "queue must reject beyond its depth cap");
+    assert!(!queue.mark_completed(first));
+    assert!(queue.enqueue(Uuid::new_v4(), false), "completion frees queue capacity");
+}
+
+
+#[tokio::test]
+async fn native_harper_grammar_checker_finds_known_lints_without_wasm_assets() {
+    let log = smtp4dev_core::serverlog::ServerLog::new(4);
+    let harper = smtp4dev_core::analysis::HarperService::new(&log).expect("harper-core integration must be available");
+    assert!(harper.is_available);
+    let result = harper.check("I could of gone to the store.", "american").await.unwrap();
+    assert_eq!(result.status, "complete");
+    assert!(result.lints.iter().any(|l| l.problem_text.eq_ignore_ascii_case("could of")
+        && l.suggestions.iter().any(|s| s.eq_ignore_ascii_case("could have"))), "{:?}", result.lints);
+    let empty = harper.check("   ", "american").await.unwrap();
+    assert_eq!(empty.count, 0);
+    assert_eq!(empty.status, "complete");
+}

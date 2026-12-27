@@ -19,6 +19,7 @@ import http.client
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -202,6 +203,17 @@ def scenario_default_pfx(tmp, ca_cert, pfx, ref_results, rust_results):
                 "http_status": http_status,
                 "http_body": http_body,
             }
+            if is_rust:
+                # A stalled TLS handshake must not block other HTTPS clients.
+                stalled = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+                try:
+                    stalled.sendall(b"\x16\x03\x01\x00\x20")
+                    started = time.monotonic()
+                    concurrent_status, _, _ = tls_get(https_port, "/api/Version", ca_cert, timeout=3)
+                    out["stalled_handshake_status"] = concurrent_status
+                    out["stalled_handshake_elapsed"] = time.monotonic() - started
+                finally:
+                    stalled.close()
             ref_results.append(out) if not is_rust else rust_results.append(out)
         finally:
             stop_process(proc, log)
@@ -297,6 +309,9 @@ def main():
             check("HTTPS /api/Version content-type parity", a["api_ct"].split(";")[0] == b["api_ct"].split(";")[0], f"ref={a['api_ct']} rust={b['api_ct']}")
             check("HTTPS index page status 200 + smtp4dev content on both", a["index_status"] == 200 and b["index_status"] == 200 and a["index_has_smtp4dev"] and b["index_has_smtp4dev"], f"ref={a['index_status']}/{a['index_has_smtp4dev']} rust={b['index_status']}/{b['index_has_smtp4dev']}")
             check("HTTP side-by-side listener /api/Version DTO matches", a["http_status"] == 200 and b["http_status"] == 200 and version_bodies_match(a["http_body"], b["http_body"]), f"ref={a['http_status']} rust={b['http_status']}")
+            check("HTTPS accepts concurrent clients while another handshake is stalled",
+                  b.get("stalled_handshake_status") == 200 and b.get("stalled_handshake_elapsed", 99) < 3,
+                  f"status={b.get('stalled_handshake_status')} elapsed={b.get('stalled_handshake_elapsed')}")
 
         store_ref, store_rust = [], []
         scenario_store_cert(tmp, ca_cert, store_pfx, store_ref, store_rust, thumbprint)

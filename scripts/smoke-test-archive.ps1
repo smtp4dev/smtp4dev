@@ -24,8 +24,7 @@ $required = @(
     "wwwroot/assets/gpui-web/smtp4dev_gpui_web.js",
     "wwwroot/assets/gpui-web/smtp4dev_gpui_web_bg.wasm",
     "rspamd-wasi/rspamd-wasi-scan.wasm",
-    "rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf",
-    "harper-wasi/harper-wasi-scan.wasm"
+    "rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf"
 )
 if ($isDesktop) {
     $shim = if ($isWindowsPlatform) { "Rnwood.Smtp4dev.Desktop.cmd" } else { "Rnwood.Smtp4dev.Desktop" }

@@ -1,7 +1,7 @@
 //! Axum REST API handlers matching smtp4dev's routes, DTOs, statuses and ETag behaviour.
 use crate::server::{build_server_dto, apply_server_update};
 use anyhow::{anyhow, Context, Result};
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -158,6 +158,8 @@ pub fn api_openapi_router() -> OpenApiRouter<Arc<AppState>> {
 }
 
 static OPENAPI_DOCUMENT: OnceLock<utoipa::openapi::OpenApi> = OnceLock::new();
+static OPENAPI_NORMALIZED: OnceLock<Value> = OnceLock::new();
+static OPENAPI_RESPONSE_CACHE: OnceLock<parking_lot::Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
 
 pub fn set_openapi_document(document: utoipa::openapi::OpenApi) {
     let _ = OPENAPI_DOCUMENT.set(document);
@@ -168,6 +170,30 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
         .get()
         .cloned()
         .unwrap_or_else(|| api_openapi_router().into_openapi())
+}
+
+fn normalized_openapi_value() -> &'static Value {
+    OPENAPI_NORMALIZED.get_or_init(|| {
+        let doc = openapi_document();
+        let mut value = serde_json::to_value(&doc).unwrap_or(Value::Null);
+        openapi_30_compat(&mut value);
+        apply_reference_schema_names(&mut value);
+        value
+    })
+}
+
+/// Max request body accepted for the multipart/text send/reply and EML import endpoints.
+const MAX_SEND_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EML_BODY_BYTES: usize = 50 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ATTACHMENT_COUNT: usize = 100;
+const MAX_FORM_FIELD_BYTES: usize = 2 * 1024 * 1024;
+
+/// Sanitizes internal failures so SQLite/schema details never reach clients;
+/// the full error is logged for operators.
+fn internal_error(err: &dyn std::fmt::Display) -> Response {
+    tracing::error!(error = %err, "smtp4dev API internal error");
+    status_text(StatusCode::INTERNAL_SERVER_ERROR, "An error occurred while processing your request.")
 }
 
 // ---------------------------------------------------------------------------
@@ -323,12 +349,14 @@ pub async fn messages_list(State(state): State<Arc<AppState>>, Query(q): Query<H
         page: qi32(&q, "page", 1),
         page_size: qi32(&q, "pageSize", 5),
     };
-    match state.db.query_messages(&query) {
+    let page = query.page.max(1);
+    let page_size = query.page_size.clamp(1, smtp4dev_core::db::MAX_PAGE_SIZE);
+    match state.db.run(move |db| db.query_messages(&query)).await {
         Ok((rows, count)) => {
             let results: Vec<MessageSummary> = rows.iter().map(mime::build_summary_dto).collect();
-            json_resp(&PagedResult::new(results, query.page.max(1), query.page_size.max(1), count))
+            json_resp(&PagedResult::new(results, page, page_size, count))
         }
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -382,10 +410,11 @@ pub async fn messages_new(State(state): State<Arc<AppState>>, Query(q): Query<Ha
         _ => None,
     };
     let mailbox = qget(&q, "mailboxName", "Default").to_string();
-    let page_size = qi32(&q, "pageSize", 50);
-    let taken = match state.db.new_messages(&mailbox, last_seen, page_size) {
+    let page_size = qi32(&q, "pageSize", 50).clamp(0, smtp4dev_core::db::MAX_PAGE_SIZE);
+    let mailbox_for_db = mailbox.clone();
+    let taken = match state.db.run(move |db| db.new_messages(&mailbox_for_db, last_seen, page_size)).await {
         Ok(r) => r,
-        Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error(&e),
     };
     let mut keys = Vec::new();
     let mut summaries = Vec::new();
@@ -421,7 +450,7 @@ pub async fn messages_new(State(state): State<Arc<AppState>>, Query(q): Query<Ha
 )]
 pub async fn message_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let dto = mime::build_message_dto(&dbm);
     let key = format!("{}{}{}v7", id, dto.analysis_status, dto.warning_count);
     maybe_not_modified(&headers, &etag_for(&key), json_resp(&dto))
@@ -445,7 +474,7 @@ pub async fn message_detail(State(state): State<Arc<AppState>>, Path(id): Path<S
 )]
 pub async fn message_raw(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let charset = mime::root_charset(&dbm.data);
     cache_no_store(text_ok(mime::raw_message_text(&dbm.data, charset.as_deref(), dbm.session_encoding.as_deref())))
 }
@@ -468,7 +497,7 @@ pub async fn message_raw(State(state): State<Arc<AppState>>, Path(id): Path<Stri
 )]
 pub async fn message_source(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     if dbm.mime_parse_error.is_some() { return cache_no_store(text_ok("")); }
     cache_no_store(text_ok(mime::get_source_body(&dbm.data)))
 }
@@ -491,7 +520,7 @@ pub async fn message_source(State(state): State<Arc<AppState>>, Path(id): Path<S
 )]
 pub async fn message_plaintext(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return cache_no_store(not_found_msg(format!("Message with id {id} was not found."))); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return cache_no_store(not_found_msg(format!("Message with id {id} was not found."))); };
     if dbm.mime_parse_error.is_some() {
         return cache_no_store(text_ok(mime::body_text_from_raw(&dbm.data, dbm.session_encoding.as_deref())));
     }
@@ -519,7 +548,7 @@ pub async fn message_plaintext(State(state): State<Arc<AppState>>, Path(id): Pat
 )]
 pub async fn message_html(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return cache_no_store(not_found_msg(format!("Message with id {id} was not found."))); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return cache_no_store(not_found_msg(format!("Message with id {id} was not found."))); };
     if dbm.mime_parse_error.is_some() { return cache_no_store(plain_not_found_msg("Message does not have a HTML body")); }
     match mime::get_html_body(&dbm.data) {
         Some(html) => cache_no_store(text_ok(mime::rewrite_cid_urls(&html, id, &dbm.data))),
@@ -545,7 +574,7 @@ pub async fn message_html(State(state): State<Arc<AppState>>, Path(id): Path<Str
 )]
 pub async fn message_download(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let mut resp = Response::new(Body::from(dbm.data));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("message/rfc822"));
     if let Ok(v) = HeaderValue::from_str(&content_disposition_attachment(&format!("{id}.eml"))) { resp.headers_mut().insert(header::CONTENT_DISPOSITION, v); }
@@ -604,7 +633,7 @@ fn content_disposition_attachment(filename: &str) -> String {
 )]
 pub async fn message_part_content(State(state): State<Arc<AppState>>, Path((id, part_id)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let part = match mime::get_part(&dbm.data, &part_id, dbm.session_encoding.as_deref()) {
         Ok(p) => p,
         Err(_) => return not_found_msg(format!("Part with id '{part_id}' in message {id} is not found")),
@@ -648,7 +677,7 @@ pub async fn message_part_content(State(state): State<Arc<AppState>>, Path((id, 
 )]
 pub async fn message_part_source(State(state): State<Arc<AppState>>, Path((id, part_id)): Path<(String, String)>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     match mime::get_part(&dbm.data, &part_id, dbm.session_encoding.as_deref()) {
         Ok(p) => cache_no_store(text_ok(p.decoded_text)),
         Err(_) => not_found_msg(format!("Part with id '{part_id}' in message {id} is not found")),
@@ -675,7 +704,7 @@ pub async fn message_part_source(State(state): State<Arc<AppState>>, Path((id, p
 )]
 pub async fn message_part_raw(State(state): State<Arc<AppState>>, Path((id, part_id)): Path<(String, String)>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     match mime::get_part(&dbm.data, &part_id, dbm.session_encoding.as_deref()) {
         Ok(p) => cache_no_store(text_ok(p.raw_text)),
         Err(_) => not_found_msg(format!("Part with id '{part_id}' in message {id} is not found")),
@@ -700,9 +729,9 @@ pub async fn message_part_raw(State(state): State<Arc<AppState>>, Path((id, part
 )]
 pub async fn message_grammar(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let Some(harper) = state.harper.as_ref().filter(|h| h.is_available) else {
-        return cache_no_store(json_resp(&HarperScanResult { status: "unavailable".into(), error: Some("The bundled Harper WASI grammar runtime is not available.".into()), lints: Vec::new(), count: 0 }));
+        return cache_no_store(json_resp(&HarperScanResult { status: "unavailable".into(), error: Some("The Harper grammar checker is not available.".into()), lints: Vec::new(), count: 0 }));
     };
     // Extract text: reuse message body text extraction (plain + HTML inner text).
     let text = grammar_text(&dbm);
@@ -738,7 +767,7 @@ fn grammar_text(dbm: &smtp4dev_core::db::MessageDb) -> String {
 )]
 pub async fn message_html_compat(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let opts = state.server_options().await;
     let html = if dbm.mime_parse_error.is_none() { mime::get_html_body(&dbm.data) } else { None };
     if html.as_deref().unwrap_or("").is_empty() || opts.disable_html_compatibility_check {
@@ -746,7 +775,7 @@ pub async fn message_html_compat(State(state): State<Arc<AppState>>, Path(id): P
     }
     match state.html_checks.check_compatibility(html.as_deref().unwrap_or("")).await {
         Ok(w) => cache_no_store(json_resp(&w)),
-        Err(e) => cache_no_store(status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => cache_no_store(internal_error(&e)),
     }
 }
 
@@ -768,7 +797,7 @@ pub async fn message_html_compat(State(state): State<Arc<AppState>>, Path(id): P
 )]
 pub async fn message_html_validation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let opts = state.server_options().await;
     let html = if dbm.mime_parse_error.is_none() { mime::get_html_body(&dbm.data) } else { None };
     if html.as_deref().unwrap_or("").is_empty() || opts.disable_html_validation {
@@ -777,7 +806,7 @@ pub async fn message_html_validation(State(state): State<Arc<AppState>>, Path(id
     let config = opts.html_validate_config.clone().unwrap_or_else(|| "{}".into());
     match state.html_checks.validate_html(html.as_deref().unwrap_or(""), &config).await {
         Ok(v) => cache_no_store(json_value_resp(v)),
-        Err(e) => cache_no_store(status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => cache_no_store(internal_error(&e)),
     }
 }
 
@@ -799,7 +828,7 @@ pub async fn message_html_validation(State(state): State<Arc<AppState>>, Path(id
 )]
 pub async fn message_analysis_get(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(mut dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(mut dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let mut status = dbm.analysis_status.clone().unwrap_or_else(|| "notAnalyzed".into());
     if status.trim().is_empty() || status == "notAnalyzed" || status == "pending" {
         state.analysis_queue.enqueue(id, false);
@@ -828,12 +857,16 @@ pub async fn message_analysis_get(State(state): State<Arc<AppState>>, Path(id): 
 )]
 pub async fn message_analysis_post(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(mut dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(mut dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let previous = (dbm.analysis_status.clone(), dbm.analysis_summary_json.clone(), dbm.analysis_results_json.clone(), dbm.analysis_warning_count);
-    let _ = state.db.set_analysis(id, "pending", 0, "", "");
+    let _ = state.db.run(move |db| db.set_analysis(id, "pending", 0, "", "")).await;
     let queued = state.analysis_queue.enqueue(id, true);
     if !queued {
-        let _ = state.db.set_analysis(id, previous.0.as_deref().unwrap_or("notAnalyzed"), previous.3, previous.1.as_deref().unwrap_or(""), previous.2.as_deref().unwrap_or(""));
+        let prev_status = previous.0.unwrap_or_else(|| "notAnalyzed".into());
+        let prev_warnings = previous.3;
+        let prev_summary = previous.1.unwrap_or_default();
+        let prev_results = previous.2.unwrap_or_default();
+        let _ = state.db.run(move |db| db.set_analysis(id, &prev_status, prev_warnings, &prev_summary, &prev_results)).await;
         return cache_no_store(status_text(StatusCode::SERVICE_UNAVAILABLE, "The background analysis queue is unavailable."));
     }
     dbm.analysis_status = Some("pending".into());
@@ -868,7 +901,7 @@ pub async fn message_relay(State(state): State<Arc<AppState>>, Path(id): Path<St
         Ok(v) => v,
         Err(e) => return status_text(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e.body_text())),
     };
-    let Some(dbm) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let Some(dbm) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
     let relay_opts = state.relay_options().await;
     if !relay_opts.is_enabled() { return empty(StatusCode::OK); }
     let mut targets: Vec<String> = Vec::new();
@@ -892,7 +925,7 @@ pub async fn message_relay(State(state): State<Arc<AppState>>, Path(id): Path<St
                 }
             }
             let api_val = serde_json::to_value(&api_message).unwrap_or(Value::Null);
-            for extra in sh.get_auto_relay_recipients(api_val, r, session_json.clone()) {
+            for extra in sh.get_auto_relay_recipients_async(api_val, r, session_json.clone()).await {
                 match relay::parse_outgoing_address(&extra) {
                     Ok(addr) => targets.push(addr.address),
                     Err(e) => return status_text(StatusCode::BAD_REQUEST, format!("Invalid automatic relay recipient: {e}")),
@@ -917,7 +950,8 @@ pub async fn message_relay(State(state): State<Arc<AppState>>, Path(id): Path<St
     }
     let mut mailbox = None;
     for r in &relayed {
-        let _ = state.db.add_relay(id, &r.email);
+        let email = r.email.clone();
+        let _ = state.db.run(move |db| db.add_relay(id, &email)).await;
         if mailbox.is_none() { mailbox = dbm.mailbox_name.clone(); }
     }
     if let Some(m) = mailbox { state.notify("messageschanged", vec![json!(m)]); }
@@ -941,10 +975,10 @@ pub async fn message_relay(State(state): State<Arc<AppState>>, Path(id): Path<St
 )]
 pub async fn message_mark_read(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    match state.db.mark_read(id) {
+    match state.db.run(move |db| db.mark_read(id)).await {
         Ok(Some(mb)) => { state.notify("messageschanged", vec![json!(mb)]); empty(StatusCode::OK) }
         Ok(None) => empty(StatusCode::OK),
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -964,9 +998,10 @@ pub async fn message_mark_read(State(state): State<Arc<AppState>>, Path(id): Pat
 )]
 pub async fn messages_mark_all_read(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mailbox = qget(&q, "mailboxName", "Default").to_string();
-    match state.db.mark_all_read(&mailbox) {
+    let mailbox_for_db = mailbox.clone();
+    match state.db.run(move |db| db.mark_all_read(&mailbox_for_db)).await {
         Ok(()) => { state.notify("messageschanged", vec![json!(mailbox)]); empty(StatusCode::OK) }
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -987,10 +1022,10 @@ pub async fn messages_mark_all_read(State(state): State<Arc<AppState>>, Query(q)
 )]
 pub async fn message_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    match state.db.delete_message(id) {
+    match state.db.run(move |db| db.delete_message(id)).await {
         Ok(Some(mb)) => { state.notify("messageschanged", vec![json!(mb)]); empty(StatusCode::OK) }
         Ok(None) => empty(StatusCode::OK),
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -1010,9 +1045,10 @@ pub async fn message_delete(State(state): State<Arc<AppState>>, Path(id): Path<S
 )]
 pub async fn messages_delete_all(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mailbox = qget(&q, "mailboxName", "Default").to_string();
-    match state.db.delete_all_messages(&mailbox) {
+    let mailbox_for_db = mailbox.clone();
+    match state.db.run(move |db| db.delete_all_messages(&mailbox_for_db)).await {
         Ok(()) => { state.notify("messageschanged", vec![json!(mailbox)]); empty(StatusCode::OK) }
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -1032,9 +1068,9 @@ pub async fn messages_delete_all(State(state): State<Arc<AppState>>, Query(q): Q
 )]
 pub async fn messages_folders(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mailbox = qget(&q, "mailboxName", "Default");
-    let mut folders: Vec<String> = match state.db.mailboxes() {
+    let mut folders: Vec<String> = match state.db.run(|db| db.mailboxes()).await {
         Ok(list) => list.into_iter().find(|m| m.name.eq_ignore_ascii_case(mailbox)).map(|m| m.folders.into_iter().filter_map(|f| f.name).collect()).unwrap_or_default(),
-        Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error(&e),
     };
     folders.sort_by_key(|f| if f == "INBOX" { 0 } else if f == "Sent" { 1 } else { 2 });
     json_resp(&folders)
@@ -1057,12 +1093,16 @@ pub async fn messages_folders(State(state): State<Arc<AppState>>, Query(q): Quer
         (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
     ),
 )]
-pub async fn messages_import(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+pub async fn messages_import(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>, request: Request) -> Response {
+    let ct = request.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let media = ct.split(';').next().unwrap_or("").trim();
     if !media.eq_ignore_ascii_case("message/rfc822") {
         return empty(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
+    let body = match axum::body::to_bytes(request.into_body(), MAX_EML_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return status_text(StatusCode::PAYLOAD_TOO_LARGE, format!("EML content exceeds maximum allowed size of {} MB", MAX_EML_BODY_BYTES / (1024 * 1024))),
+    };
     if body.is_empty() { return status_text(StatusCode::BAD_REQUEST, "EML content is empty"); }
     let mailbox_name = qget(&q, "mailboxName", "Default").to_string();
     match import_eml(&state, &body, &mailbox_name).await {
@@ -1093,14 +1133,18 @@ async fn import_eml(state: &Arc<AppState>, raw: &[u8], mailbox_name: &str) -> Re
         }
         "imported@localhost".to_string()
     }).unwrap_or_else(|| "imported@localhost".into());
-    let mb = state.db.ensure_mailbox_and_folders(mailbox_name)?;
-    let inbox = state.db.ensure_folder(mailbox_name, "INBOX")?;
+    let mailbox_owned = mailbox_name.to_string();
+    let mb_name = mailbox_owned.clone();
+    let mb = state.db.run(move |db| db.ensure_mailbox_and_folders(&mb_name)).await?;
+    let inbox_name = mailbox_owned.clone();
+    let inbox = state.db.run(move |db| db.ensure_folder(&inbox_name, "INBOX")).await?;
     let mut msg = mime::convert_message(raw, Some(&from), &recipients, &recipients, false, true, false, chrono::Utc::now())?;
     msg.mailbox_id = mb.id;
     msg.mailbox_folder_id = Some(inbox.id);
     msg.is_unread = true;
     msg.analysis_status = Some("pending".into());
-    let inserted = state.db.insert_message(msg, state.server_options().await.number_of_messages_to_keep)?;
+    let keep = state.server_options().await.number_of_messages_to_keep;
+    let inserted = state.db.run(move |db| db.insert_message(msg, keep)).await?;
     state.notify("messageschanged", vec![json!(mailbox_name)]);
     state.notify("folderschanged", vec![json!(mailbox_name)]);
     state.analysis_queue.enqueue(inserted.id, false);
@@ -1118,7 +1162,7 @@ struct SendInput {
     attachments: Vec<OutgoingAttachment>,
 }
 
-async fn parse_send_request(request: Request, is_reply: bool) -> std::result::Result<SendInput, (StatusCode, String)> {
+async fn parse_send_request(request: Request) -> std::result::Result<SendInput, (StatusCode, String)> {
     let (parts, body) = request.into_parts();
     let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -1144,41 +1188,60 @@ async fn parse_send_request(request: Request, is_reply: bool) -> std::result::Re
         };
         fields.insert(dec(k).to_ascii_lowercase(), dec(v));
     }
-    let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let mut body_html = String::new();
     let mut attachments = Vec::new();
     if media == "text/html" {
+        let bytes = axum::body::to_bytes(body, MAX_SEND_BODY_BYTES).await.map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large".to_string()))?;
         body_html = String::from_utf8_lossy(&bytes).into_owned();
     } else {
-        let boundary = content_type.split(';').skip(1).find_map(|p| p.trim().strip_prefix("boundary=").map(|s| s.trim_matches('"').to_string()))
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Missing multipart boundary".to_string()))?;
-        let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes) });
+        let boundary = multer::parse_boundary(&content_type)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Missing multipart boundary".to_string()))?;
+        let stream = body.into_data_stream();
         let mut mp = multer::Multipart::new(stream, boundary);
+        let mut consumed_total: usize = 0;
         loop {
-            match mp.next_field().await {
-                Ok(Some(field)) => {
-                    let name = field.name().unwrap_or("").to_string();
-                    let file_name = field.file_name().map(String::from);
-                    let ctype = field.content_type().map(|m| m.to_string()).unwrap_or_else(|| "application/octet-stream".into());
-                    let data = field.bytes().await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                    if name.eq_ignore_ascii_case("bodyHtml") {
-                        body_html = String::from_utf8_lossy(&data).into_owned();
-                    } else if name.eq_ignore_ascii_case("attachments") || file_name.is_some() {
-                        if data.len() > 10 * 1024 * 1024 { return Err((StatusCode::INTERNAL_SERVER_ERROR, "Attachment exceeds maximum allowed size of 10 MB".into())); }
-                        let attachment_name = file_name.unwrap_or_else(|| name.clone());
-                        relay::validate_single_line(&attachment_name, "attachment filename").map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                        relay::validate_single_line(&ctype, "attachment content type").map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                        attachments.push(OutgoingAttachment { file_name: attachment_name, content_type: ctype, data: data.to_vec() });
-                    } else {
-                        fields.insert(name.to_ascii_lowercase(), String::from_utf8_lossy(&data).into_owned());
-                    }
-                }
+            let mut field = match mp.next_field().await {
+                Ok(Some(field)) => field,
                 Ok(None) => break,
                 Err(e) => return Err((StatusCode::BAD_REQUEST, e.to_string())),
+            };
+            let name = field.name().unwrap_or("").to_string();
+            let file_name = field.file_name().map(String::from);
+            let ctype = field.content_type().map(|m| m.to_string()).unwrap_or_else(|| "application/octet-stream".into());
+            let is_attachment = name.eq_ignore_ascii_case("attachments") || file_name.is_some();
+            if is_attachment && attachments.len() >= MAX_ATTACHMENT_COUNT {
+                return Err((StatusCode::BAD_REQUEST, format!("Too many attachments (maximum {MAX_ATTACHMENT_COUNT})")));
+            }
+            let limit = if is_attachment { MAX_ATTACHMENT_BYTES } else { MAX_FORM_FIELD_BYTES };
+            let mut data: Vec<u8> = Vec::new();
+            loop {
+                let chunk = field.chunk().await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                let Some(chunk) = chunk else { break };
+                consumed_total = consumed_total.saturating_add(chunk.len());
+                if consumed_total > MAX_SEND_BODY_BYTES {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "Request body too large".to_string()));
+                }
+                data.extend_from_slice(&chunk);
+                if data.len() > limit {
+                    return if is_attachment {
+                        Err((StatusCode::INTERNAL_SERVER_ERROR, "Attachment exceeds maximum allowed size of 10 MB".into()))
+                    } else {
+                        Err((StatusCode::BAD_REQUEST, format!("Form field '{name}' exceeds maximum allowed size")))
+                    };
+                }
+            }
+            if name.eq_ignore_ascii_case("bodyHtml") {
+                body_html = String::from_utf8_lossy(&data).into_owned();
+            } else if is_attachment {
+                let attachment_name = file_name.unwrap_or_else(|| name.clone());
+                relay::validate_single_line(&attachment_name, "attachment filename").map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                relay::validate_single_line(&ctype, "attachment content type").map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                attachments.push(OutgoingAttachment { file_name: attachment_name, content_type: ctype, data });
+            } else {
+                fields.insert(name.to_ascii_lowercase(), String::from_utf8_lossy(&data).into_owned());
             }
         }
     }
-    let _ = is_reply;
     let getf = |k: &str| fields.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone()).unwrap_or_default();
     let deliver_to_all = matches!(getf("deliverToAll").to_ascii_lowercase().as_str(), "true" | "on" | "1");
     let parse_list = |raw: &str, what: &str| -> std::result::Result<Vec<relay::OutgoingAddress>, (StatusCode, String)> {
@@ -1237,7 +1300,8 @@ async fn relay_outgoing(state: &Arc<AppState>, input: SendInput, extra_headers: 
     if distinct.is_empty() { return Err((StatusCode::INTERNAL_SERVER_ERROR, "No recipients specified".into())); }
     let envelope_addresses: Vec<String> = distinct.into_iter().map(|r| r.address).collect();
     if let Err(e) = relay::relay_send_raw_multi(&relay_opts, &from.address, &envelope_addresses, &eml).await {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        tracing::error!(error = %e, "Relay send failed");
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "An error occurred while sending the message.".into()));
     }
     Ok(())
 }
@@ -1272,7 +1336,7 @@ fn send_request_error(status: StatusCode, msg: String) -> Response {
     ),
 )]
 pub async fn message_send(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    let input = match parse_send_request(request, false).await { Ok(v) => v, Err((s, m)) => return send_request_error(s, m) };
+    let input = match parse_send_request(request).await { Ok(v) => v, Err((s, m)) => return send_request_error(s, m) };
     match relay_outgoing(&state, input, Vec::new(), false).await {
         Ok(()) => empty(StatusCode::OK),
         Err((s, m)) => status_text(s, m),
@@ -1309,8 +1373,8 @@ pub async fn message_send(State(state): State<Arc<AppState>>, request: Request) 
 )]
 pub async fn message_reply(State(state): State<Arc<AppState>>, Path(id): Path<String>, request: Request) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(original) = (match state.db.message_by_id(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
-    let input = match parse_send_request(request, true).await { Ok(v) => v, Err((s, m)) => return send_request_error(s, m) };
+    let Some(original) = (match state.db.run(move |db| db.message_by_id(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return not_found_msg(format!("Message with id {id} was not found.")); };
+    let input = match parse_send_request(request).await { Ok(v) => v, Err((s, m)) => return send_request_error(s, m) };
     let mut extra = Vec::new();
     if let Ok(parsed) = mailparse::parse_mail(&original.data) {
         let msg_id = relay::sanitize_header_value(
@@ -1355,7 +1419,8 @@ pub async fn sessions_list(State(state): State<Arc<AppState>>, Query(q): Query<H
     let page_size = qi32(&q, "pageSize", 5);
     let sort_column = q.get("sortColumn").map(String::as_str);
     let sort_descending = qbool(&q, "sortIsDescending", true);
-    match state.db.sessions_sorted(page, page_size, sort_column, sort_descending) {
+    let sort_column = sort_column.map(str::to_string);
+    match state.db.run(move |db| db.sessions_sorted(page, page_size, sort_column.as_deref(), sort_descending)).await {
         Ok((rows, count)) => {
             let results: Vec<SessionSummary> = rows.into_iter().map(|s| SessionSummary {
                 client_address: s.client_address,
@@ -1370,7 +1435,7 @@ pub async fn sessions_list(State(state): State<Arc<AppState>>, Query(q): Query<H
             }).collect();
             json_resp(&PagedResult::new(results, page.max(1), page_size.max(1), count))
         }
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -1392,7 +1457,7 @@ pub async fn sessions_list(State(state): State<Arc<AppState>>, Query(q): Query<H
 )]
 pub async fn session_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return problem_not_found(); };
+    let Some(s) = (match state.db.run(move |db| db.session(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return problem_not_found(); };
     let mut warnings = Vec::new();
     if s.has_bare_line_feed { warnings.push(SessionWarning { details: "Session contains bare line feeds (LF without CR). RFC 5321 requires CRLF line endings.".into() }); }
     json_resp(&Session {
@@ -1428,7 +1493,7 @@ fn smtp_error_type_name(v: i32) -> &'static str {
 )]
 pub async fn session_log(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    let Some(s) = (match state.db.session(id) { Ok(v) => v, Err(e) => return status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }) else { return problem_not_found(); };
+    let Some(s) = (match state.db.run(move |db| db.session(id)).await { Ok(v) => v, Err(e) => return internal_error(&e) }) else { return problem_not_found(); };
     text_ok(s.log.unwrap_or_default())
 }
 
@@ -1449,9 +1514,9 @@ pub async fn session_log(State(state): State<Arc<AppState>>, Path(id): Path<Stri
 )]
 pub async fn session_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let id = match parse_uuid(&id) { Ok(v) => v, Err(r) => return r };
-    match state.db.delete_session(id) {
+    match state.db.run(move |db| db.delete_session(id)).await {
         Ok(()) => { state.notify("sessionschanged", vec![]); empty(StatusCode::OK) }
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -1467,9 +1532,9 @@ pub async fn session_delete(State(state): State<Arc<AppState>>, Path(id): Path<S
     ),
 )]
 pub async fn sessions_delete_all(State(state): State<Arc<AppState>>) -> Response {
-    match state.db.delete_all_ended_sessions() {
+    match state.db.run(|db| db.delete_all_ended_sessions()).await {
         Ok(()) => { state.notify("sessionschanged", vec![]); empty(StatusCode::OK) }
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -1489,12 +1554,12 @@ pub async fn sessions_delete_all(State(state): State<Arc<AppState>>) -> Response
     ),
 )]
 pub async fn mailboxes_list(State(state): State<Arc<AppState>>) -> Response {
-    match state.db.mailboxes() {
+    match state.db.run(|db| db.mailboxes()).await {
         Ok(list) => {
             let dtos: Vec<MailboxDto> = list.into_iter().map(|m| MailboxDto { id: m.id, name: Some(m.name), mailbox_folders: Vec::new() }).collect();
             json_resp(&dtos)
         }
-        Err(e) => status_text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error(&e),
     }
 }
 
@@ -1639,21 +1704,25 @@ pub async fn client_settings_get(State(state): State<Arc<AppState>>) -> Response
     json_resp(&ClientSettingsDto { page_size: c.page_size, auto_view_new_messages: c.auto_view_new_messages, dark_mode: c.dark_mode })
 }
 
-pub async fn swagger_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn swagger_json(State(state): State<Arc<AppState>>) -> Response {
     let base = { state.settings.read().await.server.base_path.trim_end_matches('/').to_string() };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .unwrap_or("localhost");
-    let server_url = format!("http://{host}{base}");
-    let mut doc = openapi_document();
-    doc.servers = Some(vec![utoipa::openapi::Server::new(server_url)]);
-    let mut value = serde_json::to_value(&doc).unwrap_or(Value::Null);
-    openapi_30_compat(&mut value);
-    apply_reference_schema_names(&mut value);
-    let body = serde_json::to_vec(&value).unwrap_or_default();
-    let mut resp = Response::new(Body::from(body));
+    let cache = OPENAPI_RESPONSE_CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let cached = cache.lock().get(&base).cloned();
+    let body = if let Some(body) = cached {
+        body
+    } else {
+        let mut value = normalized_openapi_value().clone();
+        // Relative server URL works for HTTP, HTTPS and reverse proxies without
+        // trusting the client Host header.
+        let server_url = if base.is_empty() { "/".to_string() } else { base.clone() };
+        if let Some(root) = value.as_object_mut() {
+            root.insert("servers".into(), json!([{"url": server_url}]));
+        }
+        let bytes = Arc::new(serde_json::to_vec(&value).unwrap_or_default());
+        cache.lock().insert(base, bytes.clone());
+        bytes
+    };
+    let mut resp = Response::new(Body::from((*body).clone()));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
     resp
 }

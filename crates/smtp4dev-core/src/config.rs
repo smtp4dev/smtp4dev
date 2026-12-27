@@ -16,6 +16,23 @@ pub const VERSION: &str = env!("SMTP4DEV_BUILD_VERSION");
 pub const INFO_VERSION: &str = env!("SMTP4DEV_BUILD_VERSION");
 /// Assembly-style version returned by `/api/Version`.
 pub const ASSEMBLY_VERSION: &str = env!("SMTP4DEV_ASSEMBLY_VERSION");
+/// Compiler runtime description captured by build.rs instead of a hand-written constant.
+pub const RUSTC_VERSION: &str = env!("SMTP4DEV_RUSTC_VERSION");
+
+/// Constant-time byte/string equality for credential checks (length is not secret
+/// for our stored users, but byte values are compared without early exit).
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    let max = a.len().max(b.len());
+    for i in 0..max {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TlsMode {
@@ -237,10 +254,7 @@ pub struct Settings {
     pub debug_settings: bool,
     pub install_path: Option<String>,
     pub tui: bool,
-}
-
-impl Settings {
-    pub fn desktop_options_hint(&self) -> bool { false }
+    pub is_desktop: bool,
 }
 
 /// Values overridden by CLI parse, kept for --debugsettings.
@@ -853,7 +867,7 @@ pub fn reload_settings_from_raw(old: &Settings) -> Result<Settings> {
         ..Default::default()
     };
     let mut settings =
-        settings_from_value(&old.raw, old.data_dir.clone(), old.content_root.clone(), &cli, old.desktop_options_hint())?;
+        settings_from_value(&old.raw, old.data_dir.clone(), old.content_root.clone(), &cli, old.is_desktop)?;
     settings.base_raw = old.base_raw.clone();
     settings.editable_settings_path = old.editable_settings_path.clone();
     Ok(settings)
@@ -966,6 +980,7 @@ fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cl
         debug_settings: cli.debug_settings,
         install_path: cli.install_path.clone(),
         tui: cli.use_tui,
+        is_desktop: _is_desktop,
     })
 }
 
@@ -1503,17 +1518,14 @@ pub fn persist_settings(
         .clone()
         .or_else(|| get_editable_settings_path(settings.no_user_settings))
         .ok_or_else(|| anyhow!("Settings are not editable"))?;
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Creating settings directory {}", parent.display()))?;
-    }
     // Write only the non-default overlay so saving once does not freeze all
     // current defaults into the user file (matching the reference's compact
     // appsettings.json shape and keeping future default changes effective).
     let defaults_root = settings_defaults_root(settings);
     let overlay = value_overlay_diff(&root, &defaults_root).unwrap_or_else(|| Value::Object(Map::new()));
     let text = serde_json::to_string_pretty(&overlay)?;
-    std::fs::write(&file, text).with_context(|| format!("Saving settings to {}", file.display()))?;
+    crate::fsutil::write_atomic_private(&file, text.as_bytes())
+        .with_context(|| format!("Saving settings to {}", file.display()))?;
     Ok(())
 }
 

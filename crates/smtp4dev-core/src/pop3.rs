@@ -11,6 +11,7 @@ use rustls::ServerConfig;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -21,12 +22,14 @@ pub struct Pop3Server {
     pub port: u16,
     opts: ServerOptions,
     tls: Option<Arc<ServerConfig>>,
+    data_dir: Option<std::path::PathBuf>,
 }
 
 fn bind_listener(ip: IpAddr, port: u16, dual_stack: bool) -> Result<TcpListener> {
     let domain = match ip { IpAddr::V4(_) => socket2::Domain::IPV4, IpAddr::V6(_) => socket2::Domain::IPV6 };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     if ip.is_ipv6() { socket.set_only_v6(!dual_stack)?; }
+    #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     socket.bind(&std::net::SocketAddr::new(ip, port).into())?;
     socket.listen(128)?;
@@ -57,20 +60,22 @@ async fn bind_pop3_listeners(opts: &ServerOptions, port: i32) -> Result<(Vec<Tcp
 }
 
 impl Pop3Server {
-    pub async fn bind(opts: &ServerOptions, port: i32) -> Result<Self> {
+    pub async fn bind(opts: &ServerOptions, port: i32, data_dir: Option<&std::path::Path>) -> Result<Self> {
         let (listeners, actual) = bind_pop3_listeners(opts, port).await?;
-        let tls = if opts.pop3_tls_mode != TlsMode::None { Some(Arc::new(crate::smtp::build_tls_config(opts)?)) } else { None };
-        Ok(Self { listeners, port: actual, opts: opts.clone(), tls })
+        let tls = if opts.pop3_tls_mode != TlsMode::None { Some(Arc::new(crate::smtp::build_tls_config_with_dir(opts, data_dir)?)) } else { None };
+        Ok(Self { listeners, port: actual, opts: opts.clone(), tls, data_dir: data_dir.map(std::path::Path::to_path_buf) })
     }
 
     pub async fn run(self, state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
         let mut joins = Vec::new();
         let opts = Arc::new(self.opts);
         let tls = self.tls.clone();
+        let data_dir = self.data_dir.clone();
         for listener in self.listeners {
             let state = state.clone();
             let opts = opts.clone();
             let tls = tls.clone();
+            let data_dir = data_dir.clone();
             joins.push(tokio::spawn(async move {
                 loop {
                     match listener.accept().await {
@@ -79,7 +84,8 @@ impl Pop3Server {
                             let state = state.clone();
                             let opts = opts.clone();
                             let tls = tls.clone();
-                            tokio::spawn(async move { let _ = handle(stream, opts, tls, state).await; });
+                            let data_dir = data_dir.clone();
+                            tokio::spawn(async move { let _ = handle(stream, opts, tls, data_dir, state).await; });
                         }
                         Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
                     }
@@ -132,6 +138,7 @@ impl Pop3Io {
 struct Pop3Session {
     io: Pop3Io,
     opts: Arc<ServerOptions>,
+    data_dir: Option<std::path::PathBuf>,
     state: Arc<AppState>,
     username: String,
     authenticated: bool,
@@ -140,19 +147,19 @@ struct Pop3Session {
     deleted: HashSet<usize>,
 }
 
-async fn handle(stream: TcpStream, opts: Arc<ServerOptions>, tls: Option<Arc<ServerConfig>>, state: Arc<AppState>) -> Result<()> {
+async fn handle(stream: TcpStream, opts: Arc<ServerOptions>, tls: Option<Arc<ServerConfig>>, data_dir: Option<std::path::PathBuf>, state: Arc<AppState>) -> Result<()> {
     let mut io = Pop3Io { stream: Some(Stream::Plain(stream)), buf: Vec::new() };
     let mut is_secure = false;
     if opts.pop3_tls_mode == TlsMode::ImplicitTls {
         let Some(cfg) = tls else { return Ok(()) };
         let plain = match io.take() { Stream::Plain(s) => s, _ => unreachable!() };
-        match TlsAcceptor::from(cfg).accept(plain).await {
-            Ok(s) => { io.set(Stream::Tls(Box::new(s))); is_secure = true; }
-            Err(_) => return Ok(()),
+        match tokio::time::timeout(Duration::from_secs(15), TlsAcceptor::from(cfg).accept(plain)).await {
+            Ok(Ok(s)) => { io.set(Stream::Tls(Box::new(s))); is_secure = true; }
+            Ok(Err(_)) | Err(_) => return Ok(()),
         }
     }
     let apop_challenge = format!("{}.{}@{}", rand::random::<u32>(), chrono::Utc::now().timestamp_micros(), opts.host_name);
-    let mut session = Pop3Session { io, opts, state, username: String::new(), authenticated: false, is_secure, apop_challenge, deleted: HashSet::new() };
+    let mut session = Pop3Session { io, opts, data_dir, state, username: String::new(), authenticated: false, is_secure, apop_challenge, deleted: HashSet::new() };
     session.io.write(format!("+OK smtp4dev POP3 server ready <{}>\r\n", session.apop_challenge).as_bytes()).await?;
     loop {
         let Some(line) = session.io.read_line().await? else { break };
@@ -184,10 +191,10 @@ async fn handle(stream: TcpStream, opts: Arc<ServerOptions>, tls: Option<Arc<Ser
             "STLS" if session.opts.pop3_tls_mode == TlsMode::StartTls => session.cmd_stls().await,
             "QUIT" => {
                 if session.authenticated && !session.deleted.is_empty() {
-                    let msgs = session.messages()?;
+                    let msgs = session.messages().await?;
                     let ids: Vec<uuid::Uuid> = session.deleted.iter().filter_map(|idx| msgs.get(idx.saturating_sub(1)).map(|m| m.id)).collect();
                     if !ids.is_empty() {
-                        let _ = session.state.db.delete_messages(&ids);
+                        let _ = session.state.db.run(move |db| db.delete_messages(&ids)).await;
                         session.state.notify("messageschanged", vec![serde_json::json!(session.mailbox_name())]);
                     }
                 }
@@ -221,7 +228,7 @@ fn validate_user_password(
     if !authentication_required {
         return true;
     }
-    users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && u.password == password)
+    users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && crate::config::constant_time_str_eq(&u.password, password))
 }
 
 impl Pop3Session {
@@ -229,8 +236,9 @@ impl Pop3Session {
         if !self.opts.authentication_required { return "Default".into(); }
         self.opts.users.iter().find(|u| u.username.eq_ignore_ascii_case(&self.username)).map(|u| u.default_mailbox.clone()).unwrap_or_else(|| "Default".into())
     }
-    fn messages(&self) -> Result<Vec<MessageDb>> {
-        self.state.db.messages_in_mailbox_with_status(&self.mailbox_name(), "INBOX")
+    async fn messages(&self) -> Result<Vec<MessageDb>> {
+        let mailbox = self.mailbox_name();
+        self.state.db.run(move |db| db.messages_in_mailbox_with_status(&mailbox, "INBOX")).await
     }
     async fn cmd_capa(&mut self) -> Result<()> {
         let mut caps = String::from("USER\r\nTOP\r\nUIDL\r\nSASL PLAIN XOAUTH2\r\nPIPELINING\r\nEXPIRE NEVER\r\nIMPLEMENTATION smtp4dev\r\n");
@@ -341,14 +349,14 @@ impl Pop3Session {
     }
     async fn cmd_stat(&mut self) -> Result<()> {
         if !self.authenticated { return self.io.write(b"-ERR Not authenticated\r\n").await; }
-        let msgs = self.messages()?;
+        let msgs = self.messages().await?;
         let visible: Vec<&MessageDb> = msgs.iter().enumerate().filter(|(i, _)| !self.deleted.contains(&(i + 1))).map(|(_, m)| m).collect();
         let total: usize = visible.iter().map(|m| m.data.len()).sum();
         self.io.write(format!("+OK {} {}\r\n", visible.len(), total).as_bytes()).await
     }
     async fn cmd_list(&mut self, arg: Option<&str>) -> Result<()> {
         if !self.authenticated { return self.io.write(b"-ERR Not authenticated\r\n").await; }
-        let msgs = self.messages()?;
+        let msgs = self.messages().await?;
         match arg {
             None => {
                 let visible_count = msgs.iter().enumerate().filter(|(i, _)| !self.deleted.contains(&(i + 1))).count();
@@ -369,7 +377,7 @@ impl Pop3Session {
     }
     async fn cmd_uidl(&mut self, arg: Option<&str>) -> Result<()> {
         if !self.authenticated { return self.io.write(b"-ERR Not authenticated\r\n").await; }
-        let msgs = self.messages()?;
+        let msgs = self.messages().await?;
         let uid = |m: &MessageDb| format!("{}-{}", m.id.simple(), m.data.len());
         match arg {
             None => {
@@ -405,7 +413,7 @@ impl Pop3Session {
         if !self.authenticated { return self.io.write(b"-ERR Not authenticated\r\n").await; }
         let Some(a) = arg else { return self.io.write(b"-ERR Invalid message id\r\n").await; };
         let Ok(id) = a.parse::<usize>() else { return self.io.write(b"-ERR Invalid message id\r\n").await; };
-        let msgs = self.messages()?;
+        let msgs = self.messages().await?;
         if id < 1 || id > msgs.len() || self.deleted.contains(&id) { return self.io.write(b"-ERR No such message\r\n").await; }
         let data = &msgs[id - 1].data;
         self.io.write(format!("+OK {} octets\r\n", data.len()).as_bytes()).await?;
@@ -421,7 +429,7 @@ impl Pop3Session {
         };
         let Ok(id) = id_arg.parse::<usize>() else { return self.io.write(b"-ERR Invalid message id\r\n").await; };
         let Ok(line_count) = lines_arg.parse::<usize>() else { return self.io.write(b"-ERR Invalid line count\r\n").await; };
-        let msgs = self.messages()?;
+        let msgs = self.messages().await?;
         if id < 1 || id > msgs.len() || self.deleted.contains(&id) { return self.io.write(b"-ERR No such message\r\n").await; }
         let data = &msgs[id - 1].data;
         let (header_end, body_start) = if let Some(p) = data.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -450,7 +458,7 @@ impl Pop3Session {
         if !self.authenticated { return self.io.write(b"-ERR Not authenticated\r\n").await; }
         let Some(a) = arg else { return self.io.write(b"-ERR Invalid message id\r\n").await; };
         let Ok(id) = a.parse::<usize>() else { return self.io.write(b"-ERR Invalid message id\r\n").await; };
-        let msgs = self.messages()?;
+        let msgs = self.messages().await?;
         if id < 1 || id > msgs.len() { return self.io.write(b"-ERR No such message\r\n").await; }
         if self.deleted.contains(&id) { return self.io.write(b"-ERR Message already deleted\r\n").await; }
         self.deleted.insert(id);
@@ -459,17 +467,18 @@ impl Pop3Session {
     async fn cmd_stls(&mut self) -> Result<()> {
         if self.is_secure { return self.io.write(b"-ERR TLS handshake failed\r\n").await; }
         let Some(tls) = (match self.opts.pop3_tls_mode {
-            TlsMode::StartTls => crate::smtp::build_tls_config(&self.opts).ok().map(Arc::new),
+            TlsMode::StartTls => crate::smtp::build_tls_config_with_dir(&self.opts, self.data_dir.as_deref()).ok().map(Arc::new),
             _ => None,
         }) else { return self.io.write(b"-ERR TLS certificate unavailable\r\n").await; };
         self.io.write(b"+OK Begin TLS negotiation\r\n").await?;
         let plain = match self.io.take() { Stream::Plain(s) => s, _ => unreachable!() };
-        match TlsAcceptor::from(tls).accept(plain).await {
-            Ok(s) => { self.io.set(Stream::Tls(Box::new(s))); self.is_secure = true; Ok(()) }
-            Err(e) => {
+        match tokio::time::timeout(Duration::from_secs(15), TlsAcceptor::from(tls).accept(plain)).await {
+            Ok(Ok(s)) => { self.io.set(Stream::Tls(Box::new(s))); self.is_secure = true; Ok(()) }
+            Ok(Err(e)) => {
                 self.state.log.warn("Rnwood.Smtp4dev.Server.Pop3Server", format!("POP3 TLS handshake failed: {e}"));
                 Err(anyhow!("POP3 TLS handshake failed: {e}"))
             }
+            Err(_) => Err(anyhow!("POP3 TLS handshake timed out")),
         }
     }
 }

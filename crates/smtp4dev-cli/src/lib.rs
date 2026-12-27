@@ -122,7 +122,7 @@ pub fn print_splash(args: &[String], is_desktop: bool) {
         format!("{blue}┌────────────.{reset}"),
         format!("{blue}|\\          / \\{reset}    {yellow}version {VERSION_INFO}"),
         format!("{blue}| \\        /   \\{reset}   {yellow}https://github.com/smtp4dev/smtp4dev"),
-        format!("{blue}|  {bold}{white}smtp4dev{reset}{blue}    /{reset}  {yellow}Rust runtime version: rustc 1.101.0"),
+        format!("{blue}|  {bold}{white}smtp4dev{reset}{blue}    /{reset}  {yellow}Rust runtime version: {}", config::RUSTC_VERSION),
         format!("{blue}|             /{reset}"),
         format!("{blue}└────────────'{reset}"),
         reset.to_string(),
@@ -144,8 +144,8 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
     boot_log.info("Rnwood.Smtp4dev.Program", "https://github.com/smtp4dev/smtp4dev");
     boot_log.info_detailed(
         "Rnwood.Smtp4dev.Program",
-        "Rust runtime version: \"rustc 1.101.0\"",
-        "Rust runtime version: rustc 1.101.0",
+        format!("Rust runtime version: \"{}\"", config::RUSTC_VERSION),
+        format!("Rust runtime version: {}", config::RUSTC_VERSION),
     );
     if args.iter().any(|a| a.eq_ignore_ascii_case("--service")) && !is_running_under_scm() {
         boot_log.fatal(
@@ -236,7 +236,7 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
         // Desktop locks basePath/urls conceptually; settings editing of those fields is not exposed.
     }
     let kestrel_raw = settings.raw.clone();
-    let state = AppState::new_with_log(settings, start.is_desktop, locked, all_locked, editable_file, boot_log).await;
+    let state = AppState::new_with_log(settings, start.is_desktop, locked, all_locked, editable_file, boot_log).await?;
 
     // Start protocol servers.
     state.start_servers().await;
@@ -247,6 +247,21 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
     let specs = web_listener_specs(&settings_snapshot, &kestrel_raw, runtime_urls.as_deref());
     if specs.is_empty() {
         bail!("No web URLs configured");
+    }
+    if state.settings.read().await.server.web_authentication_required {
+        for spec in &specs {
+            let lower = spec.url.trim().to_ascii_lowercase();
+            if lower.starts_with("http://") {
+                let authority = lower.trim_start_matches("http://").split('/').next().unwrap_or("");
+                let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority);
+                if !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+                    state.log.warn(
+                        "Rnwood.Smtp4dev.Program",
+                        format!("WebAuthenticationRequired is enabled on a non-loopback HTTP listener ({}) - Basic credentials are sent in cleartext; configure HTTPS to protect them.", spec.url),
+                    );
+                }
+            }
+        }
     }
     let mut listeners = Vec::new();
     let mut base_url = String::new();
@@ -270,21 +285,26 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
         let mut joins = Vec::new();
         for listener in listeners {
             let app = router.clone();
+            let mut rx = web_rx.clone();
             joins.push(tokio::spawn(async move {
+                let shutdown = async move { let _ = rx.changed().await; };
                 match listener {
                     WebListener::Plain(listener) => {
-                        let make = app.into_make_service();
-                        if let Err(e) = axum::serve(listener, make).await { let _ = e; }
+                        if let Err(e) = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(shutdown).await { let _ = e; }
                     }
                     WebListener::Tls(listener) => {
-                        let make = app.into_make_service();
-                        if let Err(e) = axum::serve(listener, make).await { let _ = e; }
+                        if let Err(e) = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(shutdown).await { let _ = e; }
                     }
                 }
             }));
         }
         let _ = web_rx.changed().await;
-        for j in joins { j.abort(); }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for mut j in joins {
+            if tokio::time::timeout_at(deadline, &mut j).await.is_err() {
+                j.abort();
+            }
+        }
     });
     Ok(RunningApp { state, base_url, web_shutdown, web_handle: handle })
 }
@@ -320,6 +340,8 @@ impl WebCertConfig {
 struct WebListenerSpec {
     url: String,
     cert: Option<WebCertConfig>,
+    ssl_protocols: Option<String>,
+    tls_cipher_suites: String,
 }
 
 fn web_listener_specs(server: &smtp4dev_core::config::ServerOptions, raw: &Value, runtime_urls: Option<&str>) -> Vec<WebListenerSpec> {
@@ -327,6 +349,14 @@ fn web_listener_specs(server: &smtp4dev_core::config::ServerOptions, raw: &Value
     let default_cert = kestrel
         .and_then(|k| smtp4dev_core::config::get_path(k, "Certificates.Default"))
         .map(WebCertConfig::from_value);
+    let ssl_protocols = server.ssl_protocols.clone();
+    let tls_cipher_suites = server.tls_cipher_suites.clone();
+    let make_spec = |url: String, cert: Option<WebCertConfig>| WebListenerSpec {
+        url,
+        cert,
+        ssl_protocols: ssl_protocols.clone(),
+        tls_cipher_suites: tls_cipher_suites.clone(),
+    };
     let mut specs = Vec::new();
     if let Some(endpoints) = kestrel
         .and_then(|k| smtp4dev_core::config::get_path(k, "Endpoints"))
@@ -339,7 +369,7 @@ fn web_listener_specs(server: &smtp4dev_core::config::ServerOptions, raw: &Value
                 .filter(WebCertConfig::is_configured)
                 .or_else(|| default_cert.clone().filter(WebCertConfig::is_configured));
             for u in url_value.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                specs.push(WebListenerSpec { url: u.to_string(), cert: cert.clone() });
+                specs.push(make_spec(u.to_string(), cert.clone()));
             }
         }
     }
@@ -351,11 +381,11 @@ fn web_listener_specs(server: &smtp4dev_core::config::ServerOptions, raw: &Value
             .unwrap_or_default();
         let cert = default_cert.filter(WebCertConfig::is_configured);
         for u in urls.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            specs.push(WebListenerSpec { url: u.to_string(), cert: cert.clone() });
+            specs.push(make_spec(u.to_string(), cert.clone()));
         }
     }
     if specs.is_empty() {
-        specs.push(WebListenerSpec { url: "http://localhost:5000".into(), cert: None });
+        specs.push(make_spec("http://localhost:5000".into(), None));
     }
     specs
 }
@@ -386,8 +416,43 @@ fn aspnetcore_env_urls() -> Option<String> {
 }
 
 pub struct TlsWebListener {
-    inner: TcpListener,
-    acceptor: TlsAcceptor,
+    addr: SocketAddr,
+    incoming: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+}
+
+impl TlsWebListener {
+    /// Accepts TCP connections on a background task and runs each TLS handshake
+    /// concurrently under a timeout, so a stalled ClientHello cannot block all
+    /// subsequent HTTPS connections. A bounded semaphore limits in-flight
+    /// handshakes and the bounded channel provides backpressure.
+    fn spawn(inner: TcpListener, acceptor: TlsAcceptor) -> Self {
+        let addr = inner.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let (tx, incoming) = tokio::sync::mpsc::channel(512);
+        tokio::spawn(async move {
+            let limits = Arc::new(tokio::sync::Semaphore::new(128));
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    accepted = inner.accept() => match accepted {
+                        Ok((stream, peer)) => {
+                            let Ok(permit) = limits.clone().acquire_owned().await else { break; };
+                            let acceptor = acceptor.clone();
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                                    Ok(Ok(tls)) => { let _ = tx.send((tls, peer)).await; }
+                                    Ok(Err(_)) | Err(_) => {}
+                                }
+                            });
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    }
+                }
+            }
+        });
+        Self { addr, incoming }
+    }
 }
 
 impl axum::serve::Listener for TlsWebListener {
@@ -396,18 +461,15 @@ impl axum::serve::Listener for TlsWebListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            match self.inner.accept().await {
-                Ok((stream, addr)) => match self.acceptor.accept(stream).await {
-                    Ok(tls) => return (tls, addr),
-                    Err(_) => continue,
-                },
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            if let Some(connection) = self.incoming.recv().await {
+                return connection;
             }
+            std::future::pending::<()>().await;
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+        Ok(self.addr)
     }
 }
 
@@ -416,7 +478,7 @@ pub enum WebListener {
     Tls(TlsWebListener),
 }
 
-fn build_web_tls(cert: &WebCertConfig) -> Result<Arc<ServerConfig>> {
+fn build_web_tls(cert: &WebCertConfig, ssl_protocols: Option<&str>, tls_cipher_suites: &str) -> Result<Arc<ServerConfig>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let loaded = if let Some(subject) = &cert.subject {
         smtp4dev_core::certstore::load_store(
@@ -452,11 +514,10 @@ fn build_web_tls(cert: &WebCertConfig) -> Result<Arc<ServerConfig>> {
     } else {
         bail!("Unable to configure HTTPS endpoint. No server certificate was specified, and the default developer certificate could not be found or is out of date. To generate a developer certificate run 'dotnet dev-certs https'. To trust the certificate (Windows and macOS only) run 'dotnet dev-certs https --trust'.");
     };
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(loaded.certs, loaded.key)
-        .context("Building HTTPS server configuration")?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut opts = smtp4dev_core::config::ServerOptions::default();
+    opts.ssl_protocols = ssl_protocols.map(str::to_string);
+    opts.tls_cipher_suites = tls_cipher_suites.to_string();
+    let config = smtp4dev_core::tls::build_server_config(&opts, loaded.certs, loaded.key, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
     Ok(Arc::new(config))
 }
 
@@ -466,6 +527,9 @@ fn bind_web_socket(ip: IpAddr, dual: bool, port: u16) -> Result<TcpListener> {
     if ip.is_ipv6() {
         socket.set_only_v6(!dual)?;
     }
+    // On Windows SO_REUSEADDR allows another process to bind the same port;
+    // only enable quick-restart reuse on Unix.
+    #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     socket.bind(&SocketAddr::new(ip, port).into())?;
     socket.listen(512)?;
@@ -520,7 +584,7 @@ pub async fn bind_web_specs(spec: &WebListenerSpec) -> Result<Vec<(WebListener, 
     };
     let tls = if is_https {
         let cert = spec.cert.as_ref().ok_or_else(|| anyhow!("Unable to configure HTTPS endpoint for '{url}'. No server certificate was specified."))?;
-        Some(TlsAcceptor::from(build_web_tls(cert)?))
+        Some(TlsAcceptor::from(build_web_tls(cert, spec.ssl_protocols.as_deref(), &spec.tls_cipher_suites)?))
     } else {
         None
     };
@@ -541,7 +605,7 @@ pub async fn bind_web_specs(spec: &WebListenerSpec) -> Result<Vec<(WebListener, 
                         actual_port = addr.port();
                         let url_out = format!("{scheme}://0.0.0.0:{actual_port}");
                         let web_listener = match tls.as_ref() {
-                            Some(acceptor) => WebListener::Tls(TlsWebListener { inner: listener, acceptor: acceptor.clone() }),
+                            Some(acceptor) => WebListener::Tls(TlsWebListener::spawn(listener, acceptor.clone())),
                             None => WebListener::Plain(listener),
                         };
                         bound.push((web_listener, url_out));
@@ -564,7 +628,7 @@ pub async fn bind_web_specs(spec: &WebListenerSpec) -> Result<Vec<(WebListener, 
         }
         let url_out = format!("{scheme}://{display_host}:{actual_port}");
         let web_listener = match tls.as_ref() {
-            Some(acceptor) => WebListener::Tls(TlsWebListener { inner: listener, acceptor: acceptor.clone() }),
+            Some(acceptor) => WebListener::Tls(TlsWebListener::spawn(listener, acceptor.clone())),
             None => WebListener::Plain(listener),
         };
         bound.push((web_listener, url_out));
@@ -577,7 +641,7 @@ pub async fn bind_web_specs(spec: &WebListenerSpec) -> Result<Vec<(WebListener, 
 }
 
 pub async fn bind_web_url(url: &str) -> Result<(TcpListener, SocketAddr, String)> {
-    let bound = bind_web_specs(&WebListenerSpec { url: url.to_string(), cert: None }).await?;
+    let bound = bind_web_specs(&WebListenerSpec { url: url.to_string(), cert: None, ssl_protocols: None, tls_cipher_suites: String::new() }).await?;
     for (listener, url_out) in bound {
         if let WebListener::Plain(l) = listener {
             let addr = l.local_addr()?;

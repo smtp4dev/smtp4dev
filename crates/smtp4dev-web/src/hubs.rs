@@ -1,23 +1,58 @@
 //! SignalR-compatible WebSocket notifications hub at /hubs/notifications.
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{Extension, Query, State};
+use axum::http::{header, HeaderValue};
 use axum::response::Response;
+use crate::api::AuthUser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use smtp4dev_core::runtime::AppState;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const RS: char = '\u{1e}';
 
-pub async fn negotiate(State(_state): State<Arc<AppState>>, Query(_q): Query<HashMap<String, String>>) -> Response {
+struct HubTicket {
+    user: Option<String>,
+    expires: Instant,
+}
+
+static HUB_TICKETS: OnceLock<parking_lot::Mutex<HashMap<String, HubTicket>>> = OnceLock::new();
+
+fn ticket_store() -> &'static parking_lot::Mutex<HashMap<String, HubTicket>> {
+    HUB_TICKETS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn issue_ticket(user: Option<String>) -> String {
+    let mut tickets = ticket_store().lock();
+    let now = Instant::now();
+    tickets.retain(|_, ticket| ticket.expires > now);
+    let token = Uuid::new_v4().simple().to_string();
+    tickets.insert(token.clone(), HubTicket { user, expires: now + Duration::from_secs(120) });
+    token
+}
+
+/// Validates and consumes a short-lived negotiate connection token. This lets
+/// browsers authenticate the WebSocket upgrade when they cannot attach an
+/// Authorization header (and avoids placing credentials in the URL).
+pub fn consume_ticket(token: &str) -> Option<Option<String>> {
+    let mut tickets = ticket_store().lock();
+    let now = Instant::now();
+    match tickets.remove(token) {
+        Some(ticket) if ticket.expires > now => Some(ticket.user),
+        _ => None,
+    }
+}
+
+pub async fn negotiate(State(_state): State<Arc<AppState>>, Extension(auth): Extension<AuthUser>, Query(_q): Query<HashMap<String, String>>) -> Response {
     let id = Uuid::new_v4().simple().to_string();
+    let ticket = issue_ticket(auth.0);
     let body = json!({
         "negotiateVersion": 1,
         "connectionId": id,
-        "connectionToken": id,
+        "connectionToken": ticket,
         "availableTransports": [
             {"transport": "WebSockets", "transferFormats": ["Text", "Binary"]}
         ]
@@ -28,7 +63,16 @@ pub async fn negotiate(State(_state): State<Arc<AppState>>, Query(_q): Query<Has
 }
 
 pub async fn websocket(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| hub_socket(socket, state))
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| hub_socket(socket, state))
+}
+
+async fn send_with_timeout(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    message: Message,
+) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), sender.send(message)).await.is_ok_and(|result| result.is_ok())
 }
 
 async fn hub_socket(socket: WebSocket, state: Arc<AppState>) {
@@ -47,31 +91,42 @@ async fn hub_socket(socket: WebSocket, state: Arc<AppState>) {
                 let _ = sender.close().await;
                 return;
             }
-            if sender.send(Message::Text(format!("{{}}{RS}").into())).await.is_err() { return; }
+            if !send_with_timeout(&mut sender, Message::Text(format!("{{}}{RS}").into())).await { return; }
             // Process any additional frames bundled in the handshake text.
             if let Some(rest) = text.split_once(RS).map(|(_, r)| r) {
                 for frame in rest.split(RS) {
                     if let Some(reply) = handle_client_frame(frame) {
-                        if sender.send(Message::Text(reply.into())).await.is_err() { return; }
+                        if !send_with_timeout(&mut sender, Message::Text(reply.into())).await { return; }
                     }
                 }
             }
         }
         _ => return,
     }
+    let mut last_client_message = Instant::now();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.tick().await;
     loop {
         tokio::select! {
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_client_message = Instant::now();
                         for frame in text.split(RS) {
                             if let Some(reply) = handle_client_frame(frame) {
-                                if sender.send(Message::Text(reply.into())).await.is_err() { return; }
+                                if !send_with_timeout(&mut sender, Message::Text(reply.into())).await { return; }
                             }
                         }
                     }
+                    Some(Ok(Message::Binary(_))) => {
+                        last_client_message = Instant::now();
+                    }
                     Some(Ok(Message::Ping(data))) => {
-                        if sender.send(Message::Pong(data)).await.is_err() { return; }
+                        last_client_message = Instant::now();
+                        if !send_with_timeout(&mut sender, Message::Pong(data)).await { return; }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_client_message = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
@@ -82,14 +137,21 @@ async fn hub_socket(socket: WebSocket, state: Arc<AppState>) {
                     Ok(ev) => {
                         let msg = json!({"type": 1, "target": ev.event, "arguments": ev.args});
                         let frame = format!("{}{}", serde_json::to_string(&msg).unwrap_or_default(), RS);
-                        if sender.send(Message::Text(frame.into())).await.is_err() { break; }
+                        if !send_with_timeout(&mut sender, Message::Text(frame.into())).await { break; }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    // Closing on lag makes the client reconnect and resync
+                    // instead of silently running with stale UI state.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
+            _ = keepalive.tick() => {
+                if last_client_message.elapsed() > Duration::from_secs(60) { break; }
+                if !send_with_timeout(&mut sender, Message::Text(format!("{{\"type\":6}}{RS}").into())).await { break; }
+            }
         }
     }
+    let _ = send_with_timeout(&mut sender, Message::Close(None)).await;
 }
 
 fn handle_client_frame(frame: &str) -> Option<String> {
@@ -102,14 +164,4 @@ fn handle_client_frame(frame: &str) -> Option<String> {
         7 => None, // close
         _ => None,
     }
-}
-
-pub fn unauthorized() -> Response {
-    let mut resp = Response::new(axum::body::Body::empty());
-    *resp.status_mut() = StatusCode::UNAUTHORIZED;
-    resp.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"smtp4dev\", charset=\"UTF-8\""),
-    );
-    resp
 }

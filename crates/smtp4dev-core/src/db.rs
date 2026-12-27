@@ -4,10 +4,16 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const PRODUCT_VERSION: &str = "10.0.16";
+/// Upper bound for page sizes accepted from API callers (prevents unbounded
+/// result allocation and integer overflow in offset arithmetic).
+pub const MAX_PAGE_SIZE: i32 = 1000;
+const READ_POOL_SIZE: usize = 4;
 
 pub const MIGRATIONS: &[&str] = &[
     "20181020095712_InitialCreate",
@@ -228,8 +234,40 @@ pub struct MessageQuery {
 }
 
 pub struct Database {
+    /// Serialized writer connection.
     conn: Mutex<Connection>,
+    /// Optional pool of read-only connections (WAL file databases). Read-only
+    /// queries can proceed concurrently without waiting on the writer lock.
+    readers: Option<Mutex<Vec<Connection>>>,
     pub path: Option<PathBuf>,
+}
+
+enum ConnGuard<'a> {
+    Write(parking_lot::MutexGuard<'a, Connection>),
+    Read {
+        pool: &'a Mutex<Vec<Connection>>,
+        conn: Option<Connection>,
+    },
+}
+
+impl Deref for ConnGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            ConnGuard::Write(conn) => conn,
+            ConnGuard::Read { conn, .. } => conn.as_ref().expect("read connection present"),
+        }
+    }
+}
+
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        if let ConnGuard::Read { pool, conn } = self {
+            if let Some(conn) = conn.take() {
+                pool.lock().push(conn);
+            }
+        }
+    }
 }
 
 impl Database {
@@ -240,8 +278,15 @@ impl Database {
     pub fn open_with_log(path: Option<&Path>, recreate: bool, log: Option<&crate::serverlog::ServerLog>) -> Result<Self> {
         let conn = match path {
             Some(p) => {
-                if recreate && p.exists() {
-                    std::fs::remove_file(p).ok();
+                if recreate {
+                    // Remove WAL/SHM sidecars too; otherwise SQLite could
+                    // replay an old write-ahead log into the "fresh" database.
+                    let _ = std::fs::remove_file(p);
+                    for suffix in ["-wal", "-shm"] {
+                        let mut side = p.as_os_str().to_os_string();
+                        side.push(suffix);
+                        let _ = std::fs::remove_file(PathBuf::from(side));
+                    }
                 }
                 let conn = Connection::open(p).with_context(|| format!("Opening SQLite database {}", p.display()))?;
                 conn
@@ -253,9 +298,45 @@ impl Database {
             conn.pragma_update(None, "journal_mode", "WAL").ok();
             conn.busy_timeout(std::time::Duration::from_secs(10))?;
         }
-        let db = Self { conn: Mutex::new(conn), path: path.map(Path::to_path_buf) };
+        let readers = if let Some(p) = path {
+            let mut pool = Vec::with_capacity(READ_POOL_SIZE);
+            for _ in 0..READ_POOL_SIZE {
+                let reader = Connection::open(p)
+                    .with_context(|| format!("Opening SQLite read connection {}", p.display()))?;
+                reader.pragma_update(None, "foreign_keys", "ON")?;
+                reader.busy_timeout(std::time::Duration::from_secs(10))?;
+                pool.push(reader);
+            }
+            Some(Mutex::new(pool))
+        } else {
+            None
+        };
+        let db = Self { conn: Mutex::new(conn), readers, path: path.map(Path::to_path_buf) };
         db.initialize(log)?;
         Ok(db)
+    }
+
+    fn read_conn(&self) -> ConnGuard<'_> {
+        if let Some(pool) = &self.readers {
+            let conn = pool.lock().pop();
+            if let Some(conn) = conn {
+                return ConnGuard::Read { pool, conn: Some(conn) };
+            }
+        }
+        ConnGuard::Write(self.conn.lock())
+    }
+
+    /// Runs a synchronous DB closure on Tokio's blocking pool. Use this from
+    /// async handlers instead of calling blocking rusqlite APIs inline.
+    pub async fn run<F, R>(self: &Arc<Self>, f: F) -> Result<R>
+    where
+        F: FnOnce(&Database) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || f(&db))
+            .await
+            .map_err(|e| anyhow!("Database worker task failed: {e}"))?
     }
 
     fn initialize(&self, log: Option<&crate::serverlog::ServerLog>) -> Result<()> {
@@ -302,17 +383,17 @@ impl Database {
             }
         }
 
-        conn.execute_batch(SCHEMA_SQL).context("Creating/upgrading SMTP4DEV schema")?;
-        Self::ensure_columns(&conn)?;
-        // The unique folder index is the final state after EnforceUniqueMailboxFolderNames.
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS \"IX_MailboxFolders_MailboxId\";\nCREATE UNIQUE INDEX IF NOT EXISTS \"IX_MailboxFolders_MailboxId_Name\" ON \"MailboxFolders\" (\"MailboxId\", \"Name\");",
-        )?;
-
-        // Record every known migration so EF sees an up-to-date database and never re-applies.
+        // Apply schema reconciliation and migration bookkeeping in one
+        // transaction so a crash cannot record migrations without their schema.
         {
-            let existing = applied_set(&conn)?;
             let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA_SQL).context("Creating/upgrading SMTP4DEV schema")?;
+            let existing = applied_set(&tx)?;
+            Self::ensure_columns(&tx)?;
+            // The unique folder index is the final state after EnforceUniqueMailboxFolderNames.
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS \"IX_MailboxFolders_MailboxId\";\nCREATE UNIQUE INDEX IF NOT EXISTS \"IX_MailboxFolders_MailboxId_Name\" ON \"MailboxFolders\" (\"MailboxId\", \"Name\");",
+            )?;
             for m in MIGRATIONS {
                 if !existing.contains(*m) {
                     tx.execute(
@@ -368,6 +449,15 @@ impl Database {
         }
         // Backfill DeliveredTo for legacy messages, as .NET Startup does.
         conn.execute("UPDATE \"Messages\" SET \"DeliveredTo\" = \"To\" WHERE \"DeliveredTo\" IS NULL", [])?;
+        let violations: i64 = conn
+            .prepare("PRAGMA foreign_key_check")?
+            .query_map([], |_| Ok(()))?
+            .count() as i64;
+        if violations > 0 {
+            if let Some(log) = log {
+                log.warn("Unknown", format!("Database foreign_key_check reported {violations} violation(s) after startup migration"));
+            }
+        }
         Ok(())
     }
 
@@ -415,12 +505,18 @@ impl Database {
             ("Sessions", "SessionErrorType INTEGER NULL"),
             ("Sessions", "HasBareLineFeed INTEGER NOT NULL DEFAULT 0"),
         ];
-        for (table, def) in additions {
+        let mut columns_by_table: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+        for table in ["Messages", "Sessions"] {
             let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
             let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(Result::ok).collect();
+            columns_by_table.insert(table, cols);
+        }
+        for (table, def) in additions {
+            let cols = columns_by_table.entry(table).or_default();
             let col_name = def.split_whitespace().next().unwrap();
             if !cols.iter().any(|c| c.eq_ignore_ascii_case(col_name)) {
                 conn.execute_batch(&format!("ALTER TABLE \"{table}\" ADD COLUMN {def};"))?;
+                cols.push(col_name.to_string());
             }
         }
         Ok(())
@@ -475,7 +571,7 @@ impl Database {
     }
 
     pub fn mailbox(&self, name: &str) -> Result<Option<MailboxRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let row: Option<(String, Option<String>)> = conn
             .query_row("SELECT \"Id\", \"Name\" FROM \"Mailboxes\" WHERE \"Name\" = ?1 COLLATE NOCASE LIMIT 1", params![name], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
@@ -492,14 +588,26 @@ impl Database {
     }
 
     pub fn mailboxes(&self) -> Result<Vec<MailboxRecord>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT \"Name\" FROM \"Mailboxes\" ORDER BY rowid")?;
-        let names: Vec<String> = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?.filter_map(|r| r.ok().flatten()).collect();
-        drop(stmt);
-        drop(conn);
-        let mut out = Vec::new();
-        for n in names {
-            if let Some(m) = self.mailbox(&n)? { out.push(m); }
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare("SELECT \"Id\", \"Name\" FROM \"Mailboxes\" ORDER BY rowid")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut folders_stmt = conn.prepare("SELECT \"Id\", \"Name\", \"MailboxId\" FROM \"MailboxFolders\"")?;
+        let folder_rows: Vec<(String, Option<String>, String)> = folders_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut by_mailbox: std::collections::HashMap<String, Vec<MailboxFolderRecord>> = std::collections::HashMap::new();
+        for (fid, fname, mid) in folder_rows {
+            let mailbox_id = db_to_guid(&mid)?;
+            by_mailbox.entry(mid).or_default().push(MailboxFolderRecord { id: db_to_guid(&fid)?, name: fname, mailbox_id });
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for (id_s, name) in rows {
+            let id = db_to_guid(&id_s)?;
+            let mut folders = by_mailbox.remove(&id_s).unwrap_or_default();
+            folders.sort_by(|a, b| a.name.cmp(&b.name));
+            out.push(MailboxRecord { id, name, folders });
         }
         Ok(out)
     }
@@ -507,9 +615,10 @@ impl Database {
     /// Deletes database mailboxes that are no longer present in configuration,
     /// matching the reference server's `DoCleanup` mailbox cleanup.
     pub fn delete_mailboxes_not_named(&self, keep_names: &[String]) -> Result<Vec<String>> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         let rows: Vec<(String, Option<String>)> = {
-            let mut stmt = conn.prepare("SELECT \"Id\", \"Name\" FROM \"Mailboxes\"")?;
+            let mut stmt = tx.prepare("SELECT \"Id\", \"Name\" FROM \"Mailboxes\"")?;
             let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
             let mut out = Vec::new();
             for r in mapped { out.push(r?); }
@@ -519,10 +628,11 @@ impl Database {
         for (id, name) in rows {
             let name_value = name.unwrap_or_default();
             if !keep_names.iter().any(|keep| keep.eq_ignore_ascii_case(&name_value)) {
-                conn.execute("DELETE FROM \"Mailboxes\" WHERE \"Id\" = ?1", params![id])?;
+                tx.execute("DELETE FROM \"Mailboxes\" WHERE \"Id\" = ?1", params![id])?;
                 deleted.push(name_value);
             }
         }
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -541,7 +651,7 @@ impl Database {
     }
 
     pub fn next_imap_uid_preview(&self) -> Result<i64> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let last: i64 = conn.query_row("SELECT \"LastUid\" FROM \"ImapState\" LIMIT 1", [], |r| r.get(0)).optional()?.unwrap_or(1);
         Ok(last.max(1) + 1)
     }
@@ -590,16 +700,11 @@ impl Database {
             ],
         )?;
         if keep > 0 {
-            let ids: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT \"Id\" FROM \"Messages\" WHERE \"MailboxId\" = ?1 ORDER BY \"ReceivedDate\" DESC, \"ImapUid\" DESC LIMIT -1 OFFSET ?2",
-                )?;
-                let rows = stmt.query_map(params![guid_to_db(msg.mailbox_id), keep], |r| r.get::<_, String>(0))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for old in ids {
-                tx.execute("DELETE FROM \"Messages\" WHERE \"Id\" = ?1", params![old])?;
-            }
+            let mailbox_id = guid_to_db(msg.mailbox_id);
+            let _ = tx.execute(
+                "DELETE FROM \"Messages\" WHERE \"MailboxId\" = ?1 AND \"Id\" IN (SELECT \"Id\" FROM \"Messages\" WHERE \"MailboxId\" = ?1 ORDER BY \"ReceivedDate\" DESC, \"ImapUid\" DESC LIMIT -1 OFFSET ?2)",
+                params![mailbox_id, keep],
+            )?;
         }
         tx.commit()?;
         drop(conn);
@@ -607,14 +712,14 @@ impl Database {
     }
 
     pub fn message_by_id(&self, id: Uuid) -> Result<Option<MessageDb>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!("{} WHERE m.\"Id\" = ?1 LIMIT 1", MESSAGE_SELECT);
         let row = conn.query_row(&sql, params![guid_to_db(id)], map_message_row).optional()?;
         row.transpose()
     }
 
     pub fn query_messages(&self, q: &MessageQuery) -> Result<(Vec<MessageDb>, i32)> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sort_col = match q.sort_column.to_ascii_lowercase().as_str() {
             "receiveddate" => "m.\"ReceivedDate\"",
             "subject" => "m.\"Subject\"",
@@ -638,13 +743,13 @@ impl Database {
         let filter_sql = format!("WHERE mb.\"Name\" = ?1 AND mf.\"Name\" = ?2{search_sql}");
         let from_sql = "FROM \"Messages\" m JOIN \"Mailboxes\" mb ON mb.\"Id\" = m.\"MailboxId\" JOIN \"MailboxFolders\" mf ON mf.\"Id\" = m.\"MailboxFolderId\"";
         let count: i32 = if has_search {
-            conn.query_row(&format!("SELECT COUNT(*) {from_sql} {filter_sql}"), params![q.mailbox_name, q.folder_name, search_term], |r| r.get(0)).unwrap_or(0)
+            conn.query_row(&format!("SELECT COUNT(*) {from_sql} {filter_sql}"), params![q.mailbox_name, q.folder_name, search_term], |r| r.get(0))?
         } else {
-            conn.query_row(&format!("SELECT COUNT(*) {from_sql} {filter_sql}"), params![q.mailbox_name, q.folder_name], |r| r.get(0)).unwrap_or(0)
+            conn.query_row(&format!("SELECT COUNT(*) {from_sql} {filter_sql}"), params![q.mailbox_name, q.folder_name], |r| r.get(0))?
         };
         let page = q.page.max(1);
-        let size = q.page_size.max(1);
-        let offset = (page - 1) * size;
+        let size = q.page_size.clamp(1, MAX_PAGE_SIZE);
+        let offset = (i64::from(page) - 1).saturating_mul(i64::from(size));
         let summary_select = message_summary_select();
         let messages: Vec<MessageDb> = if has_search {
             let sql = format!(
@@ -671,8 +776,8 @@ impl Database {
     }
 
     pub fn new_messages(&self, mailbox: &str, last_seen: Option<Uuid>, page_size: i32) -> Result<Vec<MessageDb>> {
-        let conn = self.conn.lock();
-        let limit = page_size.max(0) as i64;
+        let conn = self.read_conn();
+        let limit = page_size.clamp(0, MAX_PAGE_SIZE) as i64;
         if limit == 0 { return Ok(Vec::new()); }
         let summary_select = message_summary_select();
         let inbox_clause = "mb.\"Name\" = ?1 AND m.\"MailboxFolderId\" = (SELECT f.\"Id\" FROM \"MailboxFolders\" f JOIN \"Mailboxes\" x ON x.\"Id\"=f.\"MailboxId\" WHERE x.\"Name\"=?1 AND f.\"Name\"='INBOX')";
@@ -850,14 +955,10 @@ impl Database {
             ],
         )?;
         if keep > 0 {
-            let ids: Vec<String> = {
-                let mut stmt = tx.prepare("SELECT \"Id\" FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL ORDER BY \"EndDate\" DESC LIMIT -1 OFFSET ?1")?;
-                let rows = stmt.query_map(params![keep], |r| r.get::<_, String>(0))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for old in ids {
-                tx.execute("DELETE FROM \"Sessions\" WHERE \"Id\" = ?1", params![old])?;
-            }
+            let _ = tx.execute(
+                "DELETE FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL AND \"Id\" IN (SELECT \"Id\" FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL ORDER BY \"EndDate\" DESC LIMIT -1 OFFSET ?1)",
+                params![keep],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -865,15 +966,13 @@ impl Database {
 
     pub fn trim_sessions(&self, keep: i32) -> Result<()> {
         if keep <= 0 { return Ok(()); }
-        let conn = self.conn.lock();
-        let old: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT \"Id\" FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL ORDER BY \"EndDate\" DESC LIMIT -1 OFFSET ?1")?;
-            let rows = stmt.query_map(params![keep], |r| r.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for id in old {
-            conn.execute("DELETE FROM \"Sessions\" WHERE \"Id\" = ?1", params![id])?;
-        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL AND \"Id\" IN (SELECT \"Id\" FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL ORDER BY \"EndDate\" DESC LIMIT -1 OFFSET ?1)",
+            params![keep],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -909,10 +1008,11 @@ impl Database {
         sort_column: Option<&str>,
         sort_descending: bool,
     ) -> Result<(Vec<SessionDb>, i32)> {
-        let conn = self.conn.lock();
-        let count: i32 = conn.query_row("SELECT COUNT(*) FROM \"Sessions\"", [], |r| r.get(0)).unwrap_or(0);
+        let conn = self.read_conn();
+        let count: i32 = conn.query_row("SELECT COUNT(*) FROM \"Sessions\"", [], |r| r.get(0))?;
         let page = page.max(1);
-        let size = page_size.max(1);
+        let size = page_size.clamp(1, MAX_PAGE_SIZE);
+        let offset = (i64::from(page) - 1).saturating_mul(i64::from(size));
         let order = match sort_column {
             Some("client") => "LOWER(COALESCE(NULLIF(\"ClientAddress\",''), NULLIF(\"ClientName\",''), 'Unknown'))",
             Some("messages") => "\"NumberOfMessages\"",
@@ -934,14 +1034,14 @@ impl Database {
             "SELECT \"Id\",\"Log\",\"NumberOfMessages\",\"ClientAddress\",\"ClientName\",\"EndDate\",\"StartDate\",\"SessionError\",\"SessionErrorType\",\"HasBareLineFeed\" FROM \"Sessions\" ORDER BY {order_clause}, \"Id\" ASC LIMIT ?1 OFFSET ?2"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![size, (page - 1) * size], map_session_row)?;
+        let rows = stmt.query_map(params![size, offset], map_session_row)?;
         let mut out = Vec::new();
         for r in rows { out.push(r??); }
         Ok((out, count))
     }
 
     pub fn session(&self, id: Uuid) -> Result<Option<SessionDb>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let r = conn.query_row("SELECT \"Id\",\"Log\",\"NumberOfMessages\",\"ClientAddress\",\"ClientName\",\"EndDate\",\"StartDate\",\"SessionError\",\"SessionErrorType\",\"HasBareLineFeed\" FROM \"Sessions\" WHERE \"Id\"=?1", params![guid_to_db(id)], map_session_row).optional()?;
         Ok(r.transpose()?)
     }
@@ -960,7 +1060,7 @@ impl Database {
 
     /// Latest messages across all mailboxes (used by the TUI Messages tab).
     pub fn tui_messages(&self, limit: i64) -> Result<Vec<MessageDb>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!("{} ORDER BY m.\"ReceivedDate\" DESC, m.\"ImapUid\" DESC LIMIT ?1", MESSAGE_SELECT);
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit], map_message_row)?;
@@ -971,7 +1071,7 @@ impl Database {
 
     /// Latest ended sessions (used by the TUI Sessions tab).
     pub fn tui_sessions(&self, limit: i64) -> Result<Vec<SessionDb>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT \"Id\",\"Log\",\"NumberOfMessages\",\"ClientAddress\",\"ClientName\",\"EndDate\",\"StartDate\",\"SessionError\",\"SessionErrorType\",\"HasBareLineFeed\" FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL ORDER BY \"StartDate\" DESC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit], map_session_row)?;
         let mut out = Vec::new();
@@ -980,7 +1080,7 @@ impl Database {
     }
 
     pub fn message_count_for_session(&self, session_id: Uuid) -> Result<i64> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM \"Messages\" WHERE \"SessionId\" = ?1",
             params![guid_to_db(session_id)],
@@ -990,7 +1090,7 @@ impl Database {
     }
 
     pub fn first_mailbox_name(&self) -> Result<String> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let name: Option<String> = conn.query_row("SELECT \"Name\" FROM \"Mailboxes\" LIMIT 1", [], |r| r.get(0)).optional()?;
         Ok(name.unwrap_or_else(|| "Default".to_string()))
     }
@@ -1000,7 +1100,7 @@ impl Database {
     // ---------- IMAP mailbox folder operations ----------
 
     pub fn folders(&self, mailbox_name: &str) -> Result<Vec<MailboxFolderRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mb_id: Option<String> = conn.query_row("SELECT \"Id\" FROM \"Mailboxes\" WHERE \"Name\" = ?1 COLLATE NOCASE LIMIT 1", params![mailbox_name], |r| r.get(0)).optional()?;
         let Some(mb_id) = mb_id else { return Ok(Vec::new()) };
         let mb_uuid = db_to_guid(&mb_id)?;
@@ -1019,7 +1119,7 @@ impl Database {
     }
 
     pub fn unread_counts(&self, mailbox_name: Option<&str>) -> Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, i32>>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = "SELECT mb.\"Name\", COALESCE(mf.\"Name\", 'INBOX'), COUNT(*) \
                    FROM \"Messages\" m \
                    JOIN \"Mailboxes\" mb ON mb.\"Id\" = m.\"MailboxId\" \
@@ -1079,48 +1179,48 @@ impl Database {
     }
 
     pub fn trim_all(&self, keep_messages: i32, keep_sessions: i32) -> Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         if keep_messages > 0 {
             let mailboxes: Vec<String> = {
-                let mut stmt = conn.prepare("SELECT \"Id\" FROM \"Mailboxes\"")?;
+                let mut stmt = tx.prepare("SELECT \"Id\" FROM \"Mailboxes\"")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             for mb in mailboxes {
-                let old: Vec<String> = {
-                    let mut stmt = conn.prepare("SELECT \"Id\" FROM \"Messages\" WHERE \"MailboxId\" = ?1 ORDER BY \"ReceivedDate\" DESC, \"ImapUid\" DESC LIMIT -1 OFFSET ?2")?;
-                    let rows = stmt.query_map(params![mb, keep_messages], |r| r.get::<_, String>(0))?;
-                    rows.collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for id in old { conn.execute("DELETE FROM \"Messages\" WHERE \"Id\" = ?1", params![id])?; }
+                let _ = tx.execute(
+                    "DELETE FROM \"Messages\" WHERE \"MailboxId\" = ?1 AND \"Id\" IN (SELECT \"Id\" FROM \"Messages\" WHERE \"MailboxId\" = ?1 ORDER BY \"ReceivedDate\" DESC, \"ImapUid\" DESC LIMIT -1 OFFSET ?2)",
+                    params![mb, keep_messages],
+                )?;
             }
         }
         if keep_sessions > 0 {
-            let old: Vec<String> = {
-                let mut stmt = conn.prepare("SELECT \"Id\" FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL ORDER BY \"EndDate\" DESC LIMIT -1 OFFSET ?1")?;
-                let rows = stmt.query_map(params![keep_sessions], |r| r.get::<_, String>(0))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for id in old { conn.execute("DELETE FROM \"Sessions\" WHERE \"Id\" = ?1", params![id])?; }
+            let _ = tx.execute(
+                "DELETE FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL AND \"Id\" IN (SELECT \"Id\" FROM \"Sessions\" WHERE \"EndDate\" IS NOT NULL ORDER BY \"EndDate\" DESC LIMIT -1 OFFSET ?1)",
+                params![keep_sessions],
+            )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn cleanup_orphan_messages(&self) -> Result<()> {
-        let conn = self.conn.lock();
-        let default_id: Option<String> = conn.query_row("SELECT \"Id\" FROM \"Mailboxes\" WHERE \"Name\" = 'Default' COLLATE NOCASE LIMIT 1", [], |r| r.get(0)).optional()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let default_id: Option<String> = tx.query_row("SELECT \"Id\" FROM \"Mailboxes\" WHERE \"Name\" = 'Default' COLLATE NOCASE LIMIT 1", [], |r| r.get(0)).optional()?;
         if let Some(mid) = default_id {
-            conn.execute("UPDATE \"Messages\" SET \"MailboxId\" = ?1 WHERE \"MailboxId\" IS NULL", params![mid])?;
-            let inbox: Option<String> = conn.query_row("SELECT \"Id\" FROM \"MailboxFolders\" WHERE \"MailboxId\" = ?1 AND \"Name\" = 'INBOX'", params![mid], |r| r.get(0)).optional()?;
+            tx.execute("UPDATE \"Messages\" SET \"MailboxId\" = ?1 WHERE \"MailboxId\" IS NULL", params![mid])?;
+            let inbox: Option<String> = tx.query_row("SELECT \"Id\" FROM \"MailboxFolders\" WHERE \"MailboxId\" = ?1 AND \"Name\" = 'INBOX'", params![mid], |r| r.get(0)).optional()?;
             if let Some(fid) = inbox {
-                conn.execute("UPDATE \"Messages\" SET \"MailboxFolderId\" = ?1 WHERE \"MailboxFolderId\" IS NULL AND \"MailboxId\" = ?2", params![fid, mid])?;
+                tx.execute("UPDATE \"Messages\" SET \"MailboxFolderId\" = ?1 WHERE \"MailboxFolderId\" IS NULL AND \"MailboxId\" = ?2", params![fid, mid])?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn mailbox_id_by_name(&self, name: &str) -> Result<Option<Uuid>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let id: Option<String> = conn.query_row("SELECT \"Id\" FROM \"Mailboxes\" WHERE \"Name\" = ?1 COLLATE NOCASE LIMIT 1", params![name], |r| r.get(0)).optional()?;
         id.map(|s| db_to_guid(&s)).transpose()
     }
@@ -1128,7 +1228,7 @@ impl Database {
     pub fn update_message_spam_and_analysis(&self, id: Uuid, spam: &SpamUpdate) -> Result<()> { self.set_spam(id, spam) }
 
     pub fn analysis_backfill_ids(&self) -> Result<Vec<Uuid>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare("SELECT \"Id\" FROM \"Messages\" WHERE \"AnalysisStatus\" IS NULL OR TRIM(\"AnalysisStatus\") = '' OR \"AnalysisStatus\" = 'pending'")?;
         let mut out = Vec::new();
         for r in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -1138,7 +1238,7 @@ impl Database {
     }
 
     pub fn messages_in_mailbox_with_status(&self, mailbox: &str, folder: &str) -> Result<Vec<MessageDb>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         // IMAP/POP3 sequence order is ascending UID (oldest message is sequence 1), matching the reference.
         let mut stmt = conn.prepare(&format!("{} WHERE mb.\"Name\" = ?1 AND mf.\"Name\" = ?2 ORDER BY m.\"ImapUid\" ASC, m.\"ReceivedDate\" ASC", MESSAGE_SELECT))?;
         let rows = stmt.query_map(params![mailbox, folder], map_message_row)?;
@@ -1148,7 +1248,7 @@ impl Database {
     }
 
     pub fn message_data_all(&self) -> Result<Vec<MessageDb>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!("{} ORDER BY m.\"ReceivedDate\" ASC", MESSAGE_SELECT))?;
         let rows = stmt.query_map([], map_message_row)?;
         let mut out = Vec::new();
@@ -1157,23 +1257,27 @@ impl Database {
     }
 
     pub fn messages_in_folder(&self, mailbox_name: &str, folder_mailbox_ids: &[Uuid], exclude_folder: Option<&str>) -> Result<Vec<MessageDb>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(&format!("{} WHERE mb.\"Name\" = ?1 ORDER BY m.\"ImapUid\" ASC", MESSAGE_SELECT))?;
-        let rows = stmt.query_map(params![mailbox_name], map_message_row)?;
-        let mut out = Vec::new();
-        for r in rows {
-            let m = r??;
-            let folder_name = m.mailbox_folder_name.clone().unwrap_or_default();
-            let folder_name = folder_name.as_str();
-            if folder_name.eq_ignore_ascii_case("INBOX") || folder_name.eq_ignore_ascii_case("Sent") {
-                if let Some(ex) = exclude_folder {
-                    if folder_name.eq_ignore_ascii_case(ex) { continue; }
-                }
-                out.push(m);
-            } else if folder_mailbox_ids.contains(&m.mailbox_folder_id.unwrap_or_else(Uuid::nil)) {
-                out.push(m);
-            }
+        let conn = self.read_conn();
+        let mut clauses = vec!["(lower(coalesce(mf.\"Name\",'')) IN ('inbox','sent'))".to_string()];
+        let mut raw_params: Vec<rusqlite::types::Value> = vec![mailbox_name.to_string().into()];
+        for fid in folder_mailbox_ids {
+            raw_params.push(guid_to_db(*fid).into());
+            clauses.push(format!("m.\"MailboxFolderId\" = ?{}", raw_params.len()));
         }
+        let mut sql = format!(
+            "{} WHERE mb.\"Name\" = ?1 AND ({})",
+            MESSAGE_SELECT,
+            clauses.join(" OR ")
+        );
+        if let Some(ex) = exclude_folder {
+            raw_params.push(ex.to_ascii_lowercase().into());
+            sql.push_str(&format!(" AND lower(coalesce(mf.\"Name\",'')) <> ?{}", raw_params.len()));
+        }
+        sql.push_str(" ORDER BY m.\"ImapUid\" ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(raw_params.iter()), map_message_row)?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r??); }
         Ok(out)
     }
 }

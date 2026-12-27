@@ -4,6 +4,37 @@ use crate::config::{RelayOptions, ServerOptions};
 use boa_engine::{js_string, Context, JsValue, NativeFunction, Script, Source};
 use serde_json::{json, Value};
 use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+const SCRIPT_MAX_LOOP_ITERATIONS: u64 = 1_000_000;
+const SCRIPT_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+const SCRIPT_MAX_DELAY_SECONDS: f64 = 30.0;
+const MAX_CONCURRENT_SCRIPT_HOOKS: usize = 8;
+
+fn hook_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_SCRIPT_HOOKS)))
+}
+
+async fn run_hook_task<T, F, FB>(f: F, fallback: FB) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    FB: FnOnce() -> T,
+{
+    let Ok(permit) = hook_semaphore().clone().acquire_owned().await else {
+        return fallback();
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    });
+    match tokio::time::timeout(SCRIPT_HOOK_TIMEOUT, task).await {
+        Ok(Ok(value)) => value,
+        _ => fallback(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthResult { Success, Failure, TemporaryFailure }
@@ -64,6 +95,7 @@ impl ScriptingHost {
             return Err("empty".into());
         }
         let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(SCRIPT_MAX_LOOP_ITERATIONS);
         let _ = ctx.register_global_builtin_callable(
             js_string!("__smtp4dev_random"),
             2,
@@ -79,10 +111,13 @@ impl ScriptingHost {
             1,
             NativeFunction::from_copy_closure(|_, args, _| {
                 let seconds = args.first().and_then(JsValue::as_number).unwrap_or(0.0);
-                if seconds < 0.0 {
-                    std::thread::sleep(Duration::from_secs(365 * 24 * 3600));
+                let bounded = if seconds.is_finite() && seconds >= 0.0 {
+                    seconds.min(SCRIPT_MAX_DELAY_SECONDS)
                 } else {
-                    std::thread::sleep(Duration::from_secs_f64(seconds));
+                    SCRIPT_MAX_DELAY_SECONDS
+                };
+                if bounded > 0.0 {
+                    std::thread::sleep(Duration::from_secs_f64(bounded));
                 }
                 Ok(JsValue::from(true))
             }),
@@ -220,6 +255,57 @@ function throttle(bps) { globalThis.__smtp4dev_throttle = Number(bps); return tr
             Ok(ScriptEffect::Value(v)) if js_truthy(&v) => vec![recipient.to_string()],
             _ => Vec::new(),
         }
+    }
+
+    // Async hook wrappers: evaluation runs on Tokio's blocking pool with a
+    // concurrency cap and timeout so untrusted scripts cannot stall runtime
+    // worker threads. Sync methods remain for unit tests and blocking callers.
+
+    pub async fn validate_credentials_async(&self, credentials: Value, session: Value) -> CredentialAction {
+        if self.credentials_validation_expression.trim().is_empty() { return CredentialAction::NoScript; }
+        let this = self.clone();
+        run_hook_task(
+            move || this.validate_credentials(credentials, session),
+            || CredentialAction::Result(AuthResult::TemporaryFailure),
+        ).await
+    }
+
+    pub async fn validate_recipient_async(&self, recipient: &str, session: Value) -> HookAction {
+        if self.recipient_validation_expression.trim().is_empty() { return HookAction::Accept; }
+        let this = self.clone();
+        let recipient = recipient.to_string();
+        run_hook_task(
+            move || this.validate_recipient(&recipient, session),
+            || HookAction::Response(ScriptSmtpResponse::new(550, "Recipient rejected")),
+        ).await
+    }
+
+    pub async fn validate_command_async(&self, command: Value, session: Value) -> HookAction {
+        if self.command_validation_expression.trim().is_empty() { return HookAction::Accept; }
+        let this = self.clone();
+        run_hook_task(
+            move || this.validate_command(command, session),
+            || HookAction::Response(ScriptSmtpResponse::new(554, "CommandValidationExpression failed")),
+        ).await
+    }
+
+    pub async fn validate_message_async(&self, message: Value, session: Value) -> HookAction {
+        if self.message_validation_expression.trim().is_empty() { return HookAction::Accept; }
+        let this = self.clone();
+        run_hook_task(
+            move || this.validate_message(message, session),
+            || HookAction::Response(ScriptSmtpResponse::new(554, "MessageValidationExpression failed")),
+        ).await
+    }
+
+    pub async fn get_auto_relay_recipients_async(&self, message: Value, recipient: &str, session: Value) -> Vec<String> {
+        if self.automatic_relay_expression.trim().is_empty() { return Vec::new(); }
+        let this = self.clone();
+        let recipient = recipient.to_string();
+        run_hook_task(
+            move || this.get_auto_relay_recipients(message, &recipient, session),
+            Vec::new,
+        ).await
     }
 }
 
@@ -450,6 +536,15 @@ mod scripting_hook_tests {
         assert_eq!(h.validate_command(json!({}), json!({})), HookAction::Disconnect);
         assert_eq!(h.validate_recipient("a@b", json!({})), HookAction::Disconnect);
         assert_eq!(h.validate_credentials(json!({}), json!({})), CredentialAction::Disconnect);
+    }
+
+    #[tokio::test]
+    async fn async_hook_runs_off_worker_and_enforces_loop_limit() {
+        let mut s = ServerOptions::default();
+        s.command_validation_expression = Some("while (true) {}".into());
+        let h = host(s);
+        let action = h.validate_command_async(json!({}), json!({})).await;
+        assert_eq!(action, HookAction::Response(ScriptSmtpResponse::new(554, "CommandValidationExpression failed")));
     }
 }
 
