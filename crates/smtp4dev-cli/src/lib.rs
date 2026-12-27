@@ -12,6 +12,7 @@ use rustls::ServerConfig;
 use serde_json::Value;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -111,14 +112,20 @@ pub fn is_running_under_scm() -> bool {
 
 pub fn print_splash(args: &[String], is_desktop: bool) {
     let to_stderr = deliver_to_stdout(args);
+    let use_colors = if to_stderr { std::io::stderr().is_terminal() } else { std::io::stdout().is_terminal() };
+    let (blue, yellow, bold, white, reset) = if use_colors {
+        ("\x1b[34m", "\x1b[33m", "\x1b[1m", "\x1b[37m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "")
+    };
     let lines = vec![
-        "┌────────────.".to_string(),
-        "|\\          / \\    version ".to_string() + VERSION_INFO,
-        "| \\        /   \\   https://github.com/smtp4dev/smtp4dev".to_string(),
-        "|  smtp4dev    /  Rust runtime version: rustc 1.101.0".to_string(),
-        "|             /".to_string(),
-        "└────────────'".to_string(),
-        String::new(),
+        format!("{blue}┌────────────.{reset}"),
+        format!("{blue}|\\          / \\{reset}    {yellow}version {VERSION_INFO}"),
+        format!("{blue}| \\        /   \\{reset}   {yellow}https://github.com/smtp4dev/smtp4dev"),
+        format!("{blue}|  {bold}{white}smtp4dev{reset}{blue}    /{reset}  {yellow}Rust runtime version: rustc 1.101.0"),
+        format!("{blue}|             /{reset}"),
+        format!("{blue}└────────────'{reset}"),
+        reset.to_string(),
     ];
     if to_stderr { for l in lines { eprintln!("{l}"); } } else { for l in lines { println!("{l}"); } }
     let _ = is_desktop;
@@ -126,6 +133,7 @@ pub fn print_splash(args: &[String], is_desktop: bool) {
 
 pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
     let args = start.args;
+    smtp4dev_core::serverlog::enable_virtual_terminal();
     print_splash(&args, start.is_desktop);
     let boot_log = Arc::new(ServerLog::new(500));
     boot_log.info_detailed(

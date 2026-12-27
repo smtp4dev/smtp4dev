@@ -191,14 +191,52 @@ async fn gpui_index_response(state: &Arc<AppState>) -> Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>smtp4dev</title>
-<link rel="icon" type="image/png" href="{base}/favicon.ico">
+<link rel="icon" type="image/x-icon" href="{base}/favicon.ico">
 <base href="{base_href}">
-<style>html,body{{margin:0;width:100%;height:100%;overflow:hidden}}</style>
+<style>
+html,body{{margin:0;width:100%;height:100%;overflow:hidden}}
+body{{background:#f3f3f3;color:#333;font-family:'Segoe UI',system-ui,-apple-system,sans-serif}}
+#smtp4dev-loading{{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:#f3f3f3}}
+#smtp4dev-loading img{{width:72px;height:72px}}
+#smtp4dev-loading .spinner{{width:22px;height:22px;border:3px solid #d0d0d0;border-top-color:#0f6cbd;border-radius:50%;animation:smtp4dev-spin .8s linear infinite}}
+#smtp4dev-loading .label{{font-size:14px;color:#616161;text-align:center;padding:0 24px}}
+@keyframes smtp4dev-spin{{to{{transform:rotate(360deg)}}}}
+body > p{{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;margin:0;padding:24px;text-align:center;background:#f3f3f3}}
+@media (prefers-color-scheme: dark) {{
+  body{{background:#202020;color:#f3f3f3}}
+  #smtp4dev-loading, body > p{{background:#202020}}
+  #smtp4dev-loading .label{{color:#c8c8c8}}
+  #smtp4dev-loading .spinner{{border-color:#4a4a4a;border-top-color:#62abf5}}
+}}
+</style>
 </head>
 <body>
+<div id="smtp4dev-loading" role="status" aria-live="polite">
+<img src="{base}/favicon.ico" alt="">
+<div class="spinner" aria-hidden="true"></div>
+<div class="label">Loading smtp4dev…</div>
+</div>
 <script type="module">
 import init from "./assets/gpui-web/smtp4dev_gpui_web.js";
-init().catch(error => {{ console.error("Could not start smtp4dev GPUI WebAssembly UI", error); }});
+const loading = document.getElementById("smtp4dev-loading");
+const reveal = () => {{
+  requestAnimationFrame(() => requestAnimationFrame(() => loading?.remove()));
+}};
+const observer = new MutationObserver(() => {{
+  const canvas = document.querySelector("body > canvas");
+  const error = document.querySelector("body > p");
+  if (canvas || error) {{
+    observer.disconnect();
+    if (canvas) reveal(); else loading?.remove();
+  }}
+}});
+observer.observe(document.body, {{ childList: true }});
+init().catch(error => {{
+  console.error("Could not start smtp4dev GPUI WebAssembly UI", error);
+  if (loading) {{
+    loading.innerHTML = '<div class="label">Could not start the smtp4dev user interface. Check the browser console for details.</div>';
+  }}
+}});
 </script>
 </body>
 </html>"#);
@@ -208,8 +246,10 @@ init().catch(error => {{ console.error("Could not start smtp4dev GPUI WebAssembl
 }
 
 async fn favicon() -> Response {
-    let mut resp = Response::new(Body::from(&include_bytes!("../../../assets/logo.png")[..]));
-    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    // Use the square blue-envelope mark from the logo rather than the wide
+    // wordmark, which browsers would squeeze into a square favicon tile.
+    let mut resp = Response::new(Body::from(&include_bytes!("../../../assets/icon.ico")[..]));
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/x-icon"));
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
     resp
 }

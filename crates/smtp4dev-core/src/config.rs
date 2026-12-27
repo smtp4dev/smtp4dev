@@ -9,11 +9,13 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_APPSETTINGS: &str = include_str!("../../../appsettings.json");
-pub const VERSION: &str = "3.21.0";
-/// Upstream informational version of the ported commit.
-pub const INFO_VERSION: &str = "3.21.0+53b660a27c80de2d8d11bd755a566eec1fd5a41e";
+/// Complete build version: release/prerelease version from CI, or a
+/// `<cargo version>-dev+<git hash>` identifier for local builds.
+pub const VERSION: &str = env!("SMTP4DEV_BUILD_VERSION");
+/// Informational version shown in the UI, logs, CLI and `/api/Version`.
+pub const INFO_VERSION: &str = env!("SMTP4DEV_BUILD_VERSION");
 /// Assembly-style version returned by `/api/Version`.
-pub const ASSEMBLY_VERSION: &str = "3.21.0.0";
+pub const ASSEMBLY_VERSION: &str = env!("SMTP4DEV_ASSEMBLY_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TlsMode {

@@ -168,7 +168,7 @@ def main():
         wait_gpui(page)
         time.sleep(0.8)
         # Select the message row in the GPUI canvas.
-        page.click(450, 204)
+        page.click(450, 245)
 
         def surface_state():
             return page.evaluate(
@@ -231,9 +231,7 @@ def main():
         check("Browser preview iframe is positioned over the GPUI preview pane", wrap.get("w", 0) > 100 and frame.get("w", 0) > 100 and abs(frame.get("x", 0) - wrap.get("x", 0)) <= 1 and abs(frame.get("y", 0) - wrap.get("y", 0)) <= 1, f"wrap={wrap} frame={frame}")
 
         # Switching to the plain-text tab must hide the browser iframe.
-        # The attachment bar (logo.png has a filename without Content-Disposition)
-        # sits above the preview tabs, so the tab row is at y=425.
-        page.click(782, 425)
+        page.click(782, 350)
         time.sleep(0.8)
         hidden_display = page.evaluate("document.querySelector('#smtp4dev-browser-preview')?.style.display")
         check("Browser preview iframe hides on the plain-text tab", hidden_display == "none", repr(hidden_display))
@@ -243,7 +241,7 @@ def main():
         page.call("Page.reload")
         wait_gpui(page)
         time.sleep(0.8)
-        page.click(450, 204)
+        page.click(450, 245)
         wait_for(
             page,
             "(() => { const w=document.querySelector('#smtp4dev-browser-preview'); const f=w&&w.querySelector('iframe'); return !!(f&&f.contentDocument&&f.contentDocument.getElementById('heading')); })()",

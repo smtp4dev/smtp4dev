@@ -11,10 +11,11 @@ use gpui_fluent_ui::*;
 use smtp4dev_cli::{start_app, stop_app, StartArgs};
 
 fn main() {
+    // Keep the console window attached so desktop users see the same
+    // colourised startup and activity logs as the console edition (the tray
+    // menu can still hide/show it for diagnostics).
     #[cfg(windows)]
-    if std::env::var("SMTP4DEV_SHOW_CONSOLE").ok().as_deref() != Some("1") {
-        hide_console();
-    }
+    smtp4dev_core::serverlog::enable_virtual_terminal();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
@@ -40,6 +41,21 @@ fn main() {
     };
 
     let base_url = running.base_url.clone();
+    // GPUI's macOS backend renders through Metal. Headless/VM macOS sessions
+    // without a Metal-capable GPU cannot create a native window, so keep the
+    // server running and open the same Fluent UI in the default browser rather
+    // than leaving an invisible background process with no way to interact.
+    #[cfg(target_os = "macos")]
+    if !metal_device_available() {
+        eprintln!("[ui] Could not open Fluent window: accessing a compatible Metal device");
+        eprintln!("[ui] No Metal-capable GPU is available on this Mac; opening the smtp4dev web interface in your browser.");
+        eprintln!("[ui] Web interface: {base_url}");
+        eprintln!("[ui] Press Ctrl+C to stop smtp4dev.");
+        open_in_browser(&base_url);
+        let _ = rt.block_on(tokio::signal::ctrl_c());
+        let _ = rt.block_on(stop_app(running));
+        return;
+    }
     gpui_fluent_ui::application()
         .with_assets(smtp4dev_desktop::AppAssets)
         .run(move |cx| {
@@ -66,19 +82,61 @@ fn main() {
                 ..TitleBar::window_options()
             };
             let url = base_url.clone();
+            let browser_fallback_url = base_url.clone();
             let opening = gpui_fluent_ui::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| app::DesktopApp::new(url.clone(), window, cx))
             });
             cx.spawn(async move |_| {
                 match opening.await {
                     Ok(_) => eprintln!("[ui] Fluent window opened"),
-                    Err(error) => eprintln!("[ui] Could not open Fluent window: {error:#}"),
+                    Err(error) => {
+                        eprintln!("[ui] Could not open Fluent window: {error:#}");
+                        eprintln!("[ui] Opening the smtp4dev web interface in your browser: {browser_fallback_url}");
+                        open_in_browser(&browser_fallback_url);
+                    }
                 }
             })
             .detach();
         });
 
     let _ = rt.block_on(stop_app(running));
+}
+
+/// GPUI's macOS renderer requires a Metal device. `MTLCreateSystemDefaultDevice`
+/// returns null in VM/headless sessions without GPU acceleration.
+#[cfg(target_os = "macos")]
+fn metal_device_available() -> bool {
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        fn MTLCreateSystemDefaultDevice() -> *mut std::ffi::c_void;
+    }
+    // The probe intentionally keeps the process-lifetime device reference:
+    // releasing an Objective-C object from a raw C pointer would require
+    // extra FFI, and the probe runs only once per process.
+    !unsafe { MTLCreateSystemDefaultDevice() }.is_null()
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(windows)]
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+    };
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let spawned: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "opening a browser is not supported on this platform",
+    ));
+    if let Err(error) = spawned {
+        eprintln!("[ui] Could not launch the default browser: {error}");
+    }
 }
 
 #[cfg(windows)]
@@ -105,14 +163,4 @@ fn show_message(title: &str, message: &str) {
     }
 }
 
-#[cfg(windows)]
-fn hide_console() {
-    use windows_sys::Win32::System::Console::GetConsoleWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    unsafe {
-        let hwnd = GetConsoleWindow();
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
+

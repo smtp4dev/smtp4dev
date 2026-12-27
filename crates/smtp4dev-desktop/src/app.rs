@@ -8,18 +8,22 @@
 mod settings;
 #[path = "views.rs"]
 mod views;
+#[path = "expression.rs"]
+mod expression;
 
 use crate::api::{encode, html_to_text, Api};
 use crate::browser_preview;
 use crate::html_preview;
+use crate::rich_editor;
 use base64::Engine as _;
 use crate::models::*;
 use gpui_fluent_ui::assets::IconName;
-use gpui_fluent_ui::base::{h_flex, v_flex};
+use gpui_fluent_ui::base::{Scrollbar, ScrollbarMode, h_flex, v_flex};
 use gpui_fluent_ui::component::{
-    Badge, BadgeColor, Button, DataGridCell, DataGridColumn, DataGridRowActivation,
-    DataGridSort, DataGridSortDirection, DataGridState, Dialog, DialogHandle, DropdownState, Icon, Input,
-    InputState, ListboxOption, MessageBar, MessageBarIntent, Nav, NavCategory, NavDivider,
+    Badge, BadgeColor, Button, Checkbox, CheckboxState, DataGridCell, DataGridColumn, DataGridRowActivation,
+    DataGridSort, DataGridSortDirection, DataGridState, Dialog, DialogHandle, DropdownState, Editor,
+    EditorState, Icon, Input,
+    InputState, ListboxOption, MessageBar, MessageBarIntent, MessageBarLayout, Nav, NavCategory, NavDivider,
     NavEntry, NavItem, NavSectionHeader, NavSubItem, ProgressBar, ProgressBarColor, SearchBox, Select,
     Sizable as _, Spinner, Switch,
     Tab, TabList, Textarea, TextareaState, TitleBar, Toast, ToastIntent, Toaster, ToasterState,
@@ -58,6 +62,8 @@ pub(crate) enum Msg {
     SettingsSaved(Result<Value, String>),
     ServerRunning(Result<Value, String>),
     ActionDone { ok: bool, title: String, body: String },
+    ComposeResult { seq: u64, ok: bool, error: String },
+    RelayResult { seq: u64, ok: bool, error: String },
     ComposeAttachments(Vec<ComposeAttachment>),
     FirstRunCheck { fresh: bool },
     NewMessages { initial: bool, mailbox: String, result: Result<Vec<MessageSummary>, String> },
@@ -123,6 +129,7 @@ pub struct DesktopApp {
     pub sort_desc: bool,
     pub messages: Paged<MessageSummary>,
     pub messages_loading: bool,
+    pub messages_refresh_pending: bool,
     pub messages_error: Option<String>,
     pub auto_view_new: bool,
     pub last_top_id: Option<String>,
@@ -167,9 +174,14 @@ pub struct DesktopApp {
     pub compose_from: Entity<InputState>,
     pub compose_subject: Entity<InputState>,
     pub compose_body: Entity<TextareaState>,
+    pub compose_deliver_to_all: bool,
+    pub compose_editor_revision: u64,
+    pub compose_initial_html: String,
     pub compose_is_reply: bool,
     pub compose_reply_id: Option<String>,
     pub compose_sending: bool,
+    pub compose_request_seq: u64,
+    pub pending_close_compose: bool,
     pub compose_error: Option<String>,
     pub compose_attachments: Vec<ComposeAttachment>,
     pub pending_compose: Option<ComposePrefill>,
@@ -178,6 +190,8 @@ pub struct DesktopApp {
     pub relay_to: Entity<InputState>,
     pub relay_message_id: Option<String>,
     pub relay_sending: bool,
+    pub relay_request_seq: u64,
+    pub pending_close_relay: bool,
     pub relay_error: Option<String>,
     pub pending_relay_to: Option<String>,
     // Clear-mailbox confirmation dialog
@@ -186,10 +200,11 @@ pub struct DesktopApp {
     // JavaScript expression editor dialog
     pub expr_dialog: DialogHandle,
     pub expr_field: Option<&'static str>,
-    pub expr_input: Entity<TextareaState>,
+    pub expr_editor: Entity<EditorState>,
     pub expr_validation: Option<(bool, String)>,
     pub expr_sections: [bool; 4],
     pub expr_expanded: Option<&'static str>,
+    pub expr_help_scroll: ScrollHandle,
     // Settings
     pub settings: Value,
     pub settings_locked: HashMap<String, String>,
@@ -203,11 +218,16 @@ pub struct DesktopApp {
     pub client_page_size_input: Entity<InputState>,
     pub client_page_size_value: i32,
     pub client_dark_mode: SharedString,
+    pub system_dark: bool,
+    _appearance_subscription: Subscription,
     pub settings_saving: bool,
     pub settings_error: Option<String>,
     pub settings_dirty: bool,
     pub pending_settings: Option<Value>,
     pub settings_scroll: ScrollHandle,
+    pub settings_nav_scroll: ScrollHandle,
+    pub nav_scroll: ScrollHandle,
+    pub messages_compact_scroll: ScrollHandle,
     // Sessions
     pub sessions: Paged<SessionSummary>,
     pub sessions_loading: bool,
@@ -216,15 +236,19 @@ pub struct DesktopApp {
     pub selected_session: Option<String>,
     pub session_detail: Option<SessionDetail>,
     pub session_log: String,
+    pub session_log_scroll: ScrollHandle,
+    pub sessions_compact_scroll: ScrollHandle,
     pub session_loading: bool,
     // Server log
     pub logs: Vec<LogEntry>,
     pub logs_loading: bool,
+    pub logs_refresh_pending: bool,
     pub logs_error: Option<String>,
     pub log_levels: Vec<String>,
     pub log_sources: Vec<String>,
     pub log_level: String,
     pub log_source: String,
+    pub log_auto_scroll: bool,
     pub log_search: Entity<InputState>,
     pub log_search_text: String,
     pub log_level_select: Entity<DropdownState>,
@@ -296,6 +320,9 @@ impl DesktopApp {
             });
             settings_inputs.insert(def.key, entity);
         }
+        let appearance_subscription = cx.observe_window_appearance(window, |this, _window, cx| {
+            this.apply_client_dark_mode(cx);
+        });
         let app = Self {
             api: api.clone(),
             tx: tx.clone(),
@@ -326,6 +353,7 @@ impl DesktopApp {
             sort_desc: true,
             messages: Paged::default(),
             messages_loading: false,
+            messages_refresh_pending: false,
             messages_error: None,
             auto_view_new: false,
             last_top_id: None,
@@ -369,9 +397,14 @@ impl DesktopApp {
             compose_from: cx.new(|cx| InputState::new(window, cx).placeholder("sender@example.com")),
             compose_subject: cx.new(|cx| InputState::new(window, cx).placeholder("Subject")),
             compose_body: cx.new(|cx| TextareaState::new(window, cx).placeholder("Message body (HTML)")),
+            compose_deliver_to_all: false,
+            compose_editor_revision: 0,
+            compose_initial_html: String::new(),
             compose_is_reply: false,
             compose_reply_id: None,
             compose_sending: false,
+            compose_request_seq: 0,
+            pending_close_compose: false,
             compose_error: None,
             compose_attachments: Vec::new(),
             pending_compose: None,
@@ -379,16 +412,32 @@ impl DesktopApp {
             relay_to: cx.new(|cx| InputState::new(window, cx).placeholder("Recipient addresses, comma separated")),
             relay_message_id: None,
             relay_sending: false,
+            relay_request_seq: 0,
+            pending_close_relay: false,
             relay_error: None,
             pending_relay_to: None,
             clear_dialog: DialogHandle::new(false),
             pending_clear_mailbox: None,
             expr_dialog: DialogHandle::new(false),
             expr_field: None,
-            expr_input: cx.new(|cx| TextareaState::new(window, cx).placeholder("Enter JavaScript expression...")),
+            expr_editor: cx.new(|cx| {
+                let mut state = EditorState::new(window, cx)
+                    .placeholder("Enter JavaScript expression...")
+                    .language("javascript")
+                    .default_value("");
+                state.set_highlighter_factory(
+                    std::rc::Rc::new(|_| {
+                        Some(Box::new(expression::JavaScriptHighlighter::new())
+                            as Box<dyn gpui_fluent_ui::base::input::InputHighlighter>)
+                    }),
+                    cx,
+                );
+                state
+            }),
             expr_validation: None,
             expr_sections: [false; 4],
             expr_expanded: None,
+            expr_help_scroll: ScrollHandle::new(),
             settings: Value::Null,
             settings_locked: HashMap::new(),
             settings_editable: false,
@@ -401,11 +450,16 @@ impl DesktopApp {
             client_page_size_input: cx.new(|cx| InputState::new(window, cx).placeholder("Page size")),
             client_page_size_value: 30,
             client_dark_mode: "follow".into(),
+            system_dark: false,
+            _appearance_subscription: appearance_subscription,
             settings_saving: false,
             settings_error: None,
             settings_dirty: false,
             pending_settings: None,
             settings_scroll: ScrollHandle::new(),
+            settings_nav_scroll: ScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
+            messages_compact_scroll: ScrollHandle::new(),
             sessions: Paged::default(),
             sessions_loading: false,
             sessions_error: None,
@@ -413,14 +467,18 @@ impl DesktopApp {
             selected_session: None,
             session_detail: None,
             session_log: String::new(),
+            session_log_scroll: ScrollHandle::new(),
+            sessions_compact_scroll: ScrollHandle::new(),
             session_loading: false,
             logs: Vec::new(),
             logs_loading: false,
+            logs_refresh_pending: false,
             logs_error: None,
             log_levels: Vec::new(),
             log_sources: Vec::new(),
             log_level: String::new(),
             log_source: String::new(),
+            log_auto_scroll: true,
             log_search: cx.new(|cx| InputState::new(window, cx).placeholder("Search log")),
             log_search_text: String::new(),
             log_level_select: cx.new(|cx| DropdownState::new(window, cx)),
@@ -522,16 +580,28 @@ impl DesktopApp {
             connect_web_hub(hub_url, tx.clone());
         }
 
-        // Native Windows tray icon: starts enabled like the .NET desktop app,
+        // Native tray/menu-bar icon: starts enabled like the .NET desktop app,
         // then follows the desktopMinimiseToTrayIcon setting once loaded.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(handle) = HasWindowHandle::window_handle(window) {
-                if let RawWindowHandle::Win32(win) = handle.as_raw() {
-                    crate::tray::start(win.hwnd.get() as isize, true);
+                match handle.as_raw() {
+                    #[cfg(windows)]
+                    RawWindowHandle::Win32(win) => crate::tray::start(win.hwnd.get() as isize, true),
+                    #[cfg(target_os = "macos")]
+                    RawWindowHandle::AppKit(win) => crate::tray::start(win.ns_view.as_ptr() as isize, true),
+                    _ => {}
                 }
             }
+            window.on_window_should_close(cx, |_, _| {
+                if crate::tray::should_minimise_to_tray() {
+                    crate::tray::hide_to_tray();
+                    false
+                } else {
+                    true
+                }
+            });
         }
 
         app
@@ -660,6 +730,10 @@ impl DesktopApp {
                     }
                     Err(e) => self.messages_error = Some(e),
                 }
+                if self.messages_refresh_pending {
+                    self.messages_refresh_pending = false;
+                    self.refresh_messages(cx);
+                }
             }
             Msg::Detail { id, result } => {
                 if self.selected_message.as_deref() != Some(id.as_str()) {
@@ -673,6 +747,13 @@ impl DesktopApp {
                         self.html_text = html_to_text(&bundle.html);
                         self.html_body = bundle.html;
                         self.plain_body = bundle.plain;
+                        self.preview_tab = if self.html_body.trim().is_empty()
+                            && !self.plain_body.trim().is_empty()
+                        {
+                            "plain".into()
+                        } else {
+                            "html".into()
+                        };
                         self.raw_source = bundle.source;
                         self.detail = Some(bundle.detail);
                         if let Some(a) = bundle.analysis {
@@ -817,7 +898,14 @@ impl DesktopApp {
             Msg::Sessions(res) => {
                 self.sessions_loading = false;
                 match res {
-                    Ok(p) => { self.sessions_error = None; self.sessions = p; }
+                    Ok(p) => {
+                        self.sessions_error = None;
+                        self.sessions = p;
+                        if self.sessions.page_count > 0 && self.sessions_page > self.sessions.page_count {
+                            self.sessions_page = self.sessions.page_count;
+                            self.refresh_sessions(cx);
+                        }
+                    }
                     Err(e) => self.sessions_error = Some(e),
                 }
             }
@@ -838,7 +926,13 @@ impl DesktopApp {
                 }
                 if !levels.is_empty() { self.log_levels = levels; }
                 if !sources.is_empty() { self.log_sources = sources; }
-                self.log_scroll.scroll_to_bottom();
+                if self.log_auto_scroll {
+                    self.log_scroll.scroll_to_bottom();
+                }
+                if self.logs_refresh_pending {
+                    self.logs_refresh_pending = false;
+                    self.refresh_logs(cx);
+                }
             }
             Msg::SettingsSaved(res) => {
                 self.settings_saving = false;
@@ -867,6 +961,39 @@ impl DesktopApp {
             },
             Msg::ActionDone { ok, title, body } => {
                 self.pending_toast = Some((ok, title, body));
+            }
+            Msg::ComposeResult { seq, ok, error } => {
+                if seq != self.compose_request_seq { return; }
+                self.compose_sending = false;
+                if ok {
+                    self.compose_error = None;
+                    self.compose_attachments.clear();
+                    self.pending_toast = Some((true, "Message sent".into(), "Message was sent through the relay.".into()));
+                    if self.compose_dialog.is_open() {
+                        self.pending_close_compose = true;
+                    }
+                    self.refresh_messages(cx);
+                } else {
+                    // Keep the compose dialog, fields, body and attachments so
+                    // the user can correct the problem and retry.
+                    self.compose_error = Some(error);
+                }
+                cx.notify();
+            }
+            Msg::RelayResult { seq, ok, error } => {
+                if seq != self.relay_request_seq { return; }
+                self.relay_sending = false;
+                if ok {
+                    self.relay_error = None;
+                    self.pending_toast = Some((true, "Relay requested".into(), String::new()));
+                    if self.relay_dialog.is_open() {
+                        self.pending_close_relay = true;
+                    }
+                    self.refresh_messages(cx);
+                } else {
+                    self.relay_error = Some(error);
+                }
+                cx.notify();
             }
             Msg::ComposeAttachments(items) => {
                 self.compose_attachments.extend(items);
@@ -969,16 +1096,29 @@ impl DesktopApp {
             .unwrap_or_default();
         self.settings = v.clone();
         self.pending_settings = Some(v.clone());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if v.get("desktopMinimiseToTrayIcon").is_some() {
             crate::tray::set_minimise_to_tray(sbool(v, "desktopMinimiseToTrayIcon"));
         }
     }
 
+    pub(crate) fn effective_dark_mode(&self) -> bool {
+        match self.client_dark_mode.as_ref() {
+            "dark" => true,
+            "light" => false,
+            _ => self.system_dark,
+        }
+    }
+
     pub(crate) fn apply_client_dark_mode(&mut self, cx: &mut Context<Self>) {
-        let appearance = match self.client_dark_mode.as_ref() {
-            "dark" => FluentAppearance::Dark,
-            _ => FluentAppearance::Light,
+        self.system_dark = matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let appearance = if self.effective_dark_mode() {
+            FluentAppearance::Dark
+        } else {
+            FluentAppearance::Light
         };
         FluentTheme::change(appearance, cx);
         cx.notify();
@@ -988,9 +1128,8 @@ impl DesktopApp {
         match self.preview_color_scheme.as_ref() {
             "dark" => true,
             "light" => false,
-            // Auto / Auto (force) follow the application theme; the native
-            // Fluent shell uses the light theme.
-            _ => false,
+            // Auto / Auto (force) follow the effective application theme.
+            _ => self.effective_dark_mode(),
         }
     }
 
@@ -1147,7 +1286,10 @@ impl DesktopApp {
     }
 
     pub(crate) fn refresh_messages(&mut self, cx: &mut Context<Self>) {
-        if self.messages_loading { return; }
+        if self.messages_loading {
+            self.messages_refresh_pending = true;
+            return;
+        }
         self.messages_loading = true;
         let api = self.api.clone();
         let tx = self.tx.clone();
@@ -1482,8 +1624,14 @@ impl DesktopApp {
     fn open_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.compose_is_reply = false;
         self.compose_reply_id = None;
+        self.compose_sending = false;
+        self.compose_request_seq = self.compose_request_seq.wrapping_add(1);
+        self.pending_close_compose = false;
         self.compose_error = None;
         self.compose_attachments.clear();
+        self.compose_deliver_to_all = false;
+        self.compose_initial_html.clear();
+        self.compose_editor_revision = self.compose_editor_revision.wrapping_add(1);
         self.pending_compose = Some(ComposePrefill { to: String::new(), cc: String::new(), from: String::new(), subject: String::new(), body: String::new() });
         self.compose_dialog.open(window, cx);
         cx.notify();
@@ -1491,27 +1639,49 @@ impl DesktopApp {
 
     fn open_reply(&mut self, reply_all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.clone() else { return };
-        let from = detail.from.clone().unwrap_or_default();
-        let mut to = from.clone();
+        let from_label = detail.from.clone().unwrap_or_default();
+        let reply_to = detail.headers.iter()
+            .find(|h| h.name.eq_ignore_ascii_case("Reply-To"))
+            .map(|h| h.value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let reply_target = reply_to.unwrap_or_else(|| from_label.clone());
+        let mut to = reply_target.clone();
         let mut cc = String::new();
         if reply_all {
-            let lower_from = from.to_ascii_lowercase();
-            let extras: Vec<String> = detail.to.iter().chain(detail.cc.iter())
-                .filter(|a| !a.eq_ignore_ascii_case(&from) && !a.to_ascii_lowercase().contains(&lower_from))
-                .cloned().collect();
-            if !extras.is_empty() { to = extras.join(", "); }
+            let mut recipients = vec![reply_target];
+            for recipient in &detail.to {
+                if !recipients.iter().any(|existing| existing.eq_ignore_ascii_case(recipient)) {
+                    recipients.push(recipient.clone());
+                }
+            }
+            to = recipients.join(", ");
             cc = detail.cc.join(", ");
         }
+        let reply_from = detail.delivered_to.first().cloned().unwrap_or_default();
         let subject = detail.subject.clone().unwrap_or_default();
-        let subject = if subject.to_ascii_lowercase().starts_with("re:") { subject } else { format!("RE: {subject}") };
-        let plain = if !self.plain_body.is_empty() { self.plain_body.clone() } else { self.html_text.clone() };
-        let quoted = plain.lines().map(|l| format!("&gt; {l}")).collect::<Vec<_>>().join("<br>");
-        let body = format!("<p></p><br><blockquote><p>On {}, {} wrote:</p>{}</blockquote>", short_date(&detail.received_date), from, quoted);
+        let subject = if subject.to_ascii_lowercase().starts_with("re:") { subject } else { format!("Re: {subject}") };
+        let quoted_body = if !self.html_body.is_empty() {
+            self.html_body.clone()
+        } else {
+            html_escape_text(&self.plain_body).replace("\r\n", "\n").replace('\n', "<br/>")
+        };
+        let body = format!(
+            "<br/><br/>On {} {} wrote:<br/><br/><blockquote type=\"cite\">{}</blockquote>",
+            short_date(&detail.received_date),
+            html_escape_text(&from_label),
+            quoted_body
+        );
         self.compose_is_reply = true;
         self.compose_reply_id = Some(detail.id.clone());
+        self.compose_sending = false;
+        self.compose_request_seq = self.compose_request_seq.wrapping_add(1);
+        self.pending_close_compose = false;
         self.compose_error = None;
         self.compose_attachments.clear();
-        self.pending_compose = Some(ComposePrefill { to, cc, from: String::new(), subject, body });
+        self.compose_deliver_to_all = false;
+        self.compose_initial_html = body.clone();
+        self.compose_editor_revision = self.compose_editor_revision.wrapping_add(1);
+        self.pending_compose = Some(ComposePrefill { to, cc, from: reply_from, subject, body });
         self.compose_dialog.open(window, cx);
         cx.notify();
     }
@@ -1523,7 +1693,11 @@ impl DesktopApp {
         let bcc = self.compose_bcc.read(cx).value().to_string();
         let from = self.compose_from.read(cx).value().to_string();
         let subject = self.compose_subject.read(cx).value().to_string();
-        let body = self.compose_body.read(cx).value().to_string();
+        let body = if rich_editor::available(window) {
+            rich_editor::html().unwrap_or_else(|| self.compose_initial_html.clone())
+        } else {
+            self.compose_body.read(cx).value().to_string()
+        };
         if to.trim().is_empty() && cc.trim().is_empty() && bcc.trim().is_empty() {
             self.compose_error = Some("At least one recipient is required.".into());
             cx.notify();
@@ -1539,28 +1713,34 @@ impl DesktopApp {
             _ => "/api/Messages/send".to_string(),
         };
         let url = format!(
-            "{}?to={}&cc={}&bcc={}&from={}&deliverToAll=false&subject={}",
-            endpoint, encode(&to), encode(&cc), encode(&bcc), encode(&from), encode(&subject)
+            "{}?to={}&cc={}&bcc={}&from={}&deliverToAll={}&subject={}",
+            endpoint,
+            encode(&to),
+            encode(&cc),
+            encode(&bcc),
+            encode(&from),
+            if self.compose_deliver_to_all { "true" } else { "false" },
+            encode(&subject)
         );
         let api = self.api.clone();
         let tx = self.tx.clone();
         self.compose_sending = true;
+        self.compose_request_seq = self.compose_request_seq.wrapping_add(1);
+        let seq = self.compose_request_seq;
         self.compose_error = None;
         let attachments = self.compose_attachments.clone();
-        self.compose_attachments.clear();
         spawn(tx, async move {
             let res = match build_compose_multipart(&body, &attachments) {
                 Some((content_type, bytes)) => api.post_bytes(&url, &content_type, &bytes).await,
                 None => api.post_text(&url, "text/html", &body).await,
             };
-            Msg::ActionDone {
+            Msg::ComposeResult {
+                seq,
                 ok: res.is_ok(),
-                title: if res.is_ok() { "Message sent".into() } else { "Send failed".into() },
-                body: res.err().unwrap_or_default(),
+                error: res.err().unwrap_or_default(),
             }
         });
-        self.compose_sending = false;
-        self.compose_dialog.close(window, cx);
+        let _ = window;
         cx.notify();
     }
 
@@ -1572,6 +1752,9 @@ impl DesktopApp {
         let Some(detail) = self.detail.clone() else { return };
         let to = detail.to.join(", ");
         self.relay_message_id = Some(detail.id.clone());
+        self.relay_sending = false;
+        self.relay_request_seq = self.relay_request_seq.wrapping_add(1);
+        self.pending_close_relay = false;
         self.relay_error = None;
         self.pending_relay_to = Some(to);
         self.relay_dialog.open(window, cx);
@@ -1597,6 +1780,9 @@ impl DesktopApp {
             .or_else(|| self.detail.as_ref().map(|d| d.to.join(", ")))
             .unwrap_or_default();
         self.relay_message_id = Some(id);
+        self.relay_sending = false;
+        self.relay_request_seq = self.relay_request_seq.wrapping_add(1);
+        self.pending_close_relay = false;
         self.relay_error = None;
         self.pending_relay_to = Some(to);
         self.relay_dialog.open(window, cx);
@@ -1636,7 +1822,7 @@ impl DesktopApp {
         let tx2 = tx.clone();
         spawn(tx, async move {
             let res = api
-                .delete(&format!("/api/Messages?mailboxName={}", encode(&mailbox)))
+                .delete(&format!("/api/Messages/*?mailboxName={}", encode(&mailbox)))
                 .await;
             let _ = tx2.send(Msg::ActionDone {
                 ok: res.is_ok(),
@@ -1751,7 +1937,11 @@ impl DesktopApp {
         self.expr_validation = None;
         self.expr_sections = [false; 4];
         self.expr_expanded = None;
-        self.expr_input.update(cx, |state, cx| state.set_value(value, window, cx));
+        self.expr_help_scroll.set_offset(gpui_fluent_ui::point(px(0.), px(0.)));
+        self.expr_editor.update(cx, |state, cx| {
+            state.set_value(value, window, cx);
+            state.set_selected_range(0..0, cx);
+        });
         self.expr_dialog.open(window, cx);
         cx.notify();
     }
@@ -1763,7 +1953,7 @@ impl DesktopApp {
 
     pub(crate) fn save_expression_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.expr_validation, Some((false, _))) { return; }
-        let value = self.expr_input.read(cx).value().to_string();
+        let value = self.expr_editor.read(cx).value().to_string();
         if let Some(key) = self.expr_field {
             if let Some(obj) = self.settings.as_object_mut() {
                 if let Some((_, slot)) = obj.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
@@ -1779,14 +1969,14 @@ impl DesktopApp {
         }
         let key = self.expr_field.unwrap_or("credentialsValidationExpression");
         if let Some(entity) = self.settings_inputs.get(key).cloned() {
-            entity.update(cx, |state, cx| state.set_value(self.expr_input.read(cx).value().to_string(), window, cx));
+            entity.update(cx, |state, cx| state.set_value(self.expr_editor.read(cx).value().to_string(), window, cx));
         }
         self.expr_dialog.close(window, cx);
         cx.notify();
     }
 
     pub(crate) fn validate_expression_editor(&mut self, cx: &mut Context<Self>) {
-        let value = self.expr_input.read(cx).value().to_string();
+        let value = self.expr_editor.read(cx).value().to_string();
         #[cfg(not(target_arch = "wasm32"))]
         let validation = smtp4dev_core::scripting::validate_js_expression(&value);
         #[cfg(target_arch = "wasm32")]
@@ -1805,8 +1995,42 @@ impl DesktopApp {
     }
 
     pub(crate) fn insert_expression_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.expr_input.read(cx).value().to_string();
-        self.expr_input.update(cx, |state, cx| state.set_value(format!("{current}{text}"), window, cx));
+        let (current, cursor) = {
+            let state = self.expr_editor.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        let cursor = cursor.min(current.len());
+        let mut next = String::with_capacity(current.len() + text.len());
+        next.push_str(&current[..cursor]);
+        next.push_str(&text);
+        next.push_str(&current[cursor..]);
+        let new_cursor = cursor + text.len();
+        self.expr_editor.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.set_selected_range(new_cursor..new_cursor, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn apply_expression_completion(&mut self, insert: String, prefix_len: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (current, cursor) = {
+            let state = self.expr_editor.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        let cursor = cursor.min(current.len());
+        let start = cursor.saturating_sub(prefix_len);
+        let start = if current.is_char_boundary(start) { start } else { cursor };
+        let mut next = String::with_capacity(current.len() + insert.len());
+        next.push_str(&current[..start]);
+        next.push_str(&insert);
+        next.push_str(&current[cursor..]);
+        let new_cursor = start + insert.len();
+        self.expr_editor.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.set_selected_range(new_cursor..new_cursor, cx);
+            state.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -1906,23 +2130,25 @@ impl DesktopApp {
     }
 
     fn send_relay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.relay_sending { return; }
         let Some(id) = self.relay_message_id.clone() else { return };
         let to = self.relay_to.read(cx).value().to_string();
         let targets: Vec<String> = to.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let api = self.api.clone();
         let tx = self.tx.clone();
         self.relay_sending = true;
+        self.relay_request_seq = self.relay_request_seq.wrapping_add(1);
+        let seq = self.relay_request_seq;
         self.relay_error = None;
         spawn(tx, async move {
             let res = api.post_json(&format!("/api/Messages/{}/relay", id), &json!({ "overrideRecipientAddresses": targets })).await;
-            Msg::ActionDone {
+            Msg::RelayResult {
+                seq,
                 ok: res.is_ok(),
-                title: if res.is_ok() { "Relay requested".into() } else { "Relay failed".into() },
-                body: res.err().unwrap_or_default(),
+                error: res.err().unwrap_or_default(),
             }
         });
-        self.relay_sending = false;
-        self.relay_dialog.close(window, cx);
+        let _ = window;
         cx.notify();
     }
 
@@ -1930,6 +2156,19 @@ impl DesktopApp {
     // Pending UI synchronisation (needs a Window)
     // ---------------------------------------------------------------------
     pub(crate) fn apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close_compose {
+            self.pending_close_compose = false;
+            rich_editor::hide();
+            if self.compose_dialog.is_open() {
+                self.compose_dialog.close(window, cx);
+            }
+        }
+        if self.pending_close_relay {
+            self.pending_close_relay = false;
+            if self.relay_dialog.is_open() {
+                self.relay_dialog.close(window, cx);
+            }
+        }
         if self.pending_close_getting_started {
             self.pending_close_getting_started = false;
             if self.getting_started_dialog.is_open() {
@@ -2045,12 +2284,16 @@ impl DesktopApp {
         self.compose_reply_id = None;
         self.compose_error = None;
         self.compose_attachments.clear();
+        self.compose_deliver_to_all = false;
+        let body = "<p>This message was composed in the native Fluent desktop application.</p>".to_string();
+        self.compose_initial_html = body.clone();
+        self.compose_editor_revision = self.compose_editor_revision.wrapping_add(1);
         self.pending_compose = Some(ComposePrefill {
             to: "bob@example.com".into(),
             cc: String::new(),
             from: "alice@example.com".into(),
             subject: "Hello from smtp4dev Desktop".into(),
-            body: "<p>This message was composed in the native Fluent desktop application.</p>".into(),
+            body,
         });
         self.compose_dialog.open(window, cx);
         cx.notify();
@@ -2061,7 +2304,15 @@ impl DesktopApp {
     // ---------------------------------------------------------------------
     fn render_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.fluent().colors;
-        let version = if self.version.info_version.is_empty() { "3.21.0".to_string() } else { self.version.info_version.clone() };
+        let version = if self.version.info_version.is_empty() {
+            option_env!("SMTP4DEV_VERSION")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .trim_start_matches(['v', 'V'])
+                .to_string()
+        } else {
+            self.version.info_version.clone()
+        };
         let hub_status = if self.hub_connected {
             None
         } else {
@@ -2092,7 +2343,7 @@ impl DesktopApp {
         } else {
             div().into_any_element()
         };
-        let dark_mode = self.client_dark_mode.as_ref() == "dark";
+        let dark_mode = self.effective_dark_mode();
         let theme_icon = if dark_mode { IconName::WeatherSunny } else { IconName::WeatherMoon };
         let nav_toggle_label = if self.nav_collapsed { "Expand navigation" } else { "Collapse navigation" };
         let title_children = h_flex().gap_2().items_center()
@@ -2117,7 +2368,7 @@ impl DesktopApp {
             )
             .child(Badge::new("version-badge").label(format!("Version {version}")).with_color(BadgeColor::Informative).small())
             .child(Button::new("title-theme").small().subtle().icon(theme_icon).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let next = if this.client_dark_mode.as_ref() == "dark" { "light" } else { "dark" };
+                let next = if this.effective_dark_mode() { "light" } else { "dark" };
                 this.client_dark_mode = next.into();
                 save_client_preferences(this.page_size, this.auto_view_new, next);
                 this.apply_client_dark_mode(cx);
@@ -2242,17 +2493,28 @@ impl DesktopApp {
             );
         }
 
-        let nav = v_flex()
-            .id("main-nav")
+        let nav_scroll = self.nav_scroll.clone();
+        let nav = div()
+            .relative()
             .flex_none()
             .h_full()
+            .min_h(px(0.))
             .w(px(220.))
-            .p(px(8.))
-            .gap(px(2.))
-            .overflow_y_scroll()
             .border_r_1()
             .border_color(colors.neutral_stroke_2)
-            .children(nav_children);
+            .child(
+                v_flex()
+                    .id("main-nav")
+                    .size_full()
+                    .h_full()
+                    .min_h(px(0.))
+                    .p(px(8.))
+                    .gap(px(2.))
+                    .overflow_y_scroll()
+                    .track_scroll(&nav_scroll)
+                    .children(nav_children),
+            )
+            .child(vertical_scrollbar("main-nav-scrollbar", &nav_scroll, cx));
 
         if self.nav.as_ref() != "messages" {
             browser_preview::hide();
@@ -2273,11 +2535,11 @@ impl DesktopApp {
             .size_full()
             .bg(colors.neutral_background_2)
             .text_color(colors.neutral_foreground_1)
-            .child(TitleBar::new().tall().child(title_children))
+            .child(TitleBar::new().tall().window_controls(cfg!(not(target_arch = "wasm32"))).child(title_children))
             .child(
                 body.child(v_flex().flex_1().min_w(px(0.)).h_full().min_h(px(0.)).child(content)),
             )
-            .child(self.render_compose_dialog(cx))
+            .child(self.render_compose_dialog(window, cx))
             .child(self.render_relay_dialog(cx))
             .child(self.render_clear_dialog(cx))
             .child(self.render_expression_dialog(cx))
@@ -2299,14 +2561,22 @@ impl DesktopApp {
 }
 
 pub(crate) fn mono_font_family() -> &'static str {
-    #[cfg(target_arch = "wasm32")]
-    {
-        "JetBrains Mono NL"
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        "Consolas"
-    }
+    // The Fluent theme bundles JetBrains Mono NL on every target (including
+    // the WASM/browser frontend), so use it everywhere for true cross-platform
+    // monospace metrics instead of platform-dependent names.
+    "JetBrains Mono NL"
+}
+
+pub(crate) fn vertical_scrollbar(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    cx: &App,
+) -> AnyElement {
+    Scrollbar::vertical(handle)
+        .id(id)
+        .mode(ScrollbarMode::Always)
+        .styles(gpui_fluent_ui::component::virtual_list::scrollbar_styles(cx))
+        .into_any_element()
 }
 
 pub(crate) fn upstream_icon(data: &'static [u8], color: Hsla) -> impl IntoElement {
@@ -2334,6 +2604,21 @@ impl Render for DesktopApp {
         self.apply_pending(window, cx);
         self.render_shell(window, cx)
     }
+}
+
+fn html_escape_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn guess_content_type(file_name: &str) -> &'static str {

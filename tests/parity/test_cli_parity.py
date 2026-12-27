@@ -58,9 +58,21 @@ def normalize_output(text, data_dir=None):
     text = text.replace(ref_cwd_s, "<CWD>").replace(rust_cwd_s, "<CWD>")
     if data_dir:
         text = text.replace(str(data_dir), "<DATA>")
-    # Rust port reports its own runtime implementation/version.
+    # Rust port reports its own runtime implementation and its own 4.x release
+    # version instead of the 3.21.0 reference version string.
     text = re.sub(r"^\|\s+smtp4dev\s+/\s+.*$", "|  smtp4dev    /  <RUNTIME>", text, flags=re.M)
     text = re.sub(r"^\[INF\] (?:\.NET Core runtime version|Rust runtime version): .*$", "[INF] <RUNTIME_LOG>", text, flags=re.M)
+    text = re.sub(
+        r'(smtp4dev version )("[^"\r\n]*"|\S+)',
+        lambda m: m.group(1) + ('"<VERSION>"' if m.group(2).startswith('"') else "<VERSION>"),
+        text,
+        flags=re.M,
+    )
+    text = re.sub(
+        r'(?m)(\|\s*\\?\s*/\s*\\?\s*version\s+)("[^"\r\n]*"|\S+)$',
+        lambda m: m.group(1) + ('"<VERSION>"' if m.group(2).startswith('"') else "<VERSION>"),
+        text,
+    )
     # The .NET reference includes original source file paths/line numbers in stacks.
     text = re.sub(r" in .*?Program\.cs:line \d+$", "", text, flags=re.M)
     return text.splitlines()
@@ -249,7 +261,17 @@ def run_env_case():
         rust_shapes = {m["name"]: set(m.keys()) for m in rust["mailboxes"]}
         mb_ok = ref_shapes == rust_shapes
         check("Environment-bound /api/Mailboxes name set/shape identical to reference", mb_ok, f"ref={[m['name'] for m in ref['mailboxes']]} rust={[m['name'] for m in rust['mailboxes']]}")
-        check("Environment-bound /api/Version identical to reference", ref["version"] == rust["version"])
+        version_ok = (
+            set(ref["version"]) == set(rust["version"]) == {"version", "infoVersion"}
+            and all(isinstance(v, str) and v for v in (*ref["version"].values(), *rust["version"].values()))
+            and rust["version"].get("version", "").startswith("4.")
+            and rust["version"].get("infoVersion", "").startswith("4.")
+        )
+        check(
+            "Environment-bound /api/Version shape matches and Rust reports its own 4.x version",
+            version_ok,
+            f"ref={ref['version']} rust={rust['version']}",
+        )
         s = rust["server"]
         check("Env mapping values observed in Rust server DTO",
               s.get("port") == ENV_SMTP_PORT and s.get("hostName") == "env-host.test" and s.get("numberOfMessagesToKeep") == 42

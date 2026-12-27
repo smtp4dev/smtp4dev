@@ -110,6 +110,21 @@ def wait_https_ready(port, ca_cert, proc, log_path, timeout=120):
     raise TimeoutError(f"{last_err}; log: {Path(log_path).read_text(errors='replace')[-2500:]}")
 
 
+def version_bodies_match(ref_body, rust_body):
+    """Compare /api/Version responses, allowing the Rust port's own 4.x version."""
+    try:
+        rv = json.loads(ref_body)
+        sv = json.loads(rust_body)
+    except Exception:
+        return False
+    return (
+        set(rv) == set(sv) == {"version", "infoVersion"}
+        and all(isinstance(v, str) and v for v in (*rv.values(), *sv.values()))
+        and sv.get("version", "").startswith("4.")
+        and sv.get("infoVersion", "").startswith("4.")
+    )
+
+
 def start_server(exe, cwd, data_dir, args, env_extra, log_path):
     env = os.environ.copy()
     env.update(env_extra)
@@ -274,10 +289,10 @@ def main():
         if both:
             a, b = default_ref[0], default_rust[0]
             check("HTTPS /api/Version status 200 on both", a["api_status"] == 200 and b["api_status"] == 200, f"ref={a['api_status']} rust={b['api_status']}")
-            check("HTTPS /api/Version body identical", a["api_body"] == b["api_body"], f"ref={a['api_body']!r} rust={b['api_body']!r}")
+            check("HTTPS /api/Version DTO matches (Rust reports its own 4.x version)", version_bodies_match(a["api_body"], b["api_body"]), f"ref={a['api_body']!r} rust={b['api_body']!r}")
             check("HTTPS /api/Version content-type parity", a["api_ct"].split(";")[0] == b["api_ct"].split(";")[0], f"ref={a['api_ct']} rust={b['api_ct']}")
             check("HTTPS index page status 200 + smtp4dev content on both", a["index_status"] == 200 and b["index_status"] == 200 and a["index_has_smtp4dev"] and b["index_has_smtp4dev"], f"ref={a['index_status']}/{a['index_has_smtp4dev']} rust={b['index_status']}/{b['index_has_smtp4dev']}")
-            check("HTTP side-by-side listener /api/Version identical", a["http_status"] == 200 and b["http_status"] == 200 and a["http_body"] == b["http_body"], f"ref={a['http_status']} rust={b['http_status']}")
+            check("HTTP side-by-side listener /api/Version DTO matches", a["http_status"] == 200 and b["http_status"] == 200 and version_bodies_match(a["http_body"], b["http_body"]), f"ref={a['http_status']} rust={b['http_status']}")
 
         store_ref, store_rust = [], []
         scenario_store_cert(tmp, ca_cert, store_pfx, store_ref, store_rust, thumbprint)
@@ -286,7 +301,7 @@ def main():
         if both:
             a, b = store_ref[0], store_rust[0]
             check("Store certificate HTTPS /api/Version status 200 on both", a["api_status"] == 200 and b["api_status"] == 200, f"ref={a['api_status']} rust={b['api_status']}")
-            check("Store certificate HTTPS /api/Version body identical", a["api_body"] == b["api_body"], f"ref={a['api_body']!r} rust={b['api_body']!r}")
+            check("Store certificate HTTPS /api/Version DTO matches (Rust reports its own 4.x version)", version_bodies_match(a["api_body"], b["api_body"]), f"ref={a['api_body']!r} rust={b['api_body']!r}")
 
         ep_ref, ep_rust = [], []
         scenario_endpoint_pfx(tmp, ca_cert, pfx, ep_ref, ep_rust)
@@ -295,7 +310,7 @@ def main():
         if both:
             a, b = ep_ref[0], ep_rust[0]
             check("Endpoint certificate HTTPS /api/Version status 200 on both", a["api_status"] == 200 and b["api_status"] == 200, f"ref={a['api_status']} rust={b['api_status']}")
-            check("Endpoint certificate HTTPS /api/Version body identical", a["api_body"] == b["api_body"], f"ref={a['api_body']!r} rust={b['api_body']!r}")
+            check("Endpoint certificate HTTPS /api/Version DTO matches (Rust reports its own 4.x version)", version_bodies_match(a["api_body"], b["api_body"]), f"ref={a['api_body']!r} rust={b['api_body']!r}")
     finally:
         # Remove imported certificate(s) from CurrentUser\My.
         ps_clean = (

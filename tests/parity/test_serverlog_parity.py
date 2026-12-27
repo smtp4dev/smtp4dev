@@ -98,6 +98,13 @@ def normalize_text(text, endpoint, label):
     text = re.sub(rf"(?<!\d){endpoint['smtp']}(?!\d)", "<SMTP>", text)
     text = re.sub(rf"(?<!\d){endpoint['web']}(?!\d)", "<WEB>", text)
     text = re.sub(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [+-]\d{2}:\d{2} \[[A-Z]{3}\] )?(?:\.NET Core runtime version|Rust runtime version): .*$", lambda m: (m.group(1) or "") + "<RUNTIME>", text, flags=re.M)
+    # Rust reports its own 4.x build version instead of the 3.21.0 reference version.
+    text = re.sub(
+        r'(smtp4dev version )("[^"\r\n]*"|\S+)',
+        lambda m: m.group(1) + ('"<VERSION>"' if m.group(2).startswith('"') else "<VERSION>"),
+        text,
+        flags=re.M,
+    )
     text = re.sub(r"ServerOptions?.*", lambda m: m.group(0), text)
     text = UUID_RE.sub("<UUID>", text)
     text = DURATION_RE.sub("Duration: <ms>", text)

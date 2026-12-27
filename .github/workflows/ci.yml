@@ -176,6 +176,7 @@ jobs:
     runs-on: windows-2022
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      SMTP4DEV_VERSION: ${{ needs.init.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -290,6 +291,7 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTFLAGS: ${{ matrix.rustflags }}
+      SMTP4DEV_VERSION: ${{ needs.init.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -422,6 +424,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      SMTP4DEV_VERSION: ${{ needs.init.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6

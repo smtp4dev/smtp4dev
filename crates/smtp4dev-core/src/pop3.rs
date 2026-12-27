@@ -208,6 +208,22 @@ async fn handle(stream: TcpStream, opts: Arc<ServerOptions>, tls: Option<Arc<Ser
     Ok(())
 }
 
+/// GHSA-v26h-mjqm-x6cc: when authentication is required POP3 must verify the
+/// password against the configured user, just like SMTP and IMAP. Without
+/// authentication required, smtp4dev's historical single-mailbox behaviour
+/// accepts any non-empty credentials.
+fn validate_user_password(
+    authentication_required: bool,
+    users: &[crate::model::UserOptions],
+    username: &str,
+    password: &str,
+) -> bool {
+    if !authentication_required {
+        return true;
+    }
+    users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && u.password == password)
+}
+
 impl Pop3Session {
     fn mailbox_name(&self) -> String {
         if !self.opts.authentication_required { return "Default".into(); }
@@ -222,10 +238,12 @@ impl Pop3Session {
         self.io.write(format!("+OK Capability list follows\r\n{caps}.\r\n").as_bytes()).await
     }
     fn validate_user_password(&self, username: &str, password: &str) -> bool {
-        if !self.opts.authentication_required {
-            return true;
-        }
-        self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && u.password == password)
+        validate_user_password(
+            self.opts.authentication_required,
+            &self.opts.users,
+            username,
+            password,
+        )
     }
     async fn cmd_user(&mut self, arg: Option<&str>) -> Result<()> {
         let Some(name) = arg.filter(|s| !s.is_empty()) else { return self.io.write(b"-ERR Missing username\r\n").await; };
@@ -453,5 +471,45 @@ impl Pop3Session {
                 Err(anyhow!("POP3 TLS handshake failed: {e}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn users() -> Vec<crate::model::UserOptions> {
+        vec![
+            crate::model::UserOptions {
+                username: "userA".into(),
+                password: "secretA".into(),
+                default_mailbox: "MailboxA".into(),
+            },
+            crate::model::UserOptions {
+                username: "userB".into(),
+                password: "secretB".into(),
+                default_mailbox: "MailboxB".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn pass_command_rejects_wrong_password_for_existing_user() {
+        let users = users();
+        // GHSA-v26h-mjqm-x6cc regression: USER <victim> + PASS <anything> must fail.
+        assert!(!validate_user_password(true, &users, "userB", "TOTALLY-WRONG-PASSWORD"));
+        assert!(!validate_user_password(true, &users, "userB", "secretA"));
+        assert!(!validate_user_password(true, &users, "nobody", "secretB"));
+        assert!(!validate_user_password(true, &users, "userB", ""));
+        // Correct credentials still authenticate; usernames are case-insensitive.
+        assert!(validate_user_password(true, &users, "userB", "secretB"));
+        assert!(validate_user_password(true, &users, "USERB", "secretB"));
+    }
+
+    #[test]
+    fn pass_command_allows_any_credentials_when_authentication_is_optional() {
+        let users = users();
+        assert!(validate_user_password(false, &users, "userB", "anything"));
+        assert!(validate_user_password(false, &users, "nobody", "anything"));
     }
 }

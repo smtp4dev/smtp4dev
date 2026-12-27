@@ -64,7 +64,16 @@ def main():
     # Version / client settings / server DTO
     _, _, rv = jget(REF, "/api/Version")
     _, _, sv = jget(RUST, "/api/Version")
-    check("Version is identical", rv == sv, f"ref={rv} rust={sv}")
+    # Intentional deviation: the Rust port reports its own build/release version
+    # (4.x) instead of mirroring the 3.21.0 reference version string. The DTO
+    # shape and non-empty version fields remain identical.
+    version_ok = (
+        set(rv) == set(sv) == {"version", "infoVersion"}
+        and all(isinstance(v, str) and v for v in (*rv.values(), *sv.values()))
+        and sv["version"].startswith("4.")
+        and sv["infoVersion"].startswith("4.")
+    )
+    check("Version DTO shape matches and Rust reports its own 4.x version", version_ok, f"ref={rv} rust={sv}")
     _, _, rcs = jget(REF, "/api/ClientSettings")
     _, _, scs = jget(RUST, "/api/ClientSettings")
     check("ClientSettings identical", rcs == scs, f"ref={rcs} rust={scs}")

@@ -841,7 +841,7 @@ pub(crate) fn field_placeholder(key: &str) -> &'static str {
         "oAuth2Authority" => "https://login.microsoftonline.com/common/v2.0",
         "oAuth2Audience" => "Expected token audience",
         "oAuth2Issuer" => "Expected token issuer",
-        "credentialsValidationExpression" | "recipientValidationExpression" | "messageValidationExpression" | "commandValidationExpression" | "relayAutomaticRelayExpression" => "Edit JavaScript expression",
+        "credentialsValidationExpression" | "recipientValidationExpression" | "messageValidationExpression" | "commandValidationExpression" | "relayAutomaticRelayExpression" => "No expression set",
         "imapPort" => "143 (blank disables IMAP)",
         "pop3Port" => "110 (blank disables POP3)",
         "relaySmtpServer" => "e.g. smtp.example.com",
@@ -1944,6 +1944,7 @@ fn render_section_body(
             out.push(
                 MessageBar::new("settings-mailboxes-info", "Messages go to the first mailbox whose filters all match; unmatched messages go to Default. Filters are evaluated as Authenticated users → Source → Headers → Recipients.")
                     .with_intent(MessageBarIntent::Info)
+                    .with_layout(MessageBarLayout::Multiline)
                     .into_any_element(),
             );
             let mailboxes_locked = !app.settings_editable || app.settings_locked.contains_key("mailboxes");
@@ -2093,7 +2094,11 @@ pub(crate) fn render_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>
         .child(
             v_flex().gap(px(1.)).min_w(px(0.)).flex_1()
                 .child(Text::new("Settings").with_role(TextRole::Title3).with_heading_level(1))
-                .child(Text::new("Changes are saved to appsettings.json and applied immediately.").with_role(TextRole::Caption1).with_tone(TextTone::Secondary)),
+                .child(Text::new(if current == "user" {
+                    "Preferences are stored locally on this device and applied immediately."
+                } else {
+                    "Changes are saved to appsettings.json and applied immediately."
+                }).with_role(TextRole::Caption1).with_tone(TextTone::Secondary)),
         )
         .when(dirty, |el| el.child(settings_badge("settings-dirty", "Unsaved changes", BadgeColor::Warning)))
         .when(!editable && current != "user", |el| el.child(settings_badge("settings-locked", "Read-only", BadgeColor::Warning)))
@@ -2157,12 +2162,18 @@ pub(crate) fn render_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>
             nav_children.extend(rows);
         }
     }
-    let nav = v_flex().id("settings-nav")
-        .w(px(210.)).flex_none().h_full().min_h(px(0.)).overflow_y_scroll()
+    let nav_scroll = app.settings_nav_scroll.clone();
+    let nav = div().relative()
+        .w(px(210.)).flex_none().h_full().min_h(px(0.))
         .bg(colors.neutral_background_1)
         .border_r_1().border_color(colors.neutral_stroke_2)
-        .p(px(8.)).gap(px(1.))
-        .children(nav_children);
+        .child(
+            v_flex().id("settings-nav")
+                .size_full().h_full().min_h(px(0.)).overflow_y_scroll().track_scroll(&nav_scroll)
+                .p(px(8.)).gap(px(1.))
+                .children(nav_children),
+        )
+        .child(vertical_scrollbar("settings-nav-scrollbar", &nav_scroll, cx));
 
     let scroll = app.settings_scroll.clone();
     let mut body = render_section_body(app, &current, colors, cx);
@@ -2172,15 +2183,20 @@ pub(crate) fn render_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>
             MessageBar::new("settings-error", error).with_intent(MessageBarIntent::Error).title("Could not save settings").into_any_element(),
         );
     }
-    let detail = v_flex().id("settings-scroll")
-        .flex_1().min_w(px(0.)).h_full().min_h(px(0.)).overflow_y_scroll().track_scroll(&scroll)
-        .items_center()
+    let detail = div().relative()
+        .flex_1().min_w(px(0.)).h_full().min_h(px(0.))
         .bg(colors.neutral_background_2)
         .child(
-            v_flex().flex_none().w_full().max_w(px(960.)).p(px(24.)).gap(px(18.))
-                .children(body)
-                .child(div().h(px(24.))),
-        );
+            v_flex().id("settings-scroll")
+                .size_full().min_w(px(0.)).h_full().min_h(px(0.)).overflow_y_scroll().track_scroll(&scroll)
+                .items_center()
+                .child(
+                    v_flex().flex_none().w_full().max_w(px(960.)).p(px(24.)).gap(px(18.))
+                        .children(body)
+                        .child(div().h(px(24.))),
+                ),
+        )
+        .child(vertical_scrollbar("settings-scrollbar", &scroll, cx));
 
     v_flex().size_full().min_h(px(0.)).bg(colors.neutral_background_2)
         .child(header)

@@ -317,13 +317,13 @@ def select_files_through_gpui(page, file_paths):
     # toolbar and click the fields directly so the test is independent of tab order.
     page.click(280, 72)
     time.sleep(0.5)
-    page.click(500, 223)  # From
+    page.click(500, 200)  # From
     page.type_text("sender@example.test")
-    page.click(500, 291)  # To
+    page.click(500, 268)  # To
     page.type_text("recipient@example.test")
-    page.click(500, 427)  # Subject
+    page.click(500, 445)  # Subject
     page.type_text("GPUI browser attachment E2E")
-    page.click(315, 467)  # Add attachments
+    page.click(315, 486)  # Add attachments
     try:
         chooser = page.wait_event("Page.fileChooserOpened", timeout=10)
         node = {"backendNodeId": chooser["backendNodeId"]}
@@ -345,7 +345,7 @@ def select_files_through_gpui(page, file_paths):
         node = {"nodeId": node_id}
     page.call("DOM.setFileInputFiles", {**node, "files": [str(path) for path in file_paths]})
     time.sleep(0.5)
-    page.click(315, 467)  # open a second picker and cancel it
+    page.click(315, 486)  # open a second picker and cancel it
     page.wait_event("Page.fileChooserOpened", timeout=10)
     page.evaluate("document.querySelector('input[type=file]').dispatchEvent(new Event('cancel'))")
     deadline = time.time() + 5
@@ -357,10 +357,12 @@ def select_files_through_gpui(page, file_paths):
         "Cancelling a second browser file picker removes its temporary input",
         page.evaluate("document.querySelectorAll('input[type=file]').length") == 0,
     )
-    # Focus the body field by its stable location in the 1200x900 test viewport.
-    page.click(400, 530)
+    # Focus the rich-text body editor by its stable location in the 1200x900
+    # test viewport (the iframe starts at y=510; y=580 is inside the editable
+    # content below the formatting toolbar).
+    page.click(400, 580)
     page.type_text("Selected from browser file picker attachment.")
-    page.click(900, 770)
+    page.click(906, 794)
     page.key("Enter", "Enter", 13)
 
 
@@ -601,7 +603,7 @@ def main():
             page.click(90, 137)
             time.sleep(0.75)
             if detail_summary:
-                page.click(450, 204)  # first message row below the grid headers
+                page.click(450, 245)  # first message row below the sort bar
                 deadline = time.time() + 15
                 message_path = f"/api/Messages/{detail_summary['id']}"
                 expected_detail_paths = {
@@ -682,27 +684,27 @@ def main():
                 (Path(tempfile.gettempdir()) / "gpui-message-detail-html.png").write_bytes(
                     base64.b64decode(page.call("Page.captureScreenshot", {"format": "png"})["data"])
                 )
-                html_dark = screenshot_dark_pixels(page, 640, 380, 300, 60)
+                html_dark = screenshot_dark_pixels(page, 640, 310, 300, 60)
                 check(
                     "GPUI HTML preview renders the message body",
                     html_dark > 20,
                     f"dark_pixels={html_dark}",
                 )
-                page.click(782, 300)  # Plain text preview tab
+                page.click(782, 227)  # Plain text preview tab
                 time.sleep(2)
                 page.evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))", await_promise=True)
                 (Path(tempfile.gettempdir()) / "gpui-message-detail.png").write_bytes(
                     base64.b64decode(page.call("Page.captureScreenshot", {"format": "png"})["data"])
                 )
-                plain_dark = screenshot_dark_pixels(page, 640, 320, 300, 60)
+                plain_dark = screenshot_dark_pixels(page, 640, 265, 300, 50)
                 check(
                     "GPUI plain-text preview renders the message body",
                     plain_dark > 20,
                     f"dark_pixels={plain_dark}",
                 )
-                page.click(823, 260)  # Parts detail tab
+                page.click(823, 186)  # Parts detail tab
                 time.sleep(0.5)
-                page.click(750, 380)  # First text/plain part row
+                page.click(750, 285)  # First text/plain part row
                 time.sleep(0.8)
                 part_resources = page.evaluate(
                     "performance.getEntriesByType('resource').map(e=>e.name).filter(u=>u.includes('/part/1/'))"

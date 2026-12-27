@@ -56,8 +56,29 @@ impl DesktopApp {
         self.refresh_sessions(cx);
     }
 
+    fn clear_sessions(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        spawn(tx, async move {
+            let res = api.delete("/api/Sessions/*").await;
+            Msg::ActionDone {
+                ok: res.is_ok(),
+                title: if res.is_ok() { "Sessions cleared".into() } else { "Clear failed".into() },
+                body: res.err().unwrap_or_default(),
+            }
+        });
+        self.selected_session = None;
+        self.session_detail = None;
+        self.session_log.clear();
+        self.sessions_page = 1;
+        self.refresh_sessions(cx);
+    }
+
     pub(crate) fn refresh_logs(&mut self, cx: &mut Context<Self>) {
-        if self.logs_loading { return; }
+        if self.logs_loading {
+            self.logs_refresh_pending = true;
+            return;
+        }
         self.logs_loading = true;
         let api = self.api.clone();
         let tx = self.tx.clone();
@@ -89,6 +110,9 @@ impl DesktopApp {
         let messages_grid = DataGrid::new("messages-grid", &self.grid)
             .accessibility_label("Messages")
             .small()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
             .with_row_height(px(68.))
             .columns([
                 DataGridColumn::new("received", "Received").sortable(true).with_width(px(128.)),
@@ -147,21 +171,18 @@ impl DesktopApp {
                         let warning_trigger: AnyElement = if pending {
                             Spinner::new(format!("warn-pending-{}", cell.row())).small().into_any_element()
                         } else {
-                            let color = if warning_count > 0 {
-                                if m.is_spam == Some(true) { BadgeColor::Danger } else { BadgeColor::Warning }
-                            } else {
-                                BadgeColor::Subtle
-                            };
                             let mut cell_el = h_flex().gap_1().items_center();
                             if warning_count > 0 {
-                                cell_el = cell_el.child(Icon::new(IconName::Warning12Filled).text_color(warning_icon_color));
+                                let color = if m.is_spam == Some(true) { BadgeColor::Danger } else { BadgeColor::Warning };
+                                cell_el = cell_el
+                                    .child(Icon::new(IconName::Warning12Filled).text_color(warning_icon_color))
+                                    .child(
+                                        Badge::new(format!("warn-{}", cell.row()))
+                                            .with_color(color)
+                                            .label(warning_count.to_string())
+                                            .small(),
+                                    );
                             }
-                            cell_el = cell_el.child(
-                                Badge::new(format!("warn-{}", cell.row()))
-                                    .with_color(color)
-                                    .label(warning_count.to_string())
-                                    .small(),
-                            );
                             cell_el.into_any_element()
                         };
                         let tip_message = m.clone();
@@ -214,6 +235,7 @@ impl DesktopApp {
         let relay_available = self.relay_available();
         let has_selected = self.selected_message.is_some();
         let has_mailbox = !self.selected_mailbox.is_empty();
+        let compact_scroll = self.messages_compact_scroll.clone();
         let split_vertical = self.split_vertical;
         let compact = split_pane_width(split_vertical, self.nav_collapsed, window, self.message_list_pane_size) < 620.0;
         let layout_label = if split_vertical { "Left/right" } else { "Top/bottom" };
@@ -294,7 +316,7 @@ impl DesktopApp {
                     ),
             )
             .child(
-                div().flex_1().min_h(px(0.)).px_2()
+                v_flex().flex_1().min_h(px(0.)).min_w(px(0.)).overflow_hidden().px_2()
                     .when_some(self.messages_error.clone(), |el, err| {
                         el.child(MessageBar::new("messages-error", err).with_intent(MessageBarIntent::Error).title("Could not load messages"))
                     })
@@ -376,7 +398,42 @@ impl DesktopApp {
                                 .child(div().w_full().min_w(px(0.)).text_xs().text_color(colors.neutral_foreground_3).text_ellipsis().child(to))
                                 .into_any_element()
                         }).collect();
-                        v_flex().id("messages-compact-list").size_full().min_h(px(0.)).overflow_y_scroll().children(rows).into_any_element()
+                        let sort_header = h_flex().w_full().px_3().py_1().gap_3().items_center()
+                            .border_b_1().border_color(colors.neutral_stroke_2)
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_3).child("Sort"))
+                            .children([(0usize, "Received"), (1, "From"), (2, "To"), (3, "Subject")].map(|(idx, label)| {
+                                let active = self.sort_col == idx;
+                                let arrow = if active { if self.sort_desc { " ▼" } else { " ▲" } } else { "" };
+                                div()
+                                    .id(SharedString::from(format!("compact-sort-{idx}")))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .when(active, |el| el.font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_1))
+                                    .when(!active, |el| el.text_color(colors.neutral_foreground_2))
+                                    .child(format!("{label}{arrow}"))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if this.sort_col == idx {
+                                            this.sort_desc = !this.sort_desc;
+                                        } else {
+                                            this.sort_col = idx;
+                                            this.sort_desc = idx == 0;
+                                        }
+                                        this.page = 1;
+                                        this.refresh_messages(cx);
+                                    }))
+                                    .into_any_element()
+                            }));
+                        v_flex().size_full().min_h(px(0.))
+                            .child(sort_header)
+                            .child(
+                                div().relative().flex_1().min_h(px(0.))
+                                    .child(
+                                        v_flex().id("messages-compact-list").size_full().min_h(px(0.))
+                                            .overflow_y_scroll().track_scroll(&compact_scroll).children(rows),
+                                    )
+                                    .child(vertical_scrollbar("messages-compact-scrollbar", &compact_scroll, cx)),
+                            )
+                            .into_any_element()
                     } else {
                         messages_grid.into_any_element()
                     }),
@@ -500,7 +557,16 @@ impl DesktopApp {
             "source" => {
                 browser_preview::hide();
                 let src = if self.raw_source.is_empty() { "(no source available)".to_string() } else { self.raw_source.clone() };
-                div().p_4().child(div().text_xs().font_family(mono_font_family()).line_height(px(18.)).child(src)).into_any_element()
+                let source_url = format!("{}/api/Messages/{}/source", self.api.base_url().trim_end_matches('/'), encode(&d.id));
+                v_flex().gap_0()
+                    .child(
+                        h_flex().px_4().py_2().border_b_1().border_color(colors.neutral_stroke_2)
+                            .child(Button::new("source-open").small().label("Open")
+                                .disabled(self.raw_source.is_empty())
+                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&source_url)))),
+                    )
+                    .child(render_source_view(&src, d.has_html_body, colors))
+                    .into_any_element()
             }
             "parts" => {
                 browser_preview::hide();
@@ -553,7 +619,13 @@ impl DesktopApp {
                             }).collect();
                             v_flex().gap_0().children(hrows).into_any_element()
                         }
-                        "source" => div().p_4().child(div().text_xs().font_family(mono_font_family()).line_height(px(18.)).child(self.part_source.clone())).into_any_element(),
+                        "source" => {
+                            let is_html = part_headers.iter().any(|h| {
+                                h.name.eq_ignore_ascii_case("Content-Type")
+                                    && h.value.to_ascii_lowercase().trim_start().starts_with("text/html")
+                            });
+                            render_source_view(&self.part_source, is_html, colors)
+                        }
                         "raw" => div().p_4().child(div().text_xs().font_family(mono_font_family()).line_height(px(18.)).child(self.part_raw.clone())).into_any_element(),
                         _ => {
                             if self.part_loading {
@@ -598,7 +670,10 @@ impl DesktopApp {
                     if self.plain_body.is_empty() {
                         empty_preview("This message does not have a plain text body.", colors.neutral_foreground_3)
                     } else {
-                        v_flex().p_5().child(div().max_w(px(840.)).text_sm().line_height(px(22.)).child(self.plain_body.clone())).into_any_element()
+                        v_flex().p_5().child(
+                            div().max_w(px(840.)).text_xs().font_family(mono_font_family())
+                                .line_height(px(20.)).child(self.plain_body.clone()),
+                        ).into_any_element()
                     }
                 } else if self.html_body.is_empty() {
                     browser_preview::hide();
@@ -754,7 +829,8 @@ impl DesktopApp {
                 };
                 let attachments = collect_attachments(&d.parts);
                 let message_id = d.id.clone();
-                let attachment_bar: AnyElement = v_flex().p_4().gap_2().border_b_1().border_color(colors.neutral_stroke_2)
+                let attachment_bar: AnyElement = h_flex().w_full().p_4().gap_2().flex_wrap()
+                    .border_b_1().border_color(colors.neutral_stroke_2)
                     .children(attachments.iter().map(|a| {
                         let url = if !a.url.trim().is_empty() {
                             a.url.clone()
@@ -776,21 +852,37 @@ impl DesktopApp {
         };
 
         let scroll = self.detail_scroll.clone();
+        let meta_muted = colors.neutral_foreground_3;
+        let mut meta_fields: Vec<AnyElement> = Vec::new();
+        if let Some(from) = d.from.clone().filter(|s| !s.trim().is_empty()) {
+            meta_fields.push(compact_meta_text("From", from, meta_muted));
+        }
+        if !d.to.is_empty() {
+            meta_fields.push(compact_meta_recipients("To", &d.to, &d.delivered_to, meta_muted));
+        }
+        if !d.cc.is_empty() {
+            meta_fields.push(compact_meta_recipients("Cc", &d.cc, &d.delivered_to, meta_muted));
+        }
+        if !d.bcc.is_empty() {
+            meta_fields.push(compact_meta_recipients("Bcc", &d.bcc, &d.delivered_to, meta_muted));
+        }
+        meta_fields.push(compact_meta_text("Received", short_date(&d.received_date), meta_muted));
+        if !d.delivered_to.is_empty() {
+            meta_fields.push(compact_meta_text("Delivered to", d.delivered_to.join(", "), meta_muted));
+        }
         v_flex().size_full().min_h(px(0.))
             .child(
-                v_flex().p_4().gap_2().border_b_1().border_color(colors.neutral_stroke_2)
+                v_flex().px_4().py_3().gap_1().border_b_1().border_color(colors.neutral_stroke_2)
                     .child(h_flex().items_start().justify_between().gap_3()
                         .child(div().flex_1().min_w(px(0.)).text_xl().font_weight(FontWeight::SEMIBOLD).child(subject))
                         .child(h_flex().gap_1().items_center()
                             .when(is_spam, |el| el.child(Badge::new("spam-badge").label("Spam").with_color(BadgeColor::Danger)))
                             .when(warning_count > 0, |el| el.child(Badge::new("warnings-badge").label(format!("{warning_count} warning(s)")).with_color(BadgeColor::Warning)))
                             .when(d.secure_connection, |el| el.child(Badge::new("secure-badge").label("TLS").with_color(BadgeColor::Success)))))
-                    .child(detail_line("From", d.from.clone().unwrap_or_default(), colors.neutral_foreground_3))
-                    .child(recipient_line("To", &d.to, &d.delivered_to, colors.neutral_foreground_3))
-                    .when(!d.cc.is_empty(), |el| el.child(recipient_line("Cc", &d.cc, &d.delivered_to, colors.neutral_foreground_3)))
-                    .when(!d.bcc.is_empty(), |el| el.child(recipient_line("Bcc", &d.bcc, &d.delivered_to, colors.neutral_foreground_3)))
-                    .child(detail_line("Received", short_date(&d.received_date), colors.neutral_foreground_3))
-                    .when(!d.delivered_to.is_empty(), |el| el.child(detail_line("Delivered to", d.delivered_to.join(", "), colors.neutral_foreground_3)))
+                    .child(
+                        h_flex().w_full().flex_wrap().items_start().gap_x(px(18.)).gap_y(px(3.))
+                            .children(meta_fields),
+                    )
                     .when_some(d.relay_error.clone().filter(|e| !e.is_empty()), |el, e| el.child(MessageBar::new("relay-error", e).with_intent(MessageBarIntent::Error).title("Message relay error")))
                     .when_some(d.mime_parse_error.clone().filter(|e| !e.is_empty()), |el, e| el.child(MessageBar::new("parse-error", format!("Message parse error: {e}")).with_intent(MessageBarIntent::Error)))
                     .children(d.warnings.iter().enumerate().map(|(i, w)| {
@@ -799,7 +891,7 @@ impl DesktopApp {
                             .into_any_element()
                     }))
                     .child(
-                        h_flex().gap_2().flex_wrap()
+                        h_flex().gap_2().flex_wrap().pt(px(2.))
                             .child(Button::new("reply-btn").small().primary()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/back.svg"), gpui_fluent_ui::Hsla::white()))
                                 .label("Reply").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_reply(false, window, cx))))
@@ -816,16 +908,17 @@ impl DesktopApp {
             )
             .child(div().px_4().border_b_1().border_color(colors.neutral_stroke_2).child(tab_list))
             .child(
-                div().flex_1().min_h(px(0.)).w_full()
+                div().relative().flex_1().min_h(px(0.)).w_full()
                     .on_children_prepainted(|bounds, _, _| {
                         if let Some(clip) = bounds.first().copied() {
                             browser_preview::set_clip_bounds(clip);
                         }
                     })
                     .child(
-                        v_flex().id("detail-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().track_scroll(&scroll)
+                        v_flex().id("detail-scroll").size_full().min_h(px(0.)).overflow_y_scroll().track_scroll(&scroll)
                             .child(body),
-                    ),
+                    )
+                    .child(vertical_scrollbar("detail-scrollbar", &scroll, cx)),
             )
             .into_any_element()
     }
@@ -839,6 +932,9 @@ impl DesktopApp {
         let grid = DataGrid::new("sessions-grid", &self.session_grid)
             .accessibility_label("Sessions")
             .small()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
             .with_row_height(px(68.))
             .columns([
                 DataGridColumn::new("started", "Started").with_width(px(128.)),
@@ -853,10 +949,7 @@ impl DesktopApp {
                 let Some(s) = this.sessions.results.get(cell.row()).cloned() else { return cell.layout("").into_any_element(); };
                 match cell.column() {
                     0 => clamped_cell(cell, short_date(&s.start_date)),
-                    1 => {
-                        let client = s.client_name.clone().filter(|c| !c.is_empty()).or(s.client_address.clone()).unwrap_or_else(|| "Unknown".into());
-                        clamped_cell(cell, client)
-                    }
+                    1 => clamped_cell(cell, session_client_label(&s)),
                     2 => clamped_cell(cell, s.number_of_messages.to_string()),
                     3 => clamped_cell(cell, human_size(s.size)),
                     4 => clamped_cell(cell, s.end_date.as_deref().map(short_date).unwrap_or_else(|| "Active".into())),
@@ -879,6 +972,7 @@ impl DesktopApp {
             }));
 
         let split_vertical = self.split_vertical;
+        let compact_scroll = self.sessions_compact_scroll.clone();
         let compact = split_pane_width(split_vertical, self.nav_collapsed, window, self.session_list_pane_size) < 700.0;
         let layout_label = if split_vertical { "Left/right" } else { "Top/bottom" };
         let layout_a11y = if split_vertical { "Switch to left/right layout" } else { "Switch to top/bottom layout" };
@@ -900,17 +994,16 @@ impl DesktopApp {
                             save_split_vertical(this.split_vertical);
                             cx.notify();
                         })))
+                    .child(Button::new("sessions-clear").small().subtle().label("Clear").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_sessions(cx))))
                     .child(Button::new("sessions-refresh").small().subtle().icon(IconName::ArrowClockwise24).label("Refresh").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_sessions(cx))))))
-            .child(div().flex_1().min_h(px(0.)).px_2()
+            .child(v_flex().flex_1().min_h(px(0.)).min_w(px(0.)).overflow_hidden().px_2()
                 .when_some(self.sessions_error.clone(), |el, e| el.child(MessageBar::new("sessions-error", e).with_intent(MessageBarIntent::Error)))
                 .child(if row_count == 0 {
                     v_flex().size_full().items_center().justify_center().child(div().text_sm().text_color(colors.neutral_foreground_3).child("No SMTP sessions yet")).into_any_element()
                 } else if compact {
                     let rows: Vec<AnyElement> = self.sessions.results.iter().cloned().map(|s| {
                         let selected = self.selected_session.as_deref() == Some(s.id.as_str());
-                        let client = s.client_name.clone().filter(|c| !c.is_empty())
-                            .or(s.client_address.clone())
-                            .unwrap_or_else(|| "Unknown".into());
+                        let client = session_client_label(&s);
                         let status: Option<AnyElement> = if s.terminated_with_error {
                             Some(Badge::new(format!("session-compact-err-{}", s.id)).label("Error").with_color(BadgeColor::Danger).small().into_any_element())
                         } else if s.has_warnings {
@@ -947,25 +1040,60 @@ impl DesktopApp {
                             .child(div().w_full().min_w(px(0.)).text_xs().text_color(colors.neutral_foreground_3).text_ellipsis().child(summary))
                             .into_any_element()
                     }).collect();
-                    v_flex().id("sessions-compact-list").size_full().min_h(px(0.)).overflow_y_scroll().children(rows).into_any_element()
-                } else { grid.into_any_element() }));
+                    div().relative().size_full().min_h(px(0.))
+                        .child(
+                            v_flex().id("sessions-compact-list").size_full().min_h(px(0.))
+                                .overflow_y_scroll().track_scroll(&compact_scroll).children(rows),
+                        )
+                        .child(vertical_scrollbar("sessions-compact-scrollbar", &compact_scroll, cx))
+                        .into_any_element()
+                } else { grid.into_any_element() }))
+            .child({
+                let page_count = self.sessions.page_count.max(1);
+                let has_prev = self.sessions_page > 1;
+                let has_next = self.sessions_page < page_count;
+                let page_label = format!(
+                    "{}-{} of {}  {}  Page {} / {}",
+                    if self.sessions.row_count == 0 { 0 } else { self.sessions.first_row_on_page },
+                    self.sessions.last_row_on_page,
+                    self.sessions.row_count,
+                    '•',
+                    self.sessions.current_page.max(self.sessions_page),
+                    page_count
+                );
+                h_flex().justify_between().items_center().px_3().py_2().border_t_1().border_color(colors.neutral_stroke_2)
+                    .child(div().text_xs().text_color(colors.neutral_foreground_3).child(page_label))
+                    .child(
+                        h_flex().gap_1()
+                            .child(Button::new("sessions-page-prev").small().label("Previous").disabled(!has_prev || self.sessions_loading).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if this.sessions_page > 1 { this.sessions_page -= 1; this.refresh_sessions(cx); }
+                            })))
+                            .child(Button::new("sessions-page-next").small().label("Next").disabled(!has_next || self.sessions_loading).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.sessions_page += 1;
+                                this.refresh_sessions(cx);
+                            }))),
+                    )
+            });
 
         let right: AnyElement = if self.session_loading {
             v_flex().size_full().items_center().justify_center().child(Spinner::new("session-loading").label("Loading session")).into_any_element()
         } else if let Some(d) = self.session_detail.clone() {
-            let log_scroll = ScrollHandle::new();
+            let log_scroll = self.session_log_scroll.clone();
             v_flex().size_full().min_h(px(0.))
                 .child(v_flex().p_4().gap_1().border_b_1().border_color(colors.neutral_stroke_2)
                     .child(h_flex().justify_between().items_center()
                         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Session"))
                         .child(Button::new("session-delete").small().subtle().icon(IconName::Delete).label("Delete").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.delete_session(d.id.clone(), cx)))))
-                    .child(detail_line("Client", d.client_name.clone().filter(|s| !s.is_empty()).or(d.client_address.clone()).unwrap_or_else(|| "Unknown".into()), colors.neutral_foreground_3))
+                    .when_some(d.client_name.clone().filter(|s| !s.is_empty()), |el, name| el.child(detail_line("Client", name, colors.neutral_foreground_3)))
+                    .child(detail_line("Client address", d.client_address.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown".into()), colors.neutral_foreground_3))
                     .child(detail_line("Started", short_date(&d.start_date), colors.neutral_foreground_3))
                     .when_some(d.error.clone(), |el, e| el.child(MessageBar::new("session-error", e).with_intent(MessageBarIntent::Error).title("Session error"))))
                 .child(v_flex().p_4().gap_1().border_b_1().border_color(colors.neutral_stroke_2)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Session log"))
-                    .child(div().id("session-log-scroll").max_h(px(300.)).overflow_y_scroll().track_scroll(&log_scroll)
-                        .child(div().text_xs().font_family(mono_font_family()).line_height(px(18.)).child(if self.session_log.is_empty() { "(no log)".into() } else { self.session_log.clone() }))))
+                    .child(div().relative().w_full().max_h(px(300.))
+                        .child(div().id("session-log-scroll").w_full().max_h(px(300.)).overflow_y_scroll().track_scroll(&log_scroll)
+                            .child(div().text_xs().font_family(mono_font_family()).line_height(px(18.)).child(if self.session_log.is_empty() { "(no log)".into() } else { self.session_log.clone() })))
+                        .child(vertical_scrollbar("session-log-scrollbar", &log_scroll, cx))))
                 .into_any_element()
         } else {
             v_flex().size_full().items_center().justify_center().gap_2()
@@ -1031,10 +1159,11 @@ impl DesktopApp {
                 _ => colors.neutral_foreground_2,
             };
             let text = if e.exception.is_empty() { e.message.clone() } else { format!("{}\n{}", e.message, e.exception) };
+            let source = e.source.strip_prefix("Rnwood.Smtp4dev.").unwrap_or(&e.source);
             h_flex().items_start().gap_2().px_3().py_1().border_b_1().border_color(colors.neutral_stroke_1)
                 .child(div().w(px(138.)).flex_none().text_xs().font_family(mono_font_family()).text_color(colors.neutral_foreground_3).child(short_date(&e.timestamp)))
                 .child(div().w(px(82.)).flex_none().text_xs().font_family(mono_font_family()).font_weight(FontWeight::SEMIBOLD).text_color(level_color).child(e.level.clone()))
-                .child(div().w(px(92.)).flex_none().text_xs().text_color(colors.neutral_foreground_3).child(e.source.clone()))
+                .child(div().w(px(150.)).flex_none().text_xs().text_ellipsis().text_color(colors.neutral_foreground_3).child(source.to_string()))
                 .child(div().flex_1().min_w(px(0.)).text_xs().font_family(mono_font_family()).child(text))
                 .into_any_element()
         }).collect();
@@ -1045,12 +1174,12 @@ impl DesktopApp {
                 h_flex().p_3().gap_2().items_center().border_b_1().border_color(colors.neutral_stroke_2)
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("Server log"))
                     .child(div().flex_1())
-                    .child(SearchBox::new(&self.log_search).small().w(px(220.)).on_change(cx.listener(|this, text: &SharedString, _, cx| {
+                    .child(SearchBox::new(&self.log_search).small().w(px(190.)).on_change(cx.listener(|this, text: &SharedString, _, cx| {
                         if this.log_search_text == text.as_ref() { return; }
                         this.log_search_text = text.to_string();
                         this.refresh_logs(cx);
                     })))
-                    .child(Select::new("log-level-select", &self.log_level_select).small().w(px(130.)).accessibility_label("Log level").options(level_opts).selected_value(self.log_level.clone()).on_change(cx.listener(|this, v: &SharedString, _, cx| {
+                    .child(Select::new("log-level-select", &self.log_level_select).small().w(px(120.)).accessibility_label("Log level").options(level_opts).selected_value(self.log_level.clone()).on_change(cx.listener(|this, v: &SharedString, _, cx| {
                         this.log_level = v.to_string();
                         this.refresh_logs(cx);
                     })))
@@ -1058,6 +1187,16 @@ impl DesktopApp {
                         this.log_source = v.to_string();
                         this.refresh_logs(cx);
                     })))
+                    .child(Checkbox::new("logs-auto-scroll")
+                        .label("Auto-scroll")
+                        .checked(self.log_auto_scroll)
+                        .on_change(cx.listener(|this, state: &CheckboxState, _, cx| {
+                            this.log_auto_scroll = matches!(state, CheckboxState::Checked);
+                            if this.log_auto_scroll {
+                                this.log_scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        })))
                     .child(Button::new("logs-refresh").small().subtle().icon(IconName::ArrowClockwise24).label("Refresh").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_logs(cx))))
                     .child(Button::new("logs-clear").small().subtle().label("Clear").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         let api = this.api.clone();
@@ -1071,9 +1210,13 @@ impl DesktopApp {
             )
             .when_some(self.logs_error.clone(), |el, e| el.child(div().p_3().child(MessageBar::new("logs-error", e).with_intent(MessageBarIntent::Error))))
             .child(
-                v_flex().id("log-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().track_scroll(&scroll)
-                    .when(entries.is_empty(), |el| el.child(div().p_4().text_sm().text_color(colors.neutral_foreground_3).child("No log entries match the current filters.")))
-                    .children(entries),
+                div().relative().flex_1().min_h(px(0.)).w_full()
+                    .child(
+                        v_flex().id("log-scroll").size_full().min_h(px(0.)).overflow_y_scroll().track_scroll(&scroll)
+                            .when(entries.is_empty(), |el| el.child(div().p_4().text_sm().text_color(colors.neutral_foreground_3).child("No log entries match the current filters.")))
+                            .children(entries),
+                    )
+                    .child(vertical_scrollbar("log-scrollbar", &scroll, cx)),
             )
             .into_any_element()
     }
@@ -1081,21 +1224,72 @@ impl DesktopApp {
     // ---------------------------------------------------------------------
     // Compose and relay dialogs
     // ---------------------------------------------------------------------
-    pub(crate) fn render_compose_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_compose_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.fluent().colors;
+        if !self.compose_dialog.is_open() {
+            crate::rich_editor::hide();
+        }
         let title = if self.compose_is_reply { "Reply to message" } else { "New message" };
         let cancel_handle = self.compose_dialog.clone();
+        let use_rich_editor = crate::rich_editor::available(window);
+        let body_editor: AnyElement = if use_rich_editor {
+            let revision = self.compose_editor_revision;
+            let initial_html: std::sync::Arc<str> = self.compose_initial_html.clone().into();
+            let dark = self.effective_dark_mode();
+            div()
+                .w_full()
+                .h(px(260.))
+                .flex_none()
+                .child(
+                    div()
+                        .size_full()
+                        .on_children_prepainted(move |bounds, window, cx| {
+                            if let Some(inner) = bounds.first().copied() {
+                                crate::rich_editor::sync_surface(
+                                    crate::rich_editor::EditorSpec {
+                                        revision,
+                                        initial_html: initial_html.clone(),
+                                        dark,
+                                    },
+                                    inner,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
+                        .child(div().size_full()),
+                )
+                .into_any_element()
+        } else {
+            v_flex().gap_1()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_2).child("Body (HTML)"))
+                .child(Textarea::new(&self.compose_body).accessibility_label("Body").h(px(230.)).w_full())
+                .into_any_element()
+        };
         let dialog = Dialog::new("compose-dialog", &self.compose_dialog)
             .title(title)
             .description("Messages are sent through the configured relay SMTP server.")
             .with_max_width(px(760.))
-            .action(Button::new("compose-cancel").label("Cancel").on_click(move |_, window, cx| cancel_handle.close(window, cx)))
+            .action(Button::new("compose-cancel").label("Cancel").on_click(move |_, window, cx| {
+                crate::rich_editor::hide();
+                cancel_handle.close(window, cx);
+            }))
             .action(Button::new("compose-send").primary().label(if self.compose_sending { "Sending…" } else { "Send" }).disabled(self.compose_sending).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send_compose(window, cx))))
             .child(
                 v_flex().gap_3().min_w(px(0.))
+                    .capture_any_mouse_down(|_, _, _| crate::rich_editor::focus_parent_window())
                     .child(compose_field("From", &self.compose_from))
                     .child(compose_field("To", &self.compose_to))
-                    .child(h_flex().gap_3().items_start().child(div().flex_1().child(compose_field("Cc", &self.compose_cc))).child(div().flex_1().child(compose_field("Bcc", &self.compose_bcc))))
+                    .child(h_flex().gap_3().items_start()
+                        .child(div().flex_1().child(compose_field("Cc", &self.compose_cc)))
+                        .when(self.compose_deliver_to_all, |el| el.child(div().flex_1().child(compose_field("Bcc", &self.compose_bcc)))))
+                    .child(Checkbox::new("compose-deliver-all")
+                        .label("Deliver to all recipients")
+                        .checked(self.compose_deliver_to_all)
+                        .on_change(cx.listener(|this, state: &CheckboxState, _, cx| {
+                            this.compose_deliver_to_all = matches!(state, CheckboxState::Checked);
+                            cx.notify();
+                        })))
                     .child(compose_field("Subject", &self.compose_subject))
                     .child(v_flex().gap_2()
                         .child(h_flex().gap_2().items_center()
@@ -1112,8 +1306,7 @@ impl DesktopApp {
                                     })))
                                     .into_any_element()
                             }))))
-                    .child(v_flex().gap_1().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_2).child("Body (HTML)"))
-                        .child(Textarea::new(&self.compose_body).accessibility_label("Body").h(px(230.)).w_full()))
+                    .child(body_editor)
                     .when_some(self.compose_error.clone(), |el, e| el.child(MessageBar::new("compose-error", e).with_intent(MessageBarIntent::Error))),
             );
         dialog.into_any_element()
@@ -1155,6 +1348,10 @@ impl DesktopApp {
         let ty = help::expression_type_for_field(key);
         let invalid = matches!(self.expr_validation, Some((false, _)));
         let cancel_handle = self.expr_dialog.clone();
+        let (suggestion_prefix, suggestion_prefix_len, suggestions) = {
+            let state = self.expr_editor.read(cx);
+            expression::suggestions_for_expression(ty, &state.value(), state.cursor())
+        };
         let header = v_flex().gap_1()
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(help::expression_title(ty)))
             .child(div().text_xs().text_color(colors.neutral_foreground_2).child(help::expression_description(ty)))
@@ -1167,8 +1364,61 @@ impl DesktopApp {
             Some((false, msg)) => div().text_xs().text_color(colors.status_danger_foreground_1).child(msg.clone()).into_any_element(),
             None => div().into_any_element(),
         };
+        let first_suggestion = if suggestions.is_empty() || suggestion_prefix_len == 0 {
+            None
+        } else {
+            suggestions.first().map(|s| (s.insert.clone(), s.prefix_len))
+        };
+        let suggestions_panel: AnyElement = if suggestions.is_empty() || suggestion_prefix_len == 0 {
+            div().into_any_element()
+        } else {
+            let count = suggestions.len().min(8);
+            let rows: Vec<AnyElement> = suggestions.into_iter().take(8).map(|s| {
+                let insert = s.insert;
+                let prefix_len = s.prefix_len;
+                Button::new(format!("expr-suggestion-{}", s.label))
+                    .small()
+                    .subtle()
+                    .label(if s.detail.is_empty() { s.label } else { format!("{}   {}", s.label, s.detail) })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.apply_expression_completion(insert.clone(), prefix_len, window, cx);
+                    }))
+                    .into_any_element()
+            }).collect();
+            v_flex().gap(px(2.)).p_2().rounded_md()
+                .bg(colors.neutral_background_1)
+                .border_1().border_color(colors.neutral_stroke_1)
+                .child(h_flex().items_center().gap_2().px_1()
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_2).child("Suggestions"))
+                    .child(div().text_xs().font_family(mono_font_family()).text_color(colors.brand_foreground_1).child(suggestion_prefix))
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(colors.neutral_foreground_3).child(format!("{count} suggestion(s)"))))
+                .children(rows)
+                .into_any_element()
+        };
         let left = v_flex().flex_1().min_w(px(0.)).gap_2()
-            .child(Textarea::new(&self.expr_input).accessibility_label("Expression").h(px(240.)).w_full())
+            .child(
+                div().w_full().h(px(240.))
+                    .when_some(first_suggestion, |el, (insert, prefix_len)| {
+                        el.capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            let modifiers = event.keystroke.modifiers;
+                            if !modifiers.modified()
+                                && matches!(event.keystroke.key.as_str(), "tab" | "enter")
+                            {
+                                this.apply_expression_completion(insert.clone(), prefix_len, window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                    })
+                    .child(
+                        Editor::new(&self.expr_editor)
+                            .id("expression-editor")
+                            .accessibility_label("Expression")
+                            .h(px(240.))
+                            .w_full(),
+                    ),
+            )
+            .child(suggestions_panel)
             .child(h_flex().gap_2().items_center()
                 .child(Button::new("expr-validate").small().label("Validate").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.validate_expression_editor(cx))))
                 .child(div().flex_1())
@@ -1252,8 +1502,15 @@ impl DesktopApp {
                 }
             }
         }
-        let help_panel = v_flex().w(px(440.)).flex_none().h(px(360.)).id("expression-help-scroll").overflow_y_scroll().gap_2().p_2().rounded_md().border_1().border_color(colors.neutral_stroke_1)
-            .children(panel).into_any_element();
+        let help_scroll = self.expr_help_scroll.clone();
+        let help_panel = div().relative().w(px(440.)).flex_none().h(px(360.))
+            .child(
+                v_flex().id("expression-help-scroll").size_full().h_full().overflow_y_scroll().track_scroll(&help_scroll)
+                    .gap_2().p_2().rounded_md().border_1().border_color(colors.neutral_stroke_1)
+                    .children(panel),
+            )
+            .child(vertical_scrollbar("expression-help-scrollbar", &help_scroll, cx))
+            .into_any_element();
 
         let dialog = Dialog::new("expression-dialog", &self.expr_dialog)
             .title("JavaScript Expression Editor")
@@ -1480,7 +1737,7 @@ impl DesktopApp {
             .start_action(
                 Button::new("getting-started-docs").label("Documentation")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.open_url("https://smtp4dev.github.io/docs/v3.21.0/");
+                        cx.open_url("https://smtp4dev.github.io/docs/");
                     })),
             )
             .action(
@@ -1642,11 +1899,189 @@ fn render_ui_tabs(
     row.into_any_element()
 }
 
+fn session_client_label(s: &SessionSummary) -> String {
+    s.client_address
+        .clone()
+        .filter(|c| !c.is_empty())
+        .or_else(|| s.client_name.clone().filter(|c| !c.is_empty()))
+        .unwrap_or_else(|| "Unknown".into())
+}
+
 fn detail_line(label: &'static str, value: String, muted: impl Into<gpui_fluent_ui::Hsla>) -> AnyElement {
     h_flex().items_start().gap_2()
         .child(div().w(px(84.)).flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(label))
         .child(div().flex_1().min_w(px(0.)).text_xs().child(value))
         .into_any_element()
+}
+
+fn compact_meta_text(
+    label: &'static str,
+    value: String,
+    muted: impl Into<gpui_fluent_ui::Hsla>,
+) -> AnyElement {
+    h_flex().items_start().gap(px(4.)).min_w(px(0.))
+        .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted.into()).child(format!("{label}:")))
+        .child(div().min_w(px(0.)).text_xs().child(value))
+        .into_any_element()
+}
+
+fn compact_meta_recipients(
+    label: &'static str,
+    recipients: &[String],
+    delivered: &[String],
+    muted: impl Into<gpui_fluent_ui::Hsla>,
+) -> AnyElement {
+    let color = muted.into();
+    let count = recipients.len();
+    h_flex().items_start().gap(px(4.)).min_w(px(0.))
+        .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{label}:")))
+        .child(
+            h_flex().min_w(px(0.)).flex_wrap().gap_x(px(4.)).items_start()
+                .children(recipients.iter().enumerate().map(|(i, r)| {
+                    let is_delivered = delivered.iter().any(|d| d == r);
+                    let text = if i + 1 < count { format!("{r},") } else { r.clone() };
+                    div().text_xs()
+                        .when(is_delivered, |el| el.font_weight(FontWeight::SEMIBOLD))
+                        .child(text)
+                        .into_any_element()
+                })),
+        )
+        .into_any_element()
+}
+
+fn html_highlight_ranges(
+    src: &str,
+    colors: gpui_fluent_ui::tokens::ColorTokens,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    use gpui_fluent_ui::HighlightStyle;
+    let mut ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let style = |color: gpui_fluent_ui::Hsla| HighlightStyle { color: Some(color), ..Default::default() };
+    let tag_color = style(colors.brand_foreground_1);
+    let attr_color = style(colors.palette_berry_foreground_2);
+    let string_color = style(colors.palette_dark_orange_foreground_2);
+    let comment_color = style(colors.neutral_foreground_3);
+    let punct_color = style(colors.neutral_foreground_2);
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            let end = src[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(bytes.len());
+            ranges.push((i..end, comment_color));
+            i = end;
+            continue;
+        }
+        if src[i..].starts_with("<!") || src[i..].starts_with("<?") {
+            let end = src[i..].find('>').map(|p| i + p + 1).unwrap_or(bytes.len());
+            ranges.push((i..end, comment_color));
+            i = end;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'\'' || b == b'"' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        let end = (j + 1).min(bytes.len());
+        let mut k = i;
+        if k < end && bytes[k] == b'<' {
+            ranges.push((k..k + 1, punct_color));
+            k += 1;
+        }
+        if k < end && bytes[k] == b'/' {
+            ranges.push((k..k + 1, punct_color));
+            k += 1;
+        }
+        while k < end && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        let name_start = k;
+        while k < end && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b':' | b'-' | b'_')) {
+            k += 1;
+        }
+        if name_start < k {
+            ranges.push((name_start..k, tag_color));
+        }
+        while k < end {
+            while k < end && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= end {
+                break;
+            }
+            if bytes[k] == b'>' {
+                ranges.push((k..k + 1, punct_color));
+                k += 1;
+                continue;
+            }
+            if bytes[k] == b'/' && k + 1 < end && bytes[k + 1] == b'>' {
+                ranges.push((k..k + 2, punct_color));
+                k += 2;
+                continue;
+            }
+            if bytes[k] == b'=' {
+                ranges.push((k..k + 1, punct_color));
+                k += 1;
+                continue;
+            }
+            let attr_start = k;
+            while k < end && !bytes[k].is_ascii_whitespace() && !matches!(bytes[k], b'=' | b'>' | b'/') {
+                k += 1;
+            }
+            if attr_start < k {
+                ranges.push((attr_start..k, attr_color));
+                continue;
+            }
+            if bytes[k] == b'"' || bytes[k] == b'\'' {
+                let quote = bytes[k];
+                let val_start = k;
+                k += 1;
+                while k < end && bytes[k] != quote {
+                    k += 1;
+                }
+                if k < end {
+                    k += 1;
+                }
+                ranges.push((val_start..k, string_color));
+                continue;
+            }
+            k += 1;
+        }
+        i = end;
+    }
+    ranges.sort_by_key(|(range, _)| range.start);
+    ranges
+}
+
+fn render_source_view(
+    src: &str,
+    is_html: bool,
+    colors: gpui_fluent_ui::tokens::ColorTokens,
+) -> AnyElement {
+    let placeholder = src.is_empty() || src.starts_with("(no source");
+    let text_style = div().text_xs().font_family(mono_font_family()).line_height(px(18.)).min_w(px(0.));
+    if placeholder || !is_html {
+        return div().p_4().child(text_style.child(if src.is_empty() { "(no source available)".to_string() } else { src.to_string() })).into_any_element();
+    }
+    let ranges = html_highlight_ranges(src, colors);
+    div().p_4().child(
+        text_style.child(
+            gpui_fluent_ui::StyledText::new(src.to_string()).with_highlights(ranges),
+        ),
+    ).into_any_element()
 }
 
 fn recipient_line(label: &'static str, recipients: &[String], delivered: &[String], muted: impl Into<gpui_fluent_ui::Hsla>) -> AnyElement {

@@ -104,7 +104,16 @@ try:
 
     r_status, _, r_ct, r_body = request(ref_port, f"{BASE}/api/Version")
     s_status, _, s_ct, s_body = request(rust_port, f"{BASE}/api/Version")
-    check(f"GET {BASE}/api/Version matches", r_status == s_status == 200 and json.loads(r_body) == json.loads(s_body), f"ref={r_body!r} rust={s_body!r}")
+    rv = json.loads(r_body) if r_body else {}
+    sv = json.loads(s_body) if s_body else {}
+    version_ok = (
+        r_status == s_status == 200
+        and set(rv) == set(sv) == {"version", "infoVersion"}
+        and all(isinstance(v, str) and v for v in (*rv.values(), *sv.values()))
+        and sv.get("version", "").startswith("4.")
+        and sv.get("infoVersion", "").startswith("4.")
+    )
+    check(f"GET {BASE}/api/Version matches (Rust reports its own 4.x version)", version_ok, f"ref={r_body!r} rust={s_body!r}")
 
     for path in (f"{BASE}/does-not-exist", f"{BASE}/gpui", f"{BASE}/gpui.html", "/assets/gpui-web/smtp4dev_gpui_web.js"):
         r_status, _, _, _ = request(ref_port, path)

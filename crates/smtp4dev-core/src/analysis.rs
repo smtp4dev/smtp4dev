@@ -451,6 +451,9 @@ if (typeof Array.prototype.toSpliced !== "function") Object.defineProperty(Array
 if (typeof Array.prototype.with !== "function") Object.defineProperty(Array.prototype, "with", { value: function(index, value){ var copy = Array.prototype.slice.call(this); var i = index < 0 ? copy.length + index : index; copy[i] = value; return copy; }, writable: true, configurable: true });
 if (typeof Object.groupBy !== "function") Object.groupBy = function(items, callback){ var out = Object.create(null); var n = 0; for (var item of items) { var key = callback(item, n++); if (!Object.prototype.hasOwnProperty.call(out, key)) out[key] = []; out[key].push(item); } return out; };
 if (typeof Map.groupBy !== "function") Map.groupBy = function(items, callback){ var out = new Map(); var n = 0; for (var item of items) { var key = callback(item, n++); if (!out.has(key)) out.set(key, []); out.get(key).push(item); } return out; };
+// Boa 0.22 does not implement the Annex B String.prototype.substr helper used by
+// htmlparser2 when parsing a doctype / processing instruction.
+if (typeof String.prototype.substr !== "function") Object.defineProperty(String.prototype, "substr", { value: function(start, length){ var s = String(this), size = s.length; var begin = Number(start) || 0; begin = begin < 0 ? Math.max(size + Math.trunc(begin), 0) : Math.min(Math.trunc(begin), size); if (length === undefined) return s.slice(begin); var len = Number(length) || 0; if (len <= 0) return ""; return s.slice(begin, begin + Math.min(Math.trunc(len), size - begin)); }, writable: true, configurable: true });
 "#;
 
 #[derive(Clone, Default)]
@@ -874,5 +877,26 @@ pub fn build_analysis_details(message: &MessageDb, status_override: Option<&str>
         warnings: results.findings,
         checks: results.checks,
         summary,
+    }
+}
+
+#[cfg(test)]
+mod html_checks_tests {
+    use super::HtmlChecksService;
+
+    #[tokio::test]
+    async fn compatibility_check_handles_doctype_declarations() {
+        let service = HtmlChecksService;
+        for html in [
+            "<!doctype html><html><body><p>Hello</p></body></html>",
+            "<!DOCTYPE html><html><body><p>Hello</p></body></html>",
+            "<html><body><p>Hello</p></body></html>",
+        ] {
+            let warnings = service
+                .check_compatibility(html)
+                .await
+                .unwrap_or_else(|error| panic!("compatibility check failed for {html:?}: {error:#}"));
+            let _ = warnings;
+        }
     }
 }

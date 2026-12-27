@@ -3,7 +3,84 @@ use crate::model::ServerLogEntryDto;
 use crate::runtime::HubEvent;
 use chrono::{Local, Utc};
 use parking_lot::Mutex;
+use std::io::IsTerminal;
+use std::sync::OnceLock;
 use tokio::sync::broadcast;
+
+/// Enables ANSI virtual-terminal processing on Windows consoles. Safe to call
+/// repeatedly; does nothing when output is redirected or on other platforms.
+pub fn enable_virtual_terminal() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for handle_id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle: HANDLE = GetStdHandle(handle_id);
+            if handle.is_null() || handle == (-1isize as HANDLE) {
+                continue;
+            }
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                let _ = SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
+fn emoji_supported() -> bool {
+    static EMOJI: OnceLock<bool> = OnceLock::new();
+    *EMOJI.get_or_init(|| {
+        let env = |key: &str| std::env::var(key).unwrap_or_default();
+        let truthy = |value: &str| value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true");
+        if truthy(&env("SMTP4DEV_NO_EMOJI")) {
+            return false;
+        }
+        if truthy(&env("SMTP4DEV_FORCE_EMOJI")) {
+            return true;
+        }
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return false;
+        }
+        if !env("WT_SESSION").is_empty() {
+            return true;
+        }
+        let term_program = env("TERM_PROGRAM");
+        if term_program.to_ascii_lowercase().contains("vscode") {
+            return true;
+        }
+        if !env("ConEmuANSI").is_empty() {
+            return true;
+        }
+        #[cfg(not(windows))]
+        {
+            let term = env("TERM");
+            if term.to_ascii_lowercase().contains("256color") || term.to_ascii_lowercase().contains("truecolor") {
+                return true;
+            }
+            let tp = term_program.to_ascii_lowercase();
+            if tp.contains("apple_terminal") || tp.contains("iterm") {
+                return true;
+            }
+            let lang = env("LANG");
+            let lc_all = env("LC_ALL");
+            if lang.to_ascii_lowercase().contains("utf-8") || lc_all.to_ascii_lowercase().contains("utf-8") {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn console_colors_enabled(quiet_stdout: bool) -> bool {
+    if quiet_stdout {
+        std::io::stderr().is_terminal()
+    } else {
+        std::io::stdout().is_terminal()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -111,16 +188,32 @@ impl ServerLog {
             if exception.is_empty() { String::new() } else { format!("\r\n{exception}") }
         );
         let formatted = format!("{formatted}\r\n");
-        let prefix = match level {
-            Level::Verbose => "[VRB] ",
-            Level::Debug => "[DBG] ",
-            Level::Information => "[INF] ",
-            Level::Warning => "[WRN] ",
-            Level::Error => "[ERR] ",
-            Level::Fatal => "[FTL] ",
+        let use_colors = console_colors_enabled(self.quiet_stdout);
+        let use_emoji = emoji_supported();
+        let (color, prefix) = match level {
+            Level::Verbose => ("\x1b[90m", "[VRB] "),
+            Level::Debug => ("\x1b[90m", "[DBG] "),
+            Level::Information => ("\x1b[36m", "[INF] "),
+            Level::Warning if use_emoji => ("\x1b[33m", "⚠️  "),
+            Level::Warning => ("\x1b[33m", "[WRN] "),
+            Level::Error if use_emoji => ("\x1b[31m", "❌ "),
+            Level::Error => ("\x1b[31m", "[ERR] "),
+            Level::Fatal if use_emoji => ("\x1b[91m", "💀 "),
+            Level::Fatal => ("\x1b[91m", "[FTL] "),
         };
-        let console_message = format!("{prefix}{}", formatted_body.trim_end());
-        let console_exception = exception.clone();
+        let body = formatted_body.trim_end();
+        let console_message = if use_colors {
+            format!("{color}{prefix}{body}\x1b[0m")
+        } else {
+            format!("{prefix}{body}")
+        };
+        let console_exception = if exception.is_empty() {
+            String::new()
+        } else if use_colors {
+            format!("\x1b[31m{exception}\x1b[0m")
+        } else {
+            exception.clone()
+        };
         let entry = ServerLogEntryDto {
             timestamp: now,
             level: level.as_str().to_string(),

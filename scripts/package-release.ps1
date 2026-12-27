@@ -46,6 +46,13 @@ function Copy-CommonContent([string]$Stage) {
     $assets = Join-Path $workspaceRoot "assets"
     Copy-Tree (Join-Path $assets "rspamd-wasi") (Join-Path $Stage "rspamd-wasi")
     Copy-Tree (Join-Path $assets "harper-wasi") (Join-Path $Stage "harper-wasi")
+    # The Windows desktop tray loader looks for assets/icon.ico next to the
+    # executable; include it in every archive so packaged builds use the
+    # smtp4dev icon instead of the generic application fallback.
+    if (Test-Path -LiteralPath (Join-Path $assets "icon.ico")) {
+        New-Item -ItemType Directory -Path (Join-Path $Stage "assets") -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $assets "icon.ico") -Destination (Join-Path $Stage "assets/icon.ico") -Force
+    }
 
     $required = @(
         "appsettings.json",
@@ -171,6 +178,16 @@ try {
 
                 if ($Platform -like "desktop-win-*") {
                     Copy-Item -LiteralPath $DesktopExe -Destination (Join-Path $stage "smtp4dev.exe") -Force
+                    # wry loads WebView2Loader.dll dynamically; ship the matching
+                    # native loader next to the executable.
+                    $archDir = if ($Platform -match 'arm64') { 'arm64' } else { 'x64' }
+                    $loader = Get-ChildItem -Path (Join-Path $workspaceRoot "target") -Recurse -File -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
+                        Where-Object { $_.FullName -match "webview2-com-sys" -and $_.Directory.Name -eq $archDir } |
+                        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if (-not $loader) {
+                        throw "WebView2Loader.dll ($archDir) not found under target/; build the Windows desktop app before packaging"
+                    }
+                    Copy-Item -LiteralPath $loader.FullName -Destination (Join-Path $stage "WebView2Loader.dll") -Force
                     Write-WindowsCmd (Join-Path $stage "Rnwood.Smtp4dev.Desktop.cmd") "smtp4dev.exe"
                     Write-IisWebConfig $stage ".\smtp4dev.exe"
                 } else {

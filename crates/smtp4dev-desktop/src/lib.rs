@@ -4,7 +4,7 @@ pub mod app;
 pub mod browser_preview;
 pub mod html_preview;
 pub mod models;
-#[cfg(windows)]
+pub mod rich_editor;
 pub mod tray;
 
 /// Application asset source: bundled Fluent assets plus the upstream smtp4dev
