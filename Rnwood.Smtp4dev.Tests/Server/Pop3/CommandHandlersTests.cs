@@ -83,6 +83,63 @@ namespace Rnwood.Smtp4dev.Tests.Server.Pop3
         }
 
         [Fact]
+        public async Task PassCommand_Rejects_WrongPassword_When_AuthenticationRequired()
+        {
+            var options = new ServerOptions
+            {
+                AuthenticationRequired = true,
+                Users = new[] { new UserOptions { Username = "userB", Password = "secretB", DefaultMailbox = "MailboxB" } }
+            };
+            var (ctx, ms) = CreateContext(options: options);
+            var handler = new PassCommand();
+
+            ctx.Username = "userB";
+            await handler.ExecuteAsync(ctx, "wrong-password", CancellationToken.None);
+
+            var outStr = ReadOutput(ms);
+            Assert.StartsWith("-ERR", outStr);
+            Assert.False(ctx.Authenticated);
+        }
+
+        [Fact]
+        public async Task PassCommand_Rejects_UnknownUser_When_AuthenticationRequired()
+        {
+            var options = new ServerOptions
+            {
+                AuthenticationRequired = true,
+                Users = new[] { new UserOptions { Username = "userB", Password = "secretB", DefaultMailbox = "MailboxB" } }
+            };
+            var (ctx, ms) = CreateContext(options: options);
+            var handler = new PassCommand();
+
+            ctx.Username = "nosuchuser";
+            await handler.ExecuteAsync(ctx, "anything", CancellationToken.None);
+
+            var outStr = ReadOutput(ms);
+            Assert.StartsWith("-ERR", outStr);
+            Assert.False(ctx.Authenticated);
+        }
+
+        [Fact]
+        public async Task PassCommand_Accepts_CorrectPassword_When_AuthenticationRequired()
+        {
+            var options = new ServerOptions
+            {
+                AuthenticationRequired = true,
+                Users = new[] { new UserOptions { Username = "userB", Password = "secretB", DefaultMailbox = "MailboxB" } }
+            };
+            var (ctx, ms) = CreateContext(options: options);
+            var handler = new PassCommand();
+
+            ctx.Username = "userB";
+            await handler.ExecuteAsync(ctx, "secretB", CancellationToken.None);
+
+            var outStr = ReadOutput(ms);
+            Assert.Contains("+OK", outStr);
+            Assert.True(ctx.Authenticated);
+        }
+
+        [Fact]
         public async Task StatCommand_Requires_Auth_And_Shows_Count_And_Size()
         {
             var repo = new TestMessagesRepository();
