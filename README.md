@@ -16,6 +16,34 @@ Why the move to Rust:
 
 See [RELEASING.md](RELEASING.md) for release channels and upgrade details, and [tests/parity/README.md](tests/parity/README.md) for parity coverage and known limitations.
 
+## Prerequisites
+
+### Standalone Desktop and Server downloads
+The GitHub release archives for Desktop and Server are self-contained: no .NET runtime, Rust toolchain, Docker or external database server is required. They still rely on the operating system components below.
+
+- **Windows x64 / ARM64:** Windows 10 or 11 (64-bit). The Desktop edition requires a Direct3D 11-capable graphics driver and the Microsoft Edge WebView2 Runtime for HTML message preview (included with Windows 11 and current Windows 10; install it separately if missing). The Server edition runs from a terminal and needs no graphical libraries; use the browser UI or the terminal UI (`--tui`).
+- **Linux x64 / ARM64 / ARM 32-bit (glibc builds):** glibc 2.35+ (for example Ubuntu 22.04+ or Debian 12+). The Linux ARM64 Desktop build requires glibc 2.39+ (Ubuntu 24.04+). The **Linux MUSL x64** Server build is the portable option for older or non-glibc distributions such as Alpine. The Desktop edition additionally requires a desktop environment with GTK 3, WebKitGTK 4.1 (`libwebkit2gtk-4.1`, not 4.0), libsoup 3, Vulkan/EGL/OpenGL, and Wayland or X11 libraries (`libwayland-client`, `libwayland-egl`, `libxcb`, `libX11`, `libxkbcommon`, `libxkbcommon-x11`); these libraries are not bundled with the archive. The Server edition has no GUI library requirements.
+- **macOS:** Intel x64 builds target macOS 10.12+ and Apple Silicon ARM64 builds target macOS 11.0+; use a current macOS release. The Desktop edition uses the built-in WKWebView and Metal; no extra webview package is needed.
+
+### Browser web interface
+The browser/WASM UI requires a **WebGPU-capable browser** (current Microsoft Edge or Google Chrome recommended). The SMTP, IMAP and POP3 servers, REST API and terminal UI (`--tui`) do not require a browser or GPU. A browser without WebGPU cannot start the GPUI web canvas.
+
+### Compatibility downloads and package managers
+- **No runtime (`Rnwood.Smtp4dev-noruntime-<tag>.zip`):** requires the **.NET 10 Runtime** (or .NET 10 SDK) on Windows, Linux or macOS. The archive includes the native smtp4dev binaries for supported platforms, but uses the installed .NET runtime to launch them via `dotnet smtp4dev.dll`.
+- **.NET tool (`Rnwood.Smtp4dev`):** requires the **.NET 10 SDK** to install or update (`dotnet tool install -g Rnwood.Smtp4dev` / `dotnet tool update -g Rnwood.Smtp4dev`) and the .NET 10 runtime to run.
+- **WinGet (`Rnwood.Smtp4dev` and `Rnwood.Smtp4dev.Desktop`):** requires Windows 10 or 11 with WinGet (App Installer) available.
+- **Docker:** requires Docker Engine or Docker Desktop. The Linux images run under Linux containers on amd64 or arm64; the Windows images require Windows containers on a compatible host using the `windows-ltsc2019-amd64` or `windows-ltsc2022-amd64` image. No host .NET runtime is needed.
+
+### Building from source
+Requires a current stable Rust toolchain (edition 2024), plus:
+
+- **Windows:** MSVC C++ Build Tools and the Windows SDK, including `fxc.exe` for GPUI shaders.
+- **Linux Desktop:** `pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev libxdo-dev` (Ubuntu 22.04 package names).
+- **macOS:** Xcode Command Line Tools.
+- **Web UI bundle:** the `wasm32-unknown-unknown` Rust target and matching `wasm-bindgen-cli` 0.2.131.
+- **Compatibility launcher / `noruntime` packaging:** .NET 10 SDK.
+- CI/test scripts also use Python 3, PowerShell 7 and Docker for container validation.
+
 smtp4dev supports many advanced features:
 - OpenAPI/Swagger API and SignalR notifications
 - SMTP with TLS (`StartTls`/`ImplicitTls`), `AUTH PLAIN`/`LOGIN`/`CRAM-MD5`/`XOAUTH2`/`SCRAM-SHA-256`/`SCRAM-SHA-1`/`ANONYMOUS`, `8BITMIME`, `SMTPUTF8`, early `SIZE` enforcement, `PIPELINING`, `CHUNKING`/`BDAT`, `DSN`, `ENHANCEDSTATUSCODES`, and `VRFY`/`EXPN`/`HELP`
