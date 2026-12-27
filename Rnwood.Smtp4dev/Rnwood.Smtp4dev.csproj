@@ -316,10 +316,10 @@
 
     <MakeDir Condition="'$(_WasmtimeFetchMusl)' == 'true' Or '$(_WasmtimeFetchArm)' == 'true'" Directories="$(_WasmtimeExtraNativeRoot)" />
 
-    <DownloadFile Condition="'$(_WasmtimeFetchMusl)' == 'true' And !Exists('$(_WasmtimeMuslLibrary)')"
-                  SourceUrl="$(_WasmtimeReleaseBaseUrl)/$(_WasmtimeMuslArchiveName).tar.xz"
-                  DestinationFolder="$(_WasmtimeExtraNativeRoot)"
-                  SkipUnchangedFiles="true" />
+    <Exec Condition="'$(_WasmtimeFetchMusl)' == 'true' And !Exists('$(_WasmtimeMuslLibrary)')"
+          Command="curl -fL --retry 5 --retry-delay 2 --connect-timeout 30 -o &quot;$(_WasmtimeMuslArchive)&quot; &quot;$(_WasmtimeReleaseBaseUrl)/$(_WasmtimeMuslArchiveName).tar.xz&quot;"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low" />
     <Exec Condition="'$(_WasmtimeFetchMusl)' == 'true' And !Exists('$(_WasmtimeMuslLibrary)')"
           Command="tar -xf &quot;$(_WasmtimeMuslArchive)&quot; -C &quot;$(_WasmtimeExtraNativeRoot)&quot;"
           StandardOutputImportance="Low"
@@ -329,10 +329,10 @@
           DestinationFiles="$(_WasmtimeMuslDestination)"
           SkipUnchangedFiles="true" />
 
-    <DownloadFile Condition="'$(_WasmtimeFetchArm)' == 'true' And !Exists('$(_WasmtimeArmLibrary)')"
-                  SourceUrl="$(_WasmtimeReleaseBaseUrl)/$(_WasmtimeArmArchiveName).tar.xz"
-                  DestinationFolder="$(_WasmtimeExtraNativeRoot)"
-                  SkipUnchangedFiles="true" />
+    <Exec Condition="'$(_WasmtimeFetchArm)' == 'true' And !Exists('$(_WasmtimeArmLibrary)')"
+          Command="curl -fL --retry 5 --retry-delay 2 --connect-timeout 30 -o &quot;$(_WasmtimeArmArchive)&quot; &quot;$(_WasmtimeReleaseBaseUrl)/$(_WasmtimeArmArchiveName).tar.xz&quot;"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low" />
     <Exec Condition="'$(_WasmtimeFetchArm)' == 'true' And !Exists('$(_WasmtimeArmLibrary)')"
           Command="tar -xf &quot;$(_WasmtimeArmArchive)&quot; -C &quot;$(_WasmtimeExtraNativeRoot)&quot;"
           StandardOutputImportance="Low"
