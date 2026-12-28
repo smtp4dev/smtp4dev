@@ -258,7 +258,7 @@ fn read_exact_or_eof(reader: &mut impl std::io::Read, buf: &mut [u8]) -> Result<
     Ok(filled)
 }
 
-/// Unpack the simple language-data stream produced by `build-languagetool-wasi.ps1`:
+/// Unpack the simple language-data stream produced by the `languagetool-wasi` build script:
 /// repeated `[u32 little-endian path length][u32 little-endian data length][path][data]`.
 fn unpack_data_pack(source: &Path, dest: &Path) -> Result<()> {
     let file = std::fs::File::open(source).with_context(|| format!("Opening {}", source.display()))?;
