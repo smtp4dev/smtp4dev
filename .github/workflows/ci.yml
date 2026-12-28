@@ -735,6 +735,16 @@ jobs:
       - init
       - test_workspace
       - build_server
+      - test_parity
+    # Publishing builds push this image, so they need the parity job. Other builds
+    # still build and verify the image when parity fails.
+    if: >-
+      ${{ !cancelled()
+      && needs.init.result == 'success'
+      && needs.test_workspace.result == 'success'
+      && needs.build_server.result == 'success'
+      && (needs.test_parity.result == 'success'
+      || (needs.init.outputs.is_release_build != 'true' && needs.init.outputs.is_ci_build != 'true')) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -798,6 +808,16 @@ jobs:
       - init
       - test_workspace
       - build_server
+      - test_parity
+    # Publishing builds push this image, so they need the parity job. Other builds
+    # still build and verify the image when parity fails.
+    if: >-
+      ${{ !cancelled()
+      && needs.init.result == 'success'
+      && needs.test_workspace.result == 'success'
+      && needs.build_server.result == 'success'
+      && (needs.test_parity.result == 'success'
+      || (needs.init.outputs.is_release_build != 'true' && needs.init.outputs.is_ci_build != 'true')) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -845,6 +865,16 @@ jobs:
       - init
       - test_workspace
       - build_server
+      - test_parity
+    # Publishing builds push this image, so they need the parity job. Other builds
+    # still build and verify the image when parity fails.
+    if: >-
+      ${{ !cancelled()
+      && needs.init.result == 'success'
+      && needs.test_workspace.result == 'success'
+      && needs.build_server.result == 'success'
+      && (needs.test_parity.result == 'success'
+      || (needs.init.outputs.is_release_build != 'true' && needs.init.outputs.is_ci_build != 'true')) }}
     runs-on: windows-2022
     steps:
       - name: Checkout
@@ -922,6 +952,7 @@ jobs:
     name: Docker Create Manifest
     needs:
       - init
+      - test_parity
       - docker_build_linux
       - docker_build_linux_arm64
       - docker_build_windows
@@ -952,6 +983,7 @@ jobs:
     needs:
       - init
       - test_workspace
+      - test_parity
       - build_server
       - build_desktop
       - build_global_tool
@@ -1077,6 +1109,7 @@ jobs:
     name: Docker Release Tag - Linux
     needs:
       - init
+      - test_parity
       - build_server
       - build_desktop
       - build_global_tool
@@ -1131,6 +1164,7 @@ jobs:
     needs:
       - init
       - test_workspace
+      - test_parity
       - docker_release_tag_linux
     if: ${{ success() && (needs.init.outputs.is_release_build == 'true' || needs.init.outputs.is_ci_build == 'true') }}
     runs-on: ubuntu-22.04
