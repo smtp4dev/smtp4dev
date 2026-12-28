@@ -46,7 +46,8 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
-def get_json(url, timeout=5):
+# The first query on a loaded CI runner can take more than a few seconds.
+def get_json(url, timeout=30):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return r.status, json.loads(r.read().decode("utf-8"))
 
