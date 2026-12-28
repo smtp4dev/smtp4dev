@@ -6,7 +6,6 @@ using System.Security.Authentication;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Ardalis.GuardClauses;
-using Esprima.Ast;
 using LumiSoft.Net;
 
 namespace Rnwood.Smtp4dev.Server.Settings
@@ -14,6 +13,7 @@ namespace Rnwood.Smtp4dev.Server.Settings
     public record ServerOptionsSource
     {
         public string Urls { get; set; }
+        public string PublicOrigin { get; set; }
 
         public int? Port { get; set; }
         public bool? AllowRemoteConnections { get; set; }
@@ -75,6 +75,10 @@ namespace Rnwood.Smtp4dev.Server.Settings
         public bool? DisableHtmlValidation { get; set; }
 
         public bool? DisableHtmlCompatibilityCheck { get; set; }
+
+        public bool? SpamScoringEnabled { get; set; }
+
+        public string SpamScoringConfigPath { get; set; }
 
         public long? MaxMessageSize { get; set; }
 

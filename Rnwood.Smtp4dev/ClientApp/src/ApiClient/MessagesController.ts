@@ -4,6 +4,7 @@ import FileStreamResult from './FileStreamResult';
 import MessageRelayOptions from './MessageRelayOptions';
 import axios from "axios";
 import PagedResult from './PagedResult';
+import type { MessageAnalysisDetails } from './MessageAnalysis';
 
 export default class MessagesController {
 
@@ -191,6 +192,46 @@ export default class MessagesController {
     public async getMessagePlainText(id: string): Promise<string> {
 
         return (await axios.get(this.getMessagePlainText_url(id), null || undefined)).data as string;
+    }
+
+    // get: api/Messages/${encodeURIComponent(id)}/analysis
+    public getMessageAnalysis_url(id: string): string {
+        return `${this.apiBaseUrl}/${encodeURIComponent(id)}/analysis`;
+    }
+
+    public async getMessageAnalysis(id: string): Promise<MessageAnalysisDetails> {
+        return (await axios.get(this.getMessageAnalysis_url(id), null || undefined)).data as MessageAnalysisDetails;
+    }
+
+    public async requestMessageAnalysis(id: string): Promise<MessageAnalysisDetails> {
+        return (await axios.post(this.getMessageAnalysis_url(id), null || undefined)).data as MessageAnalysisDetails;
+    }
+
+    // get: api/Messages/${encodeURIComponent(id)}/grammar
+    public getMessageGrammar_url(id: string): string {
+        return `${this.apiBaseUrl}/${encodeURIComponent(id)}/grammar`;
+    }
+
+    public async getMessageGrammar(id: string): Promise<{ status?: string; error?: string | null; lints: any[]; count: number }> {
+        return (await axios.get(this.getMessageGrammar_url(id), null || undefined)).data;
+    }
+
+    // get: api/Messages/${encodeURIComponent(id)}/html-compatibility
+    public getMessageHtmlCompatibility_url(id: string): string {
+        return `${this.apiBaseUrl}/${encodeURIComponent(id)}/html-compatibility`;
+    }
+
+    public async getMessageHtmlCompatibility(id: string): Promise<any[]> {
+        return (await axios.get(this.getMessageHtmlCompatibility_url(id), null || undefined)).data as any[];
+    }
+
+    // get: api/Messages/${encodeURIComponent(id)}/html-validation
+    public getMessageHtmlValidation_url(id: string): string {
+        return `${this.apiBaseUrl}/${encodeURIComponent(id)}/html-validation`;
+    }
+
+    public async getMessageHtmlValidation(id: string): Promise<any[]> {
+        return (await axios.get(this.getMessageHtmlValidation_url(id), null || undefined)).data as any[];
     }
 
     // delete: api/Messages/${encodeURIComponent(id)}  

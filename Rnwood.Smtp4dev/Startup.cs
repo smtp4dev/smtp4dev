@@ -260,6 +260,13 @@ namespace Rnwood.Smtp4dev
             services.AddSingleton<ITaskQueue, TaskQueue>();
             services.AddSingleton<ScriptingHost>();
             services.AddScoped<MimeProcessingService>();
+            services.AddSingleton<RspamdService>();
+            services.AddSingleton<HarperService>();
+            services.AddSingleton<ServerHtmlChecksService>();
+            services.AddSingleton<MessageAnalysisQueue>();
+            services.AddScoped<MessageAnalysisRunner>();
+            services.AddScoped<MessageAnalysisService>();
+            services.AddHostedService<MessageAnalysisWorker>();
             services.AddSingleton(Program.ServerLogService);
 
             services.AddSingleton<Func<RelayOptions, SmtpClient>>(relayOptions =>
