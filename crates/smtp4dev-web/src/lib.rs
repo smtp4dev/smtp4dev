@@ -351,6 +351,55 @@ fn browser_request_same_origin(origin_header: &str, referer_header: &str, expect
     true
 }
 
+/// Decides a protected request from the headers a browser attaches to it.
+/// Page scripts cannot set `Sec-Fetch-Site`, and the browser computes it from
+/// the address it actually used, so it holds behind proxies that terminate HTTPS
+/// or rewrite `Host`. `scheme` and `host` describe the request as received here.
+fn browser_request_allowed(
+    sec_fetch_site: &str,
+    origin_header: &str,
+    referer_header: &str,
+    scheme: &str,
+    host: &str,
+    public_origin: Option<&str>,
+) -> bool {
+    match sec_fetch_site.to_ascii_lowercase().as_str() {
+        "same-origin" => true,
+        // Another site, or a sibling host or port: only the configured origin.
+        "cross-site" | "same-site" => public_origin
+            .and_then(parse_public_origin)
+            .zip(parse_origin_url(origin_header))
+            .is_some_and(|(public, origin)| same_origin_url(&origin, &public)),
+        // Absent (older browsers, plain HTTP, WebSockets, non-browser clients),
+        // "none" (typed or bookmarked by the user) or unknown: compare origins.
+        _ => {
+            (origin_header.is_empty() && referer_header.is_empty())
+                || expected_origin(scheme, host, public_origin)
+                    .is_some_and(|expected| browser_request_same_origin(origin_header, referer_header, &expected))
+        }
+    }
+}
+
+/// Chromium sends no `Sec-Fetch-Site` on WebSocket handshakes, and a proxy that
+/// terminates HTTPS hides the scheme, so such a handshake is matched on host and
+/// port only (80, 443 and no port being equal), or against `PublicOrigin`.
+fn websocket_origin_allowed(origin_header: &str, host: &str, public_origin: Option<&str>) -> bool {
+    let Some(origin) = parse_origin_url(origin_header) else {
+        return false;
+    };
+    if public_origin
+        .and_then(parse_public_origin)
+        .is_some_and(|public| same_origin_url(&origin, &public))
+    {
+        return true;
+    }
+    let Ok(target) = url::Url::parse(&format!("http://{host}")) else {
+        return false;
+    };
+    let port = |url: &url::Url| url.port().filter(|port| !matches!(port, 80 | 443));
+    origin.host_str() == target.host_str() && port(&origin) == port(&target)
+}
+
 /// Whether a request must pass the origin check. `path` is the normalized path,
 /// including any BasePath.
 fn needs_origin_check(method: &axum::http::Method, path: &str) -> bool {
@@ -367,63 +416,59 @@ fn needs_origin_check(method: &axum::http::Method, path: &str) -> bool {
         || (path.contains("/api/Messages/") && path.ends_with("/analysis"))
 }
 
-/// Rejects browser-initiated cross-site state changes. Requests without
+/// Applies the origin rules to a protected request, logging any refusal.
+fn passes_origin_check(state: &AppState, req: &Request, public_origin: Option<&str>) -> bool {
+    let header_text = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
+    let sec_fetch_site = header_text("sec-fetch-site");
+    let origin_header = header_text("origin");
+    let referer_header = header_text("referer");
+    let (scheme, host) = request_target(req);
+    let websocket = req.method() == axum::http::Method::GET && req.uri().path().ends_with("/hubs/notifications");
+    let allowed = if websocket && sec_fetch_site.is_empty() && !origin_header.is_empty() {
+        websocket_origin_allowed(origin_header, host, public_origin)
+    } else {
+        browser_request_allowed(sec_fetch_site, origin_header, referer_header, scheme, host, public_origin)
+    };
+    if allowed {
+        return true;
+    }
+    if public_origin.is_some_and(|value| parse_public_origin(value).is_none()) {
+        state.log.error("Csrf", "ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
+    }
+    // Only the origins are logged: a Referer path or query may be sensitive.
+    let describe = |value: &str| match parse_origin_url(value) {
+        Some(url) => url.origin().ascii_serialization(),
+        None if value.is_empty() => "none".to_string(),
+        None => "opaque or invalid".to_string(),
+    };
+    let expected = expected_origin(scheme, host, public_origin)
+        .map_or_else(|| "unknown".to_string(), |url| url.origin().ascii_serialization());
+    state.log.warn(
+        "Csrf",
+        format!(
+            "Rejected cross-origin request (Origin: {}, Referer: {}, Sec-Fetch-Site: {}, expected: {expected}). Behind a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
+            describe(origin_header),
+            describe(referer_header),
+            if sec_fetch_site.is_empty() { "none sent" } else { sec_fetch_site },
+        ),
+    );
+    false
+}
+
+/// Rejects browser-initiated cross-origin state changes. Requests without
 /// Origin/Referer/Sec-Fetch-Site (CLI, SDK, desktop client) remain allowed.
 async fn csrf_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if !needs_origin_check(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
-    let forbidden = || {
-        let mut resp = Response::new(Body::from("Cross-site request forbidden"));
-        *resp.status_mut() = StatusCode::FORBIDDEN;
-        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-        resp
-    };
     let public_origin = {
         state.settings.read().await.server.public_origin.clone()
     };
-    let (host, scheme, origin_header, referer_header, sec_fetch_site) = {
-        let headers = req.headers();
-        let (scheme, host) = request_target(&req);
-        let (scheme, host) = (scheme.to_string(), host.to_string());
-        let origin = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
-        let referer = headers.get(header::REFERER).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
-        let sec_fetch_site = headers
-            .get(header::HeaderName::from_static("sec-fetch-site"))
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        (host, scheme, origin, referer, sec_fetch_site)
-    };
-    if sec_fetch_site.eq_ignore_ascii_case("cross-site") {
-        return forbidden();
-    }
-    if origin_header.is_empty() && referer_header.is_empty() {
-        return next.run(req).await;
-    }
-    let Some(expected) = expected_origin(&scheme, &host, public_origin.as_deref()) else {
-        if public_origin.as_deref().is_some_and(|value| !value.trim().is_empty()) {
-            state.log.error("Csrf", "ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
-        }
-        return forbidden();
-    };
-    if !browser_request_same_origin(&origin_header, &referer_header, &expected) {
-        // Only the origins are logged: a Referer path or query may be sensitive.
-        let describe = |value: &str| match parse_origin_url(value) {
-            Some(url) => url.origin().ascii_serialization(),
-            None if value.is_empty() => "none".to_string(),
-            None => "opaque or invalid".to_string(),
-        };
-        state.log.warn(
-            "Csrf",
-            format!(
-                "Rejected cross-origin request (Origin: {}, Referer: {}, expected: {}). Behind a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
-                describe(&origin_header),
-                describe(&referer_header),
-                expected.origin().ascii_serialization()
-            ),
-        );
-        return forbidden();
+    if !passes_origin_check(&state, &req, public_origin.as_deref()) {
+        let mut resp = Response::new(Body::from("Cross-site request forbidden"));
+        *resp.status_mut() = StatusCode::FORBIDDEN;
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        return resp;
     }
     next.run(req).await
 }
@@ -725,9 +770,79 @@ mod path_normalization_tests {
 
 #[cfg(test)]
 mod csrf_tests {
-    use super::{browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_target, TlsConnection};
+    use super::{browser_request_allowed, websocket_origin_allowed, browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_target, TlsConnection};
     use axum::body::Body;
     use axum::extract::Request;
+
+    /// The server sees plain HTTP and an internal Host, as behind a proxy.
+    fn allowed(site: &str, origin: &str, referer: &str, public_origin: Option<&str>) -> bool {
+        browser_request_allowed(site, origin, referer, "http", "smtp4dev:5000", public_origin)
+    }
+
+    #[test]
+    fn same_origin_fetch_metadata_works_behind_an_https_proxy_without_public_origin() {
+        let browser = "https://mail.example";
+        assert!(allowed("same-origin", browser, "", None));
+        assert!(allowed("Same-Origin", "", "", None));
+        // The same request from a browser that sends no fetch metadata.
+        assert!(!allowed("", browser, "", None));
+        assert!(allowed("", browser, "", Some(browser)));
+    }
+
+    #[test]
+    fn same_site_and_cross_site_require_the_public_origin() {
+        let internal = "http://smtp4dev:5000";
+        for site in ["same-site", "cross-site"] {
+            // Even an Origin that matches the request as received is refused.
+            assert!(!allowed(site, internal, "", None), "{site}");
+            assert!(!allowed(site, "", "", None), "{site}");
+            assert!(!allowed(site, "https://evil.example", "", Some("https://mail.example")), "{site}");
+            assert!(!allowed(site, "", "https://mail.example/", Some("https://mail.example")), "{site}");
+            assert!(!allowed(site, "https://mail.example", "", Some("https://mail.example/path")), "{site}");
+            assert!(allowed(site, "https://mail.example", "", Some("https://mail.example")), "{site}");
+        }
+    }
+
+    #[test]
+    fn none_absent_and_unknown_fetch_metadata_compare_origins() {
+        for site in ["none", "", "something-new"] {
+            assert!(allowed(site, "", "", None), "{site}");
+            assert!(allowed(site, "http://smtp4dev:5000", "", None), "{site}");
+            assert!(allowed(site, "", "http://smtp4dev:5000/page", None), "{site}");
+            assert!(!allowed(site, "http://evil.example", "", None), "{site}");
+            assert!(!allowed(site, "null", "", None), "{site}");
+            assert!(!allowed(site, "", "http://evil.example/page", None), "{site}");
+        }
+    }
+
+    #[test]
+    fn websocket_without_fetch_metadata_matches_host_and_port_but_not_scheme() {
+        for (origin, host) in [
+            ("https://mail.example", "mail.example"),
+            ("https://MAIL.example", "mail.example:443"),
+            ("https://mail.example", "mail.example:80"),
+            ("http://mail.example:80", "mail.example"),
+            ("http://127.0.0.1:5000", "127.0.0.1:5000"),
+            ("https://127.0.0.1:5000", "127.0.0.1:5000"),
+            ("https://[::1]:5000", "[::1]:5000"),
+        ] {
+            assert!(websocket_origin_allowed(origin, host, None), "{origin} {host}");
+        }
+        for (origin, host) in [
+            ("https://evil.example", "mail.example"),
+            ("https://sub.mail.example", "mail.example"),
+            ("http://127.0.0.1:5001", "127.0.0.1:5000"),
+            ("https://mail.example", "mail.example:8443"),
+            ("https://mail.example", "smtp4dev:5000"),
+            ("https://mail.example", ""),
+            ("null", "mail.example"),
+        ] {
+            assert!(!websocket_origin_allowed(origin, host, None), "{origin} {host}");
+        }
+        let public = Some("https://mail.example");
+        assert!(websocket_origin_allowed("https://mail.example", "smtp4dev:5000", public));
+        assert!(!websocket_origin_allowed("http://mail.example:8080", "smtp4dev:5000", public));
+    }
 
     #[test]
     fn origin_check_covers_writes_and_state_changing_reads() {

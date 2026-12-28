@@ -166,6 +166,17 @@ def test_https_origin_checks():
                 stop(proc, log)
 
 
+def websocket_status(web_port, path, headers, host=None):
+    lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    with socket.create_connection(("127.0.0.1", web_port), timeout=5) as sock:
+        sock.sendall((
+            f"GET {path} HTTP/1.1\r\nHost: {host or f'127.0.0.1:{web_port}'}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+            f"{lines}\r\n").encode())
+        return sock.recv(64).split(b" ")[1]
+
+
 def test_csrf_every_endpoint():
     """No browser page from another origin may change state (#2163, #2219)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -217,6 +228,9 @@ def test_csrf_every_endpoint():
                 "opaque Origin": {"Origin": "null"},
                 "foreign Referer": {"Referer": "http://evil.example/page"},
                 "cross-site fetch metadata": {"Sec-Fetch-Site": "cross-site"},
+                "cross-site despite own Origin": {"Sec-Fetch-Site": "cross-site", "Origin": f"http://127.0.0.1:{web_port}"},
+                "same-site despite own Origin": {"Sec-Fetch-Site": "same-site", "Origin": f"http://127.0.0.1:{web_port}"},
+                "none with a foreign Origin": {"Sec-Fetch-Site": "none", "Origin": "http://evil.example"},
             }
             ordered = sorted(operations)
             for label, headers in cross_origin.items():
@@ -229,27 +243,53 @@ def test_csrf_every_endpoint():
             # Deletes run last so that the other calls still have a message to act on.
             ordered = sorted(operations, key=lambda op: op[0] == "DELETE")
             own = f"http://127.0.0.1:{web_port}"
-            for label, headers in (("same origin", {"Origin": own}), ("no Origin or Referer", {})):
+            # The server sees http and its own Host, as behind an HTTPS proxy that rewrites Host.
+            proxied = {"Origin": "https://mail.example", "Sec-Fetch-Site": "same-origin"}
+            for label, headers in (("same origin", {"Origin": own}), ("no Origin or Referer", {}),
+                                   ("same-origin via a proxy, no PublicOrigin", proxied),
+                                   ("user-initiated (none)", {"Sec-Fetch-Site": "none"})):
                 blocked = [(m, p, s) for m, p in ordered
                            for s in [call(m, p.replace("{id}", message_id), headers)] if s in (401, 403)]
                 check(f"every state-changing endpoint accepts: {label}", not blocked, repr(blocked))
 
-            def websocket_status(extra):
-                headers = "".join(f"{k}: {v}\r\n" for k, v in dict(auth, **extra).items())
-                with socket.create_connection(("127.0.0.1", web_port), timeout=5) as sock:
-                    sock.sendall((
-                        f"GET /smtp4dev/HUBS/Notifications/ HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\n"
-                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
-                        f"{headers}\r\n").encode())
-                    return sock.recv(64).split(b" ")[1]
-
             for label, headers, status in (
                     ("foreign origin is refused", {"Origin": "http://evil.example"}, b"403"),
                     ("same origin is accepted", {"Origin": own}, b"101"),
-                    ("client without Origin is accepted", {}, b"101")):
-                actual = websocket_status(headers)
+                    ("client without Origin is accepted", {}, b"101"),
+                    ("same-origin via a proxy is accepted", proxied, b"101"),
+                    ("cross-site is refused", {"Origin": own, "Sec-Fetch-Site": "cross-site"}, b"403"),
+                    ("same-site is refused", {"Origin": own, "Sec-Fetch-Site": "same-site"}, b"403"),
+                    # Chromium sends no fetch metadata here: host and port must match, whatever the scheme.
+                    ("https proxy preserving Host is accepted", {"Origin": own.replace("http:", "https:")}, b"101"),
+                    ("rewritten Host without PublicOrigin is refused", {"Origin": "https://mail.example"}, b"403")):
+                actual = websocket_status(web_port, "/smtp4dev/HUBS/Notifications/", dict(auth, **headers))
                 check(f"notifications WebSocket: {label}", actual == status, repr(actual))
+        finally:
+            stop(proc, log)
+
+
+def test_public_origin():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        public = "https://mail.example"
+        env = dict(clean_env(tmp), ServerOptions__PublicOrigin=public)
+        proc, log, base, web_port = start_server(
+            RUST_CWD, data_dir, ["--baseappdatapath", str(data_dir)], env, tmp / "public.log")
+        try:
+            def delete_log(headers):
+                return request(base, "/api/ServerLog", method="DELETE", headers=headers)[0]
+
+            for site in (None, "same-site", "cross-site"):
+                metadata = {"Sec-Fetch-Site": site} if site else {}
+                check(f"PublicOrigin is accepted (Sec-Fetch-Site: {site})",
+                      delete_log(dict(metadata, Origin=public)) == 200)
+                check(f"another origin is rejected despite PublicOrigin (Sec-Fetch-Site: {site})",
+                      delete_log(dict(metadata, Origin="https://evil.example")) == 403)
+            for origin, status in ((public, b"101"), ("https://evil.example", b"403")):
+                actual = websocket_status(web_port, "/hubs/notifications", {"Origin": origin}, host="smtp4dev:5000")
+                check(f"WebSocket with rewritten Host and PublicOrigin: {origin}", actual == status, repr(actual))
         finally:
             stop(proc, log)
 
@@ -682,6 +722,7 @@ def main():
     test_auth_basepath_and_ipv6()
     test_https_origin_checks()
     test_csrf_every_endpoint()
+    test_public_origin()
     test_api_compatibility_edges()
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
     return 1 if failures else 0
