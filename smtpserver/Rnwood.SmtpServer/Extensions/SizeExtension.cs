@@ -63,7 +63,7 @@ public class SizeExtension : IExtension
         {
             if (key.Equals("SIZE", StringComparison.OrdinalIgnoreCase))
             {
-                if (long.TryParse(value, out long messageSize) && messageSize > 0)
+                if (long.TryParse(value, out long messageSize) && messageSize >= 0)
                 {
                     connection.CurrentMessage.DeclaredMessageSize = messageSize;
                     
