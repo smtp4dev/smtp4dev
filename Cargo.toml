@@ -50,6 +50,17 @@ uuid = { version = "1", features = ["v4", "serde"] }
 debug = 1
 opt-level = 0
 
+# The WASM compiler is unusably slow unoptimised: compiling the bundled Rspamd and
+# LanguageTool scanners takes minutes, which times out tests that wait for
+# message analysis. Optimise just the compiler crates in debug builds.
+[profile.dev.package]
+cranelift-codegen = { opt-level = 3 }
+cranelift-frontend = { opt-level = 3 }
+regalloc2 = { opt-level = 3 }
+wasmparser = { opt-level = 3 }
+wasmtime-environ = { opt-level = 3 }
+wasmtime-internal-cranelift = { opt-level = 3 }
+
 [profile.release]
 strip = true
 lto = "thin"
