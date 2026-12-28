@@ -26,6 +26,12 @@ def launch_pair_server(exe, cwd, temp, label, extra_args):
     pop3 = free_port()
     data = temp / f"data-{label}"
     data.mkdir(parents=True, exist_ok=True)
+    if label == "rust":
+        # Compare like with like: the reference checks grammar with Harper, while
+        # Rust defaults to LanguageTool (covered by test_review_regressions.py).
+        # A user settings file, unlike a CLI or environment override, is not
+        # reported in /api/Server lockedSettings.
+        (data / "appsettings.json").write_text('{"ServerOptions": {"GrammarChecker": "Harper"}}', encoding="utf-8")
     url = f"http://127.0.0.1:{web}"
     args = [
         str(exe), "--baseappdatapath", str(data), f"--urls={url}",
