@@ -759,12 +759,21 @@ jobs:
         shell: bash
         run: |
           docker rm -f rspamd-verify >/dev/null 2>&1 || true
-          docker run -d --name rspamd-verify -p 127.0.0.1:18080:80 -p 127.0.0.1:12525:25 ${{ env.DOCKER_REPO }}:linux-amd64-${{ needs.init.outputs.tag }}
+          docker run -d --name rspamd-verify -p 127.0.0.1:18080:80 -p 127.0.0.1:12525:25 -p 127.0.0.1:12143:143 -p 127.0.0.1:12110:110 ${{ env.DOCKER_REPO }}:linux-amd64-${{ needs.init.outputs.tag }}
           for i in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:18080/api/Version >/dev/null; then break; fi
             sleep 1
           done
           curl -fsS http://127.0.0.1:18080/api/Version
+          # The mail listeners must be reachable through published ports.
+          # docker-proxy accepts even with nothing listening, so require a greeting.
+          for check in '12525:^220 ' '12143:^\* OK' '12110:^\+OK'; do
+            port=${check%%:*}
+            exec 3<>"/dev/tcp/127.0.0.1/$port"
+            IFS= read -r -t 10 greeting <&3
+            exec 3>&- 3<&-
+            echo "$greeting" | grep -q "${check#*:}"
+          done
           curl -fsS http://127.0.0.1:18080/ | grep -q 'smtp4dev_gpui_web\.js'
           curl -fsS -o /dev/null http://127.0.0.1:18080/assets/gpui-web/smtp4dev_gpui_web.js
           curl -fsS -o /dev/null http://127.0.0.1:18080/assets/gpui-web/smtp4dev_gpui_web_bg.wasm
@@ -871,7 +880,7 @@ jobs:
         run: |
           $image = "${{ env.DOCKER_REPO }}:windows-ltsc2022-amd64-${{ needs.init.outputs.tag }}"
           docker rm -f smtp4dev-verify 2>$null | Out-Null
-          docker run -d --name smtp4dev-verify -p 18080:80 -p 18025:25 $image
+          docker run -d --name smtp4dev-verify -p 18080:80 -p 18025:25 -p 18143:143 -p 18110:110 $image
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           try {
             $ok = $false
@@ -887,6 +896,15 @@ jobs:
               throw "Windows smtp4dev container did not become ready"
             }
             Write-Host $version.Content
+            # The mail listeners must be reachable through published ports.
+            foreach ($check in @(@(18025, '^220 '), @(18143, '^\* OK'), @(18110, '^\+OK'))) {
+              $client = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $check[0])
+              try {
+                $client.ReceiveTimeout = 10000
+                $greeting = [System.IO.StreamReader]::new($client.GetStream()).ReadLine()
+                if ($greeting -notmatch $check[1]) { throw "Port $($check[0]) returned '$greeting'" }
+              } finally { $client.Dispose() }
+            }
             $index = (Invoke-WebRequest -Uri "http://127.0.0.1:18080/" -UseBasicParsing -TimeoutSec 5).Content
             if ($index -notmatch 'smtp4dev_gpui_web\.js') { throw "GPUI index asset not served by Windows container" }
             docker exec smtp4dev-verify cmd /c "if not exist C:\smtp4dev\database.db exit 1"
@@ -983,6 +1001,13 @@ jobs:
           $isPreRelease = $env:IS_RELEASE_BUILD -ne 'true'
 
           $notesTemplate = @'
+          > [!IMPORTANT]
+          > **Remote access is now off by default outside containers.** SMTP, IMAP and POP3 accept connections from the computer running smtp4dev only.
+          >
+          > **Affected:** native installs (command line, desktop, Windows service, IIS) that **other machines** send to or read from, including most such users upgrading from 3.x.
+          >
+          > **To restore remote access, set `ServerOptions:AllowRemoteConnections` to `true`** (command line `--allowremoteconnections`, environment `ServerOptions__AllowRemoteConnections=true`, or the Settings page). Docker images keep working with published ports. [Details](../../blob/$(tag)/README.md#remote-access-is-off-by-default-read-this-before-upgrading-from-3x)
+
           [See full installation instructions and options](https://smtp4dev.github.io/docs/installation/)
 
           ## Desktop

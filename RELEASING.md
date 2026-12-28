@@ -41,7 +41,11 @@ settings files or database files.
 3. **Settings compatibility** — `appsettings.json` (JSONC comments supported),
    environment variables (`ServerOptions__*`, `RelayOptions__*`,
    `DesktopOptions__*`, single-underscore aliases) and all CLI options retain
-   the reference names/parsing/locking rules.
+   the reference names/parsing/locking rules. The exception to seamless
+   behaviour: `AllowRemoteConnections` now defaults to `false` outside
+   containers, so native installs that other machines send to must set it to
+   `true` (see the README). Saved settings always keep an explicit `false`,
+   which 3.x would otherwise read as `true`.
 4. **Channel upgrade commands** — users run the existing commands:
    `winget upgrade Rnwood.Smtp4dev`, `winget upgrade Rnwood.Smtp4dev.Desktop`,
    `dotnet tool update -g Rnwood.Smtp4dev`, `docker pull rnwood/smtp4dev:latest`

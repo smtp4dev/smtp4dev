@@ -248,19 +248,18 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
     if specs.is_empty() {
         bail!("No web URLs configured");
     }
-    if state.settings.read().await.server.web_authentication_required {
-        for spec in &specs {
-            let lower = spec.url.trim().to_ascii_lowercase();
-            if lower.starts_with("http://") {
-                let authority = lower.trim_start_matches("http://").split('/').next().unwrap_or("");
-                let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority);
-                if !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
-                    state.log.warn(
-                        "Rnwood.Smtp4dev.Program",
-                        format!("WebAuthenticationRequired is enabled on a non-loopback HTTP listener ({}) - Basic credentials are sent in cleartext; configure HTTPS to protect them.", spec.url),
-                    );
-                }
-            }
+    let web_auth = state.settings.read().await.server.web_authentication_required;
+    for spec in specs.iter().filter(|spec| !is_loopback_url(&spec.url)) {
+        if !web_auth {
+            state.log.warn(
+                "Rnwood.Smtp4dev.Program",
+                format!("The web interface and API accept connections from other machines without authentication ({}). Set WebAuthenticationRequired and add users, or listen on localhost.", spec.url),
+            );
+        } else if spec.url.trim().to_ascii_lowercase().starts_with("http://") {
+            state.log.warn(
+                "Rnwood.Smtp4dev.Program",
+                format!("WebAuthenticationRequired is enabled on a non-loopback HTTP listener ({}) - Basic credentials are sent in cleartext; configure HTTPS to protect them.", spec.url),
+            );
         }
     }
     let mut listeners = Vec::new();
@@ -307,6 +306,17 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
         }
     });
     Ok(RunningApp { state, base_url, web_shutdown, web_handle: handle })
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.split_once("://").map_or(lower.as_str(), |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(host, _)| host),
+    };
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 #[derive(Clone, Default, Debug)]
@@ -655,4 +665,19 @@ pub async fn stop_app(mut app: RunningApp) {
     let _ = app.web_shutdown.send(true);
     let _ = app.web_handle.await;
     app.state.stop_servers().await;
+}
+
+#[cfg(test)]
+mod loopback_url_tests {
+    use super::is_loopback_url;
+
+    #[test]
+    fn only_localhost_and_loopback_addresses_are_loopback() {
+        for url in ["http://localhost:5000", "https://127.0.0.1:5001/path", "http://[::1]:5000"] {
+            assert!(is_loopback_url(url), "{url}");
+        }
+        for url in ["http://*:80", "http://0.0.0.0:5000", "http://[::]:5000", "http://192.168.1.10:5000"] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
+    }
 }

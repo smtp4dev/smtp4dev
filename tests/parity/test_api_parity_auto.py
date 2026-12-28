@@ -30,6 +30,7 @@ def launch_pair_server(exe, cwd, temp, label, extra_args):
     args = [
         str(exe), "--baseappdatapath", str(data), f"--urls={url}",
         f"--smtpport={smtp}", f"--imapport={imap}", f"--pop3port={pop3}",
+        "--allowremoteconnections-",  # Pinned: the 3.x and Rust defaults differ (#2161).
     ] + list(extra_args)
     handle = launch_server(
         exe, cwd, temp, label, args,
