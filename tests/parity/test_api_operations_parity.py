@@ -305,6 +305,9 @@ class Pair:
         for d in (self.tmp_ref, self.tmp_rust):
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d)
+        # Compare like with like: the reference checks grammar with Harper, while
+        # Rust defaults to LanguageTool (covered by test_review_regressions.py).
+        (self.tmp_rust / "appsettings.json").write_text('{"ServerOptions": {"GrammarChecker": "Harper"}}', encoding="utf-8")
         for server in (self.ref_relay, self.rust_relay):
             th = threading.Thread(target=server.serve_forever, daemon=True)
             th.start()

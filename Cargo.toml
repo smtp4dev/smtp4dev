@@ -60,6 +60,19 @@ regalloc2 = { opt-level = 3 }
 wasmparser = { opt-level = 3 }
 wasmtime-environ = { opt-level = 3 }
 wasmtime-internal-cranelift = { opt-level = 3 }
+# Likewise the JavaScript engine that runs the HTML checks: unoptimised, they
+# take over a minute for a small message.
+boa_ast = { opt-level = 3 }
+boa_engine = { opt-level = 3 }
+boa_gc = { opt-level = 3 }
+boa_interner = { opt-level = 3 }
+boa_parser = { opt-level = 3 }
+boa_string = { opt-level = 3 }
+regress = { opt-level = 3 }
+# And the Harper grammar checker, which otherwise can exceed its 60 s timeout.
+harper-brill = { opt-level = 3 }
+harper-core = { opt-level = 3 }
+harper-pos-utils = { opt-level = 3 }
 
 [profile.release]
 strip = true
