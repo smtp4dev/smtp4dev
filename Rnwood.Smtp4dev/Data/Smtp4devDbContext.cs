@@ -1,6 +1,7 @@
 ﻿using System.Globalization;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Namotion.Reflection;
 using Rnwood.Smtp4dev.DbModel;
 
@@ -62,6 +63,19 @@ namespace Rnwood.Smtp4dev.Data
             // MailboxId is a shadow property, so it can only be referenced by name.
             modelBuilder.Entity<Message>()
                 .HasIndex("MailboxId", nameof(Message.ReceivedDate));
+
+            // Provide explicit comparers for nullable double columns. This avoids EF Core's
+            // reflective ValueComparer.CreateDefault path, which can fail on some ARM64 runtimes.
+            var nullableDoubleComparer = new ValueComparer<double?>(
+                (a, b) => a == b,
+                v => v.GetHashCode(),
+                v => v);
+            modelBuilder.Entity<Message>()
+                .Property(m => m.SpamScore)
+                .Metadata.SetValueComparer(nullableDoubleComparer);
+            modelBuilder.Entity<Message>()
+                .Property(m => m.SpamThreshold)
+                .Metadata.SetValueComparer(nullableDoubleComparer);
 
             base.OnModelCreating(modelBuilder);
         }

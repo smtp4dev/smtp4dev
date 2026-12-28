@@ -1,13 +1,17 @@
 # <img src='Rnwood.Smtp4dev/ClientApp/public/logo.png' alt='logo'/>
 **smtp4dev - the fake SMTP email server for development and testing.**
 
-A dummy SMTP server for Windows, Linux, Mac OS-X (and maybe elsewhere where .NET Core is available). Lets you test your application without spamming your real customers.
+[Website](https://smtp4dev.github.io/) · [Documentation](https://smtp4dev.github.io/docs/) · [Email testing guides](https://smtp4dev.github.io/guides/)
+
+A dummy SMTP server for Windows, Linux, macOS (and other platforms where .NET 10 is available). Lets you test your application without spamming your real customers.
+
+> **Branch policy:** `V3` is the stable .NET line for now until we receive feedback on v4. The v4 Rust rewrite lives on `main`. For now every feature and bug fix must consider both implementations (`V3` .NET and `main` v4 Rust); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 smtp4dev support many advanced features:
 - OpenAPI/Swagger API
 - IMAP and POP3 access to retrieve and delete messages
 - SMTP session logging
-- **Terminal User Interface (TUI) mode with full functionality**
+- Terminal User Interface (TUI) mode for terminal and SSH environments
 - UTF8 support
 - Viewport size switcher to simulate mobile etc
 - Multipart MIME inspector
@@ -15,10 +19,11 @@ smtp4dev support many advanced features:
 - TLS/SSL with implicit and STARTTLS modes and auto self-signed cert generation
 - Authentication
 - Multiple mailboxes along with rules to control what message goes where
-- Reply, compose and relay messages including rules to auto relay
+- Reply, compose and relay messages (requires a configured relay SMTP server), including automatic-relay rules
 - Scripting expressions including error simulation
+- Background message analysis (spam, grammar, HTML compatibility and HTML validation) with rolled-up warnings in the message list and Analysis tab, exposed through the REST API
 
-*If you're looking for the older v2 Windows only GUI version. [Grab it here](https://github.com/rnwood/smtp4dev/releases/tag/v2.0.10).*
+*If you're looking for the older v2 Windows only GUI version. [Grab it here](https://github.com/smtp4dev/smtp4dev/releases/tag/v2.0.10).*
 
 ## How smtp4dev Compares
 
@@ -27,7 +32,7 @@ There are several fake SMTP servers available for development and testing. Here'
 | Feature | smtp4dev | MailHog¹ | MailCatcher² | MailDev³ | FakeSMTP⁴ |
 |---------|----------|----------|-------------|---------|-----------|
 | **Web Interface** | ✅ Advanced | ✅ Basic | ✅ Basic | ✅ Basic | ❌ Desktop GUI |
-| **Terminal UI (TUI)** | ✅ Full-featured | ❌ | ❌ | ❌ | ❌ |
+| **Terminal UI (TUI)** | ✅ Messages and sessions | ❌ | ❌ | ❌ | ❌ |
 | **SMTP Server** | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **IMAP Server** | ✅ | ❌ | ❌ | ❌ | ❌ |
 | **API (REST/OpenAPI)** | ✅ Swagger docs | ✅ Basic⁵ | ✅ RESTful⁶ | ✅ Basic⁷ | ❌ |
@@ -78,18 +83,20 @@ There are several fake SMTP servers available for development and testing. Here'
 
 
 ## Getting Started
-[Installation Instructions](docs/Installation.md)
+[Installation Instructions](https://smtp4dev.github.io/docs/installation/)
 
-[Configuration](docs/Configuration.md)
+[Configuration](https://smtp4dev.github.io/docs/configuration/)
 
-[Configuring your programs to send mails to smtp4dev](docs/Configuring-Clients.md)
+[Configuring your programs to send mails to smtp4dev](https://smtp4dev.github.io/docs/configuring-clients/)
 
-[API](docs/API.md)
+[API](https://smtp4dev.github.io/docs/api/)
 
-[📚 **View Full Documentation**](docs/README.md)
+[📚 **View Full Documentation**](https://smtp4dev.github.io/docs/)
+
+[🧭 **Email Testing Guides** — step-by-step setup for popular frameworks, apps and tools](https://smtp4dev.github.io/guides/)
 
 ## Security
-**⚠️ Docker Users**: Please read [Docker Security Guidelines](docs/Docker-Security.md) to prevent accidental public exposure of your smtp4dev instance to the world!
+**⚠️ Docker Users**: Please read [Docker Security Guidelines](https://smtp4dev.github.io/docs/docker-security/) to prevent accidental public exposure of your smtp4dev instance to the world!
 
 
 ## Screenshots
@@ -106,8 +113,8 @@ View HTML emails with rich formatting, including viewport size simulation for te
 Comprehensive email client compatibility reports showing which HTML/CSS features are supported across different email clients.
 ![HTML Analysis View](docs/html-analysis-view.png)
 
-### Message Source & Raw Content
-Inspect the raw message source with syntax highlighting and line numbers for debugging.
+### Message Source
+Inspect the decoded HTML or plain-text message body with syntax highlighting and line numbers for debugging.
 ![Message Source View](docs/message-source-view.png)
 
 ### SMTP Session Logging
@@ -121,7 +128,14 @@ Analyze multipart emails with attachments using the built-in MIME inspector.
 ### Dark Mode Support
 Full dark mode support for comfortable viewing in low-light environments.
 ![Dark Mode Interface](docs/dark-mode-interface.png)
-[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Frnwood%2Fsmtp4dev.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Frnwood%2Fsmtp4dev?ref=badge_shield)
+
+### Background Message Analysis
+Messages appear in the list immediately and are analysed in the background with bundled Rspamd and Harper WebAssembly runtimes plus server-side HTML checks. The unified **Warnings** column shows the rolled-up warning count with details on hover and updates live when analysis completes. The **Analysis** tab contains Spam, Grammar, HTML Compatibility and HTML Validation results; clicking a grammar issue highlights it in the message preview. No message content leaves the machine, and all results are available through `GET /api/Messages/{id}/analysis`. See [Spam Scoring](docs/Spam-Scoring.md) and [Grammar Check](docs/Grammar-Check.md).
+![Message List with Warnings](docs/rspamd-wasm-message-list.png)
+![Analysis Tab](docs/rspamd-wasm-spam-analysis.png)
+![Grammar Analysis](docs/harper-grammar-analysis.png)
+![Rspamd WebAssembly Setting](docs/rspamd-wasm-settings.png)
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fsmtp4dev%2Fsmtp4dev.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fsmtp4dev%2Fsmtp4dev?ref=badge_shield)
 
 ## Contributing
 
@@ -131,4 +145,5 @@ We welcome contributions! Before submitting a pull request, please:
 2. Sign the [Contributor License Agreement](CLA.md)
 
 ## License
-[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Frnwood%2Fsmtp4dev.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Frnwood%2Fsmtp4dev?ref=badge_large)
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fsmtp4dev%2Fsmtp4dev.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fsmtp4dev%2Fsmtp4dev?ref=badge_large)
+

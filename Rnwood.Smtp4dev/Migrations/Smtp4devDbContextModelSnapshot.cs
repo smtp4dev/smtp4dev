@@ -71,6 +71,18 @@ namespace Rnwood.Smtp4dev.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("AnalysisResultsJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AnalysisStatus")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AnalysisSummaryJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("AnalysisWarningCount")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("AttachmentCount")
                         .HasColumnType("INTEGER");
 
@@ -123,6 +135,27 @@ namespace Rnwood.Smtp4dev.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<Guid?>("SessionId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SpamAction")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool?>("SpamIsSpam")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("SpamRules")
+                        .HasColumnType("TEXT");
+
+                    b.Property<double?>("SpamScore")
+                        .HasColumnType("REAL");
+
+                    b.Property<string>("SpamSymbols")
+                        .HasColumnType("TEXT");
+
+                    b.Property<double?>("SpamThreshold")
+                        .HasColumnType("REAL");
+
+                    b.Property<string>("SpamThresholds")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Subject")

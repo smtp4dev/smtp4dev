@@ -10,22 +10,302 @@ using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using AngleSharp.Io;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using AwesomeAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using MimeKit.Encodings;
 using NSubstitute;
 using Rnwood.Smtp4dev.Data;
 using Rnwood.Smtp4dev.Hubs;
 using Rnwood.Smtp4dev.Tests.DBMigrations.Helpers;
+using Rnwood.Smtp4dev.Tests.TestHelpers;
 using Xunit;
 using Rnwood.Smtp4dev.Server.Settings;
 using Rnwood.Smtp4dev.DbModel;
+using AppServerOptions = Rnwood.Smtp4dev.Server.Settings.ServerOptions;
 
 namespace Rnwood.Smtp4dev.Tests.Controllers
 {
     public class MessagesControllerTests
     {
+        [Fact]
+        public async Task Send_CrossOriginRequest_IsRejected()
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService())
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "https";
+            controller.Request.Host = new HostString("smtp4dev.example");
+            controller.Request.Headers["Origin"] = "https://attacker.example";
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            var statusResult = Assert.IsType<StatusCodeResult>(result);
+            Assert.Equal(StatusCodes.Status403Forbidden, statusResult.StatusCode);
+            Assert.Empty(server.ReceivedCalls());
+        }
+
+        [Fact]
+        public async Task Send_CrossOriginRefererOnly_IsRejected()
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService())
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "https";
+            controller.Request.Host = new HostString("smtp4dev.example");
+            controller.Request.Headers["Referer"] = "https://attacker.example/";
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            var statusResult = Assert.IsType<StatusCodeResult>(result);
+            Assert.Equal(StatusCodes.Status403Forbidden, statusResult.StatusCode);
+            Assert.Empty(server.ReceivedCalls());
+        }
+
+        [Fact]
+        public async Task Send_SameOriginRequest_IsAllowed()
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService())
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "https";
+            controller.Request.Host = new HostString("smtp4dev.example");
+            controller.Request.Headers["Origin"] = "https://smtp4dev.example";
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            Assert.IsType<OkResult>(result);
+            Assert.Single(server.ReceivedCalls());
+        }
+
+        [Fact]
+        public async Task Send_WithoutOriginOrReferer_IsAllowedForNonBrowserClient()
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService())
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            Assert.IsType<OkResult>(result);
+            Assert.Single(server.ReceivedCalls());
+        }
+
+        [Fact]
+        public async Task Send_SameOriginOriginWithCrossOriginReferer_IsRejected()
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService())
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "https";
+            controller.Request.Host = new HostString("smtp4dev.example");
+            controller.Request.Headers["Origin"] = "https://smtp4dev.example";
+            controller.Request.Headers["Referer"] = "https://attacker.example/";
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            var statusResult = Assert.IsType<StatusCodeResult>(result);
+            Assert.Equal(StatusCodes.Status403Forbidden, statusResult.StatusCode);
+            Assert.Empty(server.ReceivedCalls());
+        }
+
+        [Fact]
+        public async Task Send_ConfiguredPublicOrigin_AllowsReverseProxyRequest()
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var serverOptions = Substitute.For<IOptionsMonitor<AppServerOptions>>();
+            serverOptions.CurrentValue.Returns(new AppServerOptions { PublicOrigin = "https://smtp4dev.example" });
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService(),
+                serverOptions: serverOptions)
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "http";
+            controller.Request.Host = new HostString("smtp4dev.internal");
+            controller.Request.Headers["Origin"] = "https://smtp4dev.example";
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            Assert.IsType<OkResult>(result);
+            Assert.Single(server.ReceivedCalls());
+        }
+
+        [Theory]
+        // TLS terminated at a reverse proxy: rejected until PublicOrigin is configured
+        [InlineData(null, "https://smtp4dev.example", false)]
+        [InlineData("https://smtp4dev.example", "https://smtp4dev.example", true)]
+        // PublicOrigin replaces the request's own origin
+        [InlineData("https://smtp4dev.example", "http://smtp4dev.example", false)]
+        [InlineData("https://smtp4dev.example/path", "https://smtp4dev.example", false)]
+        // Opaque origins and port mismatches
+        [InlineData(null, "null", false)]
+        [InlineData(null, "http://smtp4dev.example:8080", false)]
+        [InlineData(null, "http://smtp4dev.example:80", true)]
+        public async Task Send_OriginIsComparedWithExpectedOrigin(string publicOrigin, string origin, bool allowed)
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var serverOptions = Substitute.For<IOptionsMonitor<AppServerOptions>>();
+            serverOptions.CurrentValue.Returns(new AppServerOptions { PublicOrigin = publicOrigin });
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService(),
+                serverOptions: serverOptions)
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "http";
+            controller.Request.Host = new HostString("smtp4dev.example");
+            controller.Request.Headers["Origin"] = origin;
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            if (allowed)
+            {
+                Assert.IsType<OkResult>(result);
+                Assert.Single(server.ReceivedCalls());
+            }
+            else
+            {
+                var statusResult = Assert.IsType<StatusCodeResult>(result);
+                Assert.Equal(StatusCodes.Status403Forbidden, statusResult.StatusCode);
+                Assert.Empty(server.ReceivedCalls());
+            }
+        }
+
+        [Fact]
+        public async Task Reply_CrossOriginRequest_IsRejected()
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService())
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "https";
+            controller.Request.Host = new HostString("smtp4dev.example");
+            controller.Request.Headers["Origin"] = "https://attacker.example";
+
+            var result = await controller.Reply(
+                Guid.NewGuid(),
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            var statusResult = Assert.IsType<StatusCodeResult>(result);
+            Assert.Equal(StatusCodes.Status403Forbidden, statusResult.StatusCode);
+            Assert.Empty(server.ReceivedCalls());
+        }
+
         [Fact]
         public async Task GetMessage_ValidMime()
         {
@@ -71,6 +351,9 @@ namespace Rnwood.Smtp4dev.Tests.Controllers
         [InlineData(nameof(MessagesController.GetMessageSource))]
         [InlineData(nameof(MessagesController.GetMessagePlainText))]
         [InlineData(nameof(MessagesController.GetMessageHtml))]
+        [InlineData(nameof(MessagesController.GetMessageGrammar))]
+        [InlineData(nameof(MessagesController.GetMessageHtmlCompatibility))]
+        [InlineData(nameof(MessagesController.GetMessageHtmlValidation))]
         public void MessageContentEndpoints_AreNotSharedCached(string actionName)
         {
             var action = typeof(MessagesController).GetMethod(actionName);
@@ -174,6 +457,49 @@ namespace Rnwood.Smtp4dev.Tests.Controllers
             dbMessage.MailboxFolder = new DbModel.MailboxFolder { Name = MailboxFolder.INBOX, Mailbox = dbMessage.Mailbox };
           
             return dbMessage;
+        }
+
+        private static async Task<DbModel.Message> GetTestMessageWithRawMime(string rawMessage)
+        {
+            MemoryMessageBuilder memoryMessageBuilder = new MemoryMessageBuilder();
+            memoryMessageBuilder.Recipients.Add("to@message.com");
+            memoryMessageBuilder.From = "from@message.com";
+            memoryMessageBuilder.ReceivedDate = DateTime.Now;
+            using (var messageData = await memoryMessageBuilder.WriteData())
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(rawMessage);
+                messageData.Write(bytes, 0, bytes.Length);
+            }
+
+            IMessage message = await memoryMessageBuilder.ToMessage();
+            return await new MessageConverter(new MimeProcessingService()).ConvertAsync(message, ["to@message.com"]);
+        }
+
+        private static async Task<DbModel.Message> GetTestMessageWithImageParts()
+        {
+            MimeMessage mimeMessage = new MimeMessage();
+            mimeMessage.From.Add(InternetAddress.Parse("from@message.com"));
+            mimeMessage.To.Add(InternetAddress.Parse("to@message.com"));
+            mimeMessage.Subject = "subject";
+
+            BodyBuilder bodyBuilder = new BodyBuilder();
+            bodyBuilder.TextBody = "Hi";
+            bodyBuilder.Attachments.Add("logo.svg", new MemoryStream(Encoding.UTF8.GetBytes("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")), new ContentType("image", "svg+xml"));
+            bodyBuilder.Attachments.Add("logo.png", new MemoryStream(new byte[] { 0x89, 0x50, 0x4E, 0x47 }), new ContentType("image", "png"));
+
+            mimeMessage.Body = bodyBuilder.ToMessageBody();
+
+            MemoryMessageBuilder memoryMessageBuilder = new MemoryMessageBuilder();
+            memoryMessageBuilder.Recipients.Add("to@message.com");
+            memoryMessageBuilder.From = "from@message.com";
+            memoryMessageBuilder.ReceivedDate = DateTime.Now;
+            using (var messageData = await memoryMessageBuilder.WriteData())
+            {
+                mimeMessage.WriteTo(messageData);
+            }
+
+            IMessage message = await memoryMessageBuilder.ToMessage();
+            return await new MessageConverter(new MimeProcessingService()).ConvertAsync(message, ["to@message.com"]);
         }
 
         private static async Task<DbModel.Message> GetTestMessage_QuotedPrintable(Encoding encoding)
@@ -483,6 +809,83 @@ namespace Rnwood.Smtp4dev.Tests.Controllers
             Assert.Equal(testMessage1File2Content, stringResult);
         }
 
+        [Fact]
+        public async Task GetPartContent_WhenNotDownload_OnlySafeImageTypesStayInline()
+        {
+            DbModel.Message dbMessage = await GetTestMessageWithImageParts();
+            ApiModel.Message apiMessage = new ApiModel.Message(dbMessage);
+
+            var parts = apiMessage.Parts.Flatten(p => p.ChildParts).ToList();
+            var svgPart = parts.Single(p => p.MimeEntity.ContentType.MimeType == "image/svg+xml");
+            var pngPart = parts.Single(p => p.MimeEntity.ContentType.MimeType == "image/png");
+
+            // Scriptable/untrusted types must not be served inline: a non-empty FileDownloadName
+            // makes FileStreamResult send "Content-Disposition: attachment".
+            var svgResult = ApiModel.Message.GetPartContent(apiMessage, svgPart.Id);
+            Assert.False(string.IsNullOrWhiteSpace(svgResult.FileDownloadName));
+
+            // Safe raster images stay inline (no forced download) so the preview still works.
+            var pngResult = ApiModel.Message.GetPartContent(apiMessage, pngPart.Id);
+            Assert.True(string.IsNullOrEmpty(pngResult.FileDownloadName));
+
+            // Explicit downloads keep their behavior for every type.
+            var svgDownload = ApiModel.Message.GetPartContent(apiMessage, svgPart.Id, download: true);
+            Assert.Equal("logo.svg", svgDownload.FileDownloadName);
+        }
+
+        [Theory]
+        [InlineData("image/png", true)]
+        [InlineData("image/jpeg", true)]
+        [InlineData("image/gif", true)]
+        [InlineData("image/webp", true)]
+        [InlineData("image/svg+xml", false)]
+        [InlineData("image/bmp", false)]
+        [InlineData("text/html", false)]
+        [InlineData("application/pdf", false)]
+        [InlineData("application/octet-stream", false)]
+        public async Task GetPartContent_WhenNotDownload_OnlyAllowlistedTypesStayInline(string mimeType, bool expectInline)
+        {
+            string rawMessage =
+                "From: from@message.com\r\n" +
+                "To: to@message.com\r\n" +
+                "Subject: subject\r\n" +
+                "MIME-Version: 1.0\r\n" +
+                $"Content-Type: {mimeType}; name=part.bin\r\n" +
+                "Content-Disposition: inline; filename=part.bin\r\n" +
+                "\r\n" +
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(document.domain)</script></svg>";
+
+            ApiModel.Message apiMessage = new ApiModel.Message(await GetTestMessageWithRawMime(rawMessage));
+            var result = ApiModel.Message.GetPartContent(apiMessage, "0");
+
+            Assert.Equal(expectInline, string.IsNullOrEmpty(result.FileDownloadName));
+        }
+
+        [Theory]
+        [InlineData("Content-Type: image/svg+xml; name=\"\"\r\nContent-Disposition: inline; filename=\"\"")]
+        [InlineData("Content-Type: image/svg+xml\r\nContent-Disposition: inline; filename=\"\"")]
+        [InlineData("Content-Type: image/svg+xml; name=\"\"\r\nContent-Disposition: inline")]
+        [InlineData("Content-Type: image/svg+xml\r\nContent-Disposition: inline; filename*=utf-8''%20")]
+        public async Task GetPartContent_WhenNotDownload_EmptyOrWhitespaceFileNameStillForcesAttachment(string partHeaders)
+        {
+            string rawMessage =
+                "From: from@message.com\r\n" +
+                "To: to@message.com\r\n" +
+                "Subject: subject\r\n" +
+                "MIME-Version: 1.0\r\n" +
+                partHeaders + "\r\n" +
+                "\r\n" +
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(document.domain)</script></svg>";
+
+            ApiModel.Message apiMessage = new ApiModel.Message(await GetTestMessageWithRawMime(rawMessage));
+
+            var inlineResult = ApiModel.Message.GetPartContent(apiMessage, "0");
+            Assert.False(string.IsNullOrWhiteSpace(inlineResult.FileDownloadName));
+
+            var downloadResult = ApiModel.Message.GetPartContent(apiMessage, "0", download: true);
+            Assert.False(string.IsNullOrWhiteSpace(downloadResult.FileDownloadName));
+        }
+
         [Theory]
         [InlineData("utf-8")]
         [InlineData("iso-8859-1")]
@@ -634,6 +1037,67 @@ Test body content";
                 dbMessage.ReceivedDate
             );
             Assert.Equal(dbMessage.ImapUid, imapMsgInfo.UID);
+        }
+
+        [Fact]
+        public async Task MessageCheckEndpoints_ReturnServerCheckResults()
+        {
+            DbModel.Message testMessage = await GetTestMessageWithExtras(
+                "check endpoints",
+                htmlBody: "<html><body><img src=\"https://example.com/image.png\"></body></html>",
+                textBody: "I could of finished it.");
+
+            using var harperService = new HarperService(Microsoft.Extensions.Logging.Abstractions.NullLogger<HarperService>.Instance);
+            using var htmlChecksService = new ServerHtmlChecksService(Microsoft.Extensions.Logging.Abstractions.NullLogger<ServerHtmlChecksService>.Instance);
+            var options = new TestOptionsMonitor<Rnwood.Smtp4dev.Server.Settings.ServerOptions>(new Rnwood.Smtp4dev.Server.Settings.ServerOptions
+            {
+                HtmlValidateConfig = "{ \"extends\": [ \"html-validate:recommended\" ] }"
+            });
+
+            var messagesController = new MessagesController(
+                new TestMessagesRepository(testMessage),
+                null,
+                new MimeProcessingService(),
+                harperService,
+                htmlChecksService,
+                options);
+
+            var grammarResult = await messagesController.GetMessageGrammar(testMessage.Id);
+            var grammarOk = Assert.IsType<OkObjectResult>(grammarResult.Result);
+            var grammarScan = Assert.IsType<HarperScanResult>(grammarOk.Value);
+            if (harperService.IsAvailable)
+            {
+                Assert.Equal("complete", grammarScan.Status);
+                Assert.Contains(grammarScan.Lints, lint => lint.ProblemText.Equals("could of", StringComparison.OrdinalIgnoreCase));
+            }
+
+            var compatibilityResult = await messagesController.GetMessageHtmlCompatibility(testMessage.Id);
+            var compatibilityOk = Assert.IsType<OkObjectResult>(compatibilityResult.Result);
+            var compatibility = Assert.IsType<System.Collections.Generic.List<HtmlCompatibilityWarning>>(compatibilityOk.Value);
+            Assert.NotEmpty(compatibility);
+
+            var validationResult = await messagesController.GetMessageHtmlValidation(testMessage.Id);
+            var validationOk = Assert.IsType<OkObjectResult>(validationResult.Result);
+            var validation = Assert.IsType<System.Text.Json.JsonElement>(validationOk.Value);
+            Assert.True(validation.GetArrayLength() > 0);
+        }
+
+        [Fact]
+        public async Task GetMessageGrammar_WhenHarperUnavailable_ReturnsExplicitUnavailableStatus()
+        {
+            DbModel.Message testMessage = await GetTestMessage("grammar unavailable");
+            var messagesController = new MessagesController(
+                new TestMessagesRepository(testMessage),
+                null,
+                new MimeProcessingService());
+
+            var grammarResult = await messagesController.GetMessageGrammar(testMessage.Id);
+
+            var grammarOk = Assert.IsType<OkObjectResult>(grammarResult.Result);
+            var grammarScan = Assert.IsType<HarperScanResult>(grammarOk.Value);
+            Assert.Equal("unavailable", grammarScan.Status);
+            Assert.False(string.IsNullOrWhiteSpace(grammarScan.Error));
+            Assert.Empty(grammarScan.Lints);
         }
     }
 
