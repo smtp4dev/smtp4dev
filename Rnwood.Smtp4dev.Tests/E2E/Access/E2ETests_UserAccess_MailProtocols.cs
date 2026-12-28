@@ -65,11 +65,33 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
             private readonly Stream stream;
             private readonly ITestOutputHelper output;
 
+            // The address in the server's startup output is not necessarily reachable, for example when
+            // the port is published by Docker, so fall back to the loopback addresses.
+            private static TcpClient Connect(string host, int port)
+            {
+                SocketException failure = null;
+                foreach (string candidate in new[] { host, "127.0.0.1", "::1" })
+                {
+                    var result = new TcpClient();
+                    try
+                    {
+                        result.Connect(candidate, port);
+                        return result;
+                    }
+                    catch (SocketException e)
+                    {
+                        result.Dispose();
+                        failure = e;
+                    }
+                }
+
+                throw failure;
+            }
+
             public LineClient(ITestOutputHelper output, string host, int port)
             {
                 this.output = output;
-                client = new TcpClient();
-                client.Connect(host, port);
+                client = Connect(host, port);
                 client.ReceiveTimeout = 10000;
                 stream = client.GetStream();
                 reader = new StreamReader(stream, new UTF8Encoding(false));

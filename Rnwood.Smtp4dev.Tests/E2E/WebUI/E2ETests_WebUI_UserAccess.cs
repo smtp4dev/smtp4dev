@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using MailKit.Security;
 using Microsoft.Playwright;
@@ -18,6 +19,10 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
     {
         private static readonly string[] AdminTabs = { "Sessions", "Server Log" };
         private static readonly string[] AdminButtons = { "Compose", "Import", "Relay...", "Reply" };
+
+        // Polled by the assertion. Waiting for a navigation can miss a redirect which has already happened,
+        // and the pages do not reliably become network idle when they have to authenticate.
+        private static readonly Regex MessagesUrl = new("#/messages");
 
         public E2ETests_WebUI_UserAccess(ITestOutputHelper output) : base(output)
         {
@@ -131,9 +136,9 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
                 foreach (string path in new[] { "#/sessions", "#/serverlog" })
                 {
                     await shop.GotoAsync(new Uri(baseUrl, path).ToString());
-                    await shop.WaitForURLAsync(u => u.Contains("#/messages"));
+                    await Assertions.Expect(shop).ToHaveURLAsync(MessagesUrl);
                     IPage fresh = await OpenAs(page, "shop", new Uri(baseUrl, path));
-                    await fresh.WaitForURLAsync(u => u.Contains("#/messages"));
+                    await Assertions.Expect(fresh).ToHaveURLAsync(MessagesUrl);
                     Assert.Contains("Messages", await new HomePage(fresh).GetActiveTabNameAsync());
                 }
 
@@ -163,13 +168,14 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
                 await Screenshot(boss, "admin-main");
 
                 // The sessions tab is created after the connection and must still update by itself
-                await home.NavigateToSessionsAsync();
+                await Tab(boss, "Sessions").ClickAsync();
                 await home.WaitForSessionRowAsync();
                 ILocator rows = boss.Locator(".sessionlist table.el-table__body tr");
                 int before = await rows.CountAsync();
                 await SendMail(smtpPort, "boss", "another mail");
                 await Assertions.Expect(rows).ToHaveCountAsync(before + 1);
-                await home.NavigateToServerLogAsync();
+                await Tab(boss, "Server Log").ClickAsync();
+                await boss.Locator(".serverlog").WaitForAsync();
 
                 await home.OpenSettingsAsync();
                 ILocator dialog = boss.Locator(".el-dialog:visible");
