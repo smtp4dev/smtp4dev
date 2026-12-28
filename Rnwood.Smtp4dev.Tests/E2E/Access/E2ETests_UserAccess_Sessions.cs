@@ -31,6 +31,8 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
             var options = new E2ETestOptions();
             var env = options.EnvironmentVariables;
             env["ServerOptions__WebAuthenticationRequired"] = "true";
+            env["ServerOptions__RestrictUsersToOwnMailbox"] = "true";
+            env["ServerOptions__Users__0__IsAdmin"] = "true";
             env["ServerOptions__SmtpAllowAnyCredentials"] = "false";
             env["ServerOptions__DeliverMessagesToUsersDefaultMailbox"] = "false";
             string[] names = { "boss", "shop1", "shop2" };

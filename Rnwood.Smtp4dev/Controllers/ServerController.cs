@@ -74,9 +74,10 @@ namespace Rnwood.Smtp4dev.Controllers
                 }
             }
 
-            if (!UserAccess.Resolve(serverOptions.CurrentValue, this.User).IsAdmin)
+            UserAccess access = UserAccess.Resolve(serverOptions.CurrentValue, this.User);
+            if (!access.IsAdmin)
             {
-                return GetServerForMailboxUser(currentUserName, currentUserDefaultMailbox);
+                return GetServerForMailboxUser(currentUserName, access.MailboxName);
             }
 
             var lockedSettings = GetLockedSettings(true);
@@ -120,6 +121,7 @@ namespace Rnwood.Smtp4dev.Controllers
                 CommandValidationExpression = serverOptionsCurrentValue.CommandValidationExpression,
                 DisableIPv6 = serverOptionsCurrentValue.DisableIPv6,
                 WebAuthenticationRequired = serverOptionsCurrentValue.WebAuthenticationRequired,
+                RestrictUsersToOwnMailbox = serverOptionsCurrentValue.RestrictUsersToOwnMailbox,
                 DeliverMessagesToUsersDefaultMailbox = serverOptionsCurrentValue.GetDeliverMessagesToUsersDefaultMailbox(),
                 Users = serverOptionsCurrentValue.Users,
                 Mailboxes = serverOptionsCurrentValue.Mailboxes,
@@ -160,6 +162,7 @@ namespace Rnwood.Smtp4dev.Controllers
                 DisableHtmlCompatibilityCheck = options.DisableHtmlCompatibilityCheck,
                 SpamScoringEnabled = options.SpamScoringEnabled,
                 WebAuthenticationRequired = options.WebAuthenticationRequired,
+                RestrictUsersToOwnMailbox = options.RestrictUsersToOwnMailbox,
                 Users = [],
                 Mailboxes = [],
                 RelayAutomaticEmails = [],
@@ -285,9 +288,9 @@ namespace Rnwood.Smtp4dev.Controllers
                 return Unauthorized("Settings are locked");
             }
 
-            if (serverUpdate.WebAuthenticationRequired && !UserAccess.HasAdmin(serverUpdate.Users))
+            if (serverUpdate.RestrictUsersToOwnMailbox && serverUpdate.WebAuthenticationRequired && !UserAccess.HasAdmin(serverUpdate.Users))
             {
-                return BadRequest("At least one user must be an admin, or use the 'Default' mailbox, when web authentication is required.");
+                return BadRequest("At least one user must be an admin when users are restricted to their own mailbox.");
             }
 
             var currentSettings = GetServer();
@@ -346,6 +349,7 @@ namespace Rnwood.Smtp4dev.Controllers
             newSettings.Users = serverUpdate.Users != defaultSettingsFile.ServerOptions.Users ? serverUpdate.Users : null;
             newSettings.Mailboxes = serverUpdate.Mailboxes != defaultSettingsFile.ServerOptions.Mailboxes ? serverUpdate.Mailboxes : null;
             newSettings.WebAuthenticationRequired = serverUpdate.WebAuthenticationRequired != defaultSettingsFile.ServerOptions.WebAuthenticationRequired ? serverUpdate.WebAuthenticationRequired : null;
+            newSettings.RestrictUsersToOwnMailbox = serverUpdate.RestrictUsersToOwnMailbox != defaultSettingsFile.ServerOptions.RestrictUsersToOwnMailbox ? serverUpdate.RestrictUsersToOwnMailbox : null;
             newSettings.DeliverMessagesToUsersDefaultMailbox = serverUpdate.DeliverMessagesToUsersDefaultMailbox != defaultSettingsFile.ServerOptions.DeliverMessagesToUsersDefaultMailbox ? serverUpdate.DeliverMessagesToUsersDefaultMailbox : null;
             newSettings.SmtpAllowAnyCredentials = serverUpdate.SmtpAllowAnyCredentials != defaultSettingsFile.ServerOptions.SmtpAllowAnyCredentials ? serverUpdate.SmtpAllowAnyCredentials : null;
             newSettings.SmtpEnabledAuthTypesWhenNotSecureConnection = string.Join(",", serverUpdate.SmtpEnabledAuthTypesWhenNotSecureConnection) != defaultSettingsFile.ServerOptions.SmtpEnabledAuthTypesWhenNotSecureConnection ? string.Join(",", serverUpdate.SmtpEnabledAuthTypesWhenNotSecureConnection) : null;

@@ -68,6 +68,11 @@ namespace Rnwood.Smtp4dev.Server.Settings
         public UserOptions[] Users { get; set; } = [];
 
         public bool WebAuthenticationRequired { get; set; } = false;
+
+        /// <summary>
+        /// When true and web authentication is required, users who are not admins can access only their own mailbox.
+        /// </summary>
+        public bool RestrictUsersToOwnMailbox { get; set; }
         
         /// <summary>
         /// DEPRECATED: Use mailbox configuration with AuthenticatedUsers property instead for better flexibility.

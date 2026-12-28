@@ -24,39 +24,50 @@ namespace Rnwood.Smtp4dev.Tests.Access
         private static UserOptions User(string name, string mailbox, bool isAdmin = false) =>
             new() { Username = name, Password = "p", DefaultMailbox = mailbox, IsAdmin = isAdmin };
 
-        private static ServerOptions Options(params UserOptions[] users) => new() { WebAuthenticationRequired = true, Users = users };
+        private static ServerOptions Options(params UserOptions[] users) =>
+            new() { WebAuthenticationRequired = true, RestrictUsersToOwnMailbox = true, Users = users };
 
         private static ClaimsPrincipal Principal(string name) =>
             new(new ClaimsIdentity(new[] { new Claim(ClaimTypes.Name, name) }, "Basic"));
 
         [Fact]
-        public void WithoutWebAuthentication_EveryoneHasFullAccess()
+        public void RestrictionIsOffByDefault()
         {
-            ServerOptions options = Options(User("shop", "Shop")) with { WebAuthenticationRequired = false };
+            new ServerOptions().RestrictUsersToOwnMailbox.Should().BeFalse();
+        }
 
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        public void WithoutRestrictionOrWebAuthentication_EveryoneHasFullAccess(bool webAuthentication, bool restrict)
+        {
+            ServerOptions options = Options(User("shop", "Shop")) with { WebAuthenticationRequired = webAuthentication, RestrictUsersToOwnMailbox = restrict };
+
+            UserAccess.Resolve(options, Principal("shop")).IsAdmin.Should().BeTrue();
             UserAccess.Resolve(options, new ClaimsPrincipal()).IsAdmin.Should().BeTrue();
         }
 
         [Fact]
-        public void NobodyMarked_DefaultMailboxUsersAreAdmins()
-        {
-            ServerOptions options = Options(User("a", "Default"), User("b", null), User("shop", "Shop"));
-
-            UserAccess.Resolve(options, Principal("a")).IsAdmin.Should().BeTrue();
-            UserAccess.Resolve(options, Principal("B")).IsAdmin.Should().BeTrue();
-            UserAccess.Resolve(options, Principal("shop")).IsAdmin.Should().BeFalse();
-        }
-
-        [Fact]
-        public void SomebodyMarked_OnlyMarkedUsersAreAdmins()
+        public void OnlyMarkedUsersAreAdmins()
         {
             ServerOptions options = Options(User("a", "Default"), User("boss", "Shop", isAdmin: true));
 
-            UserAccess.Resolve(options, Principal("boss")).IsAdmin.Should().BeTrue();
+            UserAccess.Resolve(options, Principal("BOSS")).IsAdmin.Should().BeTrue();
             UserAccess defaultUser = UserAccess.Resolve(options, Principal("a"));
             defaultUser.IsAdmin.Should().BeFalse();
             defaultUser.CanAccessMailbox("Default").Should().BeTrue();
             defaultUser.CanAccessMailbox("Shop").Should().BeFalse();
+        }
+
+        [Fact]
+        public async Task DuplicateName_CannotLogInWithTheOtherPassword()
+        {
+            var first = new UserOptions { Username = "boss", Password = "boss-password", IsAdmin = true };
+            var second = new UserOptions { Username = "Boss", Password = "shop-password", DefaultMailbox = "Shop" };
+            var service = new UserValidationService(new TestOptionsMonitor<ServerOptions>(Options(first, second)));
+
+            (await service.IsValidAsync("Boss", "boss-password")).Should().BeTrue();
+            (await service.IsValidAsync("Boss", "shop-password")).Should().BeFalse();
         }
 
         [Fact]
@@ -100,7 +111,7 @@ namespace Rnwood.Smtp4dev.Tests.Access
         [Fact]
         public async Task Notifications_AreSentOnlyToUsersWithAccess()
         {
-            var clients = new ConnectedClients(new TestOptionsMonitor<ServerOptions>(Options(User("a", "Default"), User("shop", "Shop"), User("other", "Other"))));
+            var clients = new ConnectedClients(new TestOptionsMonitor<ServerOptions>(Options(User("a", "Default", isAdmin: true), User("shop", "Shop"), User("other", "Other"))));
             clients.Add("admin", Principal("a"));
             clients.Add("shop", Principal("shop"));
             clients.Add("other", Principal("other"));
@@ -136,6 +147,7 @@ namespace Rnwood.Smtp4dev.Tests.Access
             ActionResult result = controller.UpdateServer(new ApiModel.Server
             {
                 WebAuthenticationRequired = true,
+                RestrictUsersToOwnMailbox = true,
                 Users = new[] { User("shop", "Shop") }
             });
 

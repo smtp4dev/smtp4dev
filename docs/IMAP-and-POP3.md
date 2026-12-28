@@ -33,7 +33,7 @@ smtp4dev includes IMAP and POP3 servers so normal email clients can retrieve and
 
 ### Authentication and mailboxes
 
-- When `AuthenticationRequired=false`, the server accepts any login and uses the default mailbox (`Default`); clients still need to issue an IMAP `LOGIN` command.
+- When `AuthenticationRequired=false`, the server accepts any login; clients still need to issue an IMAP `LOGIN` command. A configured username selects that user's `DefaultMailbox`, any other name the `Default` mailbox.
 - When `AuthenticationRequired=true`, the username/password must match an entry in `Users` (username comparison is case-insensitive; password comparison is exact). After login, the user's `DefaultMailbox` is selected; if it is not set, `Default` is used.
 - Each mailbox has an `INBOX` folder and a `Sent` folder. Additional folders are stored per mailbox and addressed using `/` as the hierarchy delimiter.
 - `INBOX` and `Sent` are default folders and cannot be deleted or renamed. Other folders can be created, renamed and deleted through IMAP.

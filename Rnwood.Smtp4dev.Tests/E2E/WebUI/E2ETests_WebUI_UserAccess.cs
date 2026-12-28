@@ -28,6 +28,8 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
             var options = new UITestOptions();
             var env = options.EnvironmentVariables;
             env["ServerOptions__WebAuthenticationRequired"] = "true";
+            options.Arguments.Add("--restrictuserstoownmailbox");
+            env["ServerOptions__Users__0__IsAdmin"] = "true";
             env["ServerOptions__Users__0__Username"] = "boss";
             env["ServerOptions__Users__0__Password"] = "secret";
             env["ServerOptions__Users__1__Username"] = "shop";

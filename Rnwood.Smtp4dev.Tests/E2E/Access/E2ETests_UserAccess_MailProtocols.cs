@@ -18,10 +18,13 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
         {
         }
 
-        private static E2ETestOptions CreateOptions()
+        private static E2ETestOptions CreateOptions(bool restrict)
         {
             var options = new E2ETestOptions();
             var env = options.EnvironmentVariables;
+            env["ServerOptions__WebAuthenticationRequired"] = "true";
+            env["ServerOptions__RestrictUsersToOwnMailbox"] = restrict.ToString();
+            env["ServerOptions__Users__0__IsAdmin"] = "true";
             env["ServerOptions__AuthenticationRequired"] = "true";
             env["ServerOptions__SmtpAllowAnyCredentials"] = "false";
             string[] names = { "boss", "shop1" };
@@ -142,8 +145,11 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
             throw new TimeoutException("No message for " + user);
         }
 
-        [Fact]
-        public void Pop3_GivesOnlyOwnMailbox()
+        // These protocols have no admin view, with or without the restriction
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void Pop3_GivesOnlyOwnMailbox(bool restrict)
         {
             RunE2ETest(context =>
             {
@@ -177,11 +183,14 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
                     Assert.Contains("mail of " + user, content);
                     Assert.DoesNotContain("mail of " + other, content);
                 }
-            }, CreateOptions());
+            }, CreateOptions(restrict));
         }
 
-        [Fact]
-        public void Imap_GivesOnlyOwnMailbox()
+        // These protocols have no admin view, with or without the restriction
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void Imap_GivesOnlyOwnMailbox(bool restrict)
         {
             RunE2ETest(context =>
             {
@@ -225,7 +234,7 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
                     Assert.DoesNotContain("mail of " + other, content);
                     Assert.DoesNotContain(other, imap.Imap("LIST \"\" \"*\""), StringComparison.OrdinalIgnoreCase);
                 }
-            }, CreateOptions());
+            }, CreateOptions(restrict));
         }
     }
 }

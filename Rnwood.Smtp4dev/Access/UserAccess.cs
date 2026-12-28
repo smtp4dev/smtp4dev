@@ -34,42 +34,45 @@ namespace Rnwood.Smtp4dev.Access
 
         public static UserAccess Resolve(ServerOptions options, ClaimsPrincipal principal)
         {
-            if (!options.WebAuthenticationRequired)
+            if (!IsRestrictionActive(options))
             {
                 return Full;
             }
 
             string username = principal?.Identity?.IsAuthenticated == true ? principal.Identity.Name : null;
-            UserOptions user = username == null
-                ? null
-                : options.Users?.FirstOrDefault(u => username.Equals(u.Username, StringComparison.CurrentCultureIgnoreCase));
+            UserOptions user = FindUser(options, username);
 
             if (user == null)
             {
                 return None;
             }
 
-            return IsAdminUser(options.Users, user) ? Full : new UserAccess { MailboxName = GetMailboxName(user) };
+            return user.IsAdmin
+                ? Full
+                : new UserAccess { MailboxName = string.IsNullOrEmpty(user.DefaultMailbox) ? MailboxOptions.DEFAULTNAME : user.DefaultMailbox };
         }
 
         /// <summary>
-        /// Users marked as admin are the admins. When nobody is marked, the users of the default mailbox are.
+        /// The restriction needs to know who the user is, so it only applies when web authentication is required.
         /// </summary>
-        public static bool IsAdminUser(UserOptions[] users, UserOptions user)
+        public static bool IsRestrictionActive(ServerOptions options)
         {
-            return users.Any(u => u.IsAdmin)
-                ? user.IsAdmin
-                : GetMailboxName(user) == MailboxOptions.DEFAULTNAME;
+            return options.RestrictUsersToOwnMailbox && options.WebAuthenticationRequired;
+        }
+
+        /// <summary>
+        /// The one user a name stands for. Login and access checks must agree on it.
+        /// </summary>
+        public static UserOptions FindUser(ServerOptions options, string username)
+        {
+            return username == null
+                ? null
+                : options.Users?.FirstOrDefault(u => username.Equals(u.Username, StringComparison.OrdinalIgnoreCase));
         }
 
         public static bool HasAdmin(UserOptions[] users)
         {
-            return users?.Any(u => IsAdminUser(users, u)) ?? false;
-        }
-
-        private static string GetMailboxName(UserOptions user)
-        {
-            return string.IsNullOrEmpty(user.DefaultMailbox) ? MailboxOptions.DEFAULTNAME : user.DefaultMailbox;
+            return users?.Any(u => u.IsAdmin) ?? false;
         }
     }
 }

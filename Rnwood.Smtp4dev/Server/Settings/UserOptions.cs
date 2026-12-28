@@ -15,7 +15,7 @@ namespace Rnwood.Smtp4dev.Server.Settings
 
         /// <summary>
         /// Admins can access every mailbox, the sessions, the server log and the settings.
-        /// When no user is marked as admin, the users of the default mailbox are the admins.
+        /// Only used when <see cref="ServerOptions.RestrictUsersToOwnMailbox"/> is on.
         /// </summary>
         public bool IsAdmin { get; set; }
     }

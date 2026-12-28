@@ -65,6 +65,12 @@
                             <el-switch v-model="server.webAuthenticationRequired" :disabled="server.lockedSettings.webAuthenticationRequired" />
                         </el-form-item>
 
+                        <el-form-item label="Restrict users who are not admins to their own mailbox" prop="server.restrictUsersToOwnMailbox" :rules="{validator: checkRestrictionHasAdmin}">
+                            <el-icon v-if="server.lockedSettings.restrictUsersToOwnMailbox" :title="`Locked: ${server.lockedSettings.restrictUsersToOwnMailbox}`"><Lock /></el-icon>
+
+                            <el-switch v-model="server.restrictUsersToOwnMailbox" :disabled="server.lockedSettings.restrictUsersToOwnMailbox" aria-label="Restrict users to own mailbox" />
+                        </el-form-item>
+
                         <el-form-item label="Disable HTML message sanitisation on display (DANGER!)" prop="server.disableMessageSanitisation">
                             <el-icon v-if="server.lockedSettings.disableMessageSanitisation" :title="`Locked: ${server.lockedSettings.disableMessageSanitisation}`"><Lock /></el-icon>
 
@@ -391,9 +397,8 @@
 
                         </el-form-item>
 
-                        <p>
+                        <p v-if="server.restrictUsersToOwnMailbox">
                             When web authentication is required, admins can access all mailboxes, sessions, the server log and settings. Other users can only access their own mailbox.
-                            If no user is marked as admin, the users of the 'Default' mailbox are admins.
                         </p>
 
                         <div v-for="(user, index) in server.users" :key="index">
@@ -419,7 +424,7 @@
                                         </template>
                                     </el-select>
                                 </el-form-item>
-                                <el-form-item label="Admin" :prop="'server.users[' + index + '].isAdmin'">
+                                <el-form-item v-if="server.restrictUsersToOwnMailbox" label="Admin" :prop="'server.users[' + index + '].isAdmin'">
                                     <el-checkbox v-model="user.isAdmin" aria-label="Admin" :disabled="!!server.lockedSettings.users" />
                                 </el-form-item>
                                 <el-button title="Remove" @click="server.users.splice(index, 1)" :disabled="server.lockedSettings.users">
@@ -661,7 +666,9 @@
         }
 
         checkUsernameUnique(rule: any, value: any, callback: any) {
-            if (value && this.server?.users.filter(u => u != value).find(u => u.username?.toLowerCase() == value.username?.toLowerCase())) {
+            // With the restriction on, names differing only in case would be taken for the same user.
+            const key = (name: string) => this.server?.restrictUsersToOwnMailbox ? name?.toLowerCase() : name;
+            if (value && this.server?.users.filter(u => u != value).find(u => key(u.username) == key(value.username))) {
                 callback(new Error('Username must be unique'));
             } else {
                 callback();
@@ -669,11 +676,17 @@
 
         }
 
+        checkRestrictionHasAdmin(rule: any, value: any, callback: any) {
+            if (value && this.server?.webAuthenticationRequired && !this.server.users.some(u => u.isAdmin)) {
+                callback("Mark at least one user under 'Users' as admin to enable this setting.")
+            } else {
+                callback();
+            }
+        }
+
         checkWebAuthHasUsers(rule: any, value: any, callback: any) {
             if (value && !this.server?.users?.length) {
                 callback("You must add at least one user under 'Users' to enable this setting.")
-            } else if (value && !this.server?.users.some(u => u.isAdmin || u.defaultMailbox === "Default")) {
-                callback("At least one user must be marked as admin, or use the 'Default' mailbox, to enable this setting.")
             } else {
                 callback();
             }

@@ -58,6 +58,7 @@ namespace Rnwood.Smtp4dev.Server.Settings
 
         public UserOptions[] Users { get; set; }
         public bool? WebAuthenticationRequired { get; set; }
+        public bool? RestrictUsersToOwnMailbox { get; set; }
 
         public bool? DeliverMessagesToUsersDefaultMailbox { get; set; }
         public string SmtpEnabledAuthTypesWhenNotSecureConnection { get; set; }     

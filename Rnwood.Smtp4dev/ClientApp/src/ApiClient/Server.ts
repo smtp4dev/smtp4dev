@@ -127,6 +127,7 @@ export default class Server {
     relayPassword: string;
     lockedSettings: { [key: string]: string };
     webAuthenticationRequired: boolean;
+    restrictUsersToOwnMailbox: boolean = false;
     deliverMessagesToUsersDefaultMailbox: boolean;
     smtpAllowAnyCredentials: boolean;
     minimiseToTrayIcon: boolean;
