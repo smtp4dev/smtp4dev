@@ -10,7 +10,9 @@ persistence without --recreatedb, and lowercase attachment URLs.
 import base64
 import json
 import os
+import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -106,6 +108,62 @@ def stop(proc, log):
             proc.kill()
             proc.wait(timeout=8)
     log.close()
+
+
+OPENSSL = os.environ.get("OPENSSL") or shutil.which("openssl") or r"C:\Program Files\Git\usr\bin\openssl.exe"
+
+
+def test_https_origin_checks():
+    """The CSRF guard must see the https scheme of a native TLS listener."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        key, cert, pfx = tmp / "key.pem", tmp / "cert.pem", tmp / "cert.pfx"
+        subprocess.run([OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+                        "-out", str(cert), "-days", "2", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=IP:127.0.0.1"], capture_output=True, check=True)
+        subprocess.run([OPENSSL, "pkcs12", "-export", "-out", str(pfx), "-inkey", str(key), "-in", str(cert),
+                        "-passout", "pass:change-me"], capture_output=True, check=True)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        (data_dir / "appsettings.json").write_text(json.dumps(
+            {"Kestrel": {"Certificates": {"Default": {"Path": str(pfx), "Password": "change-me"}}}}), encoding="utf-8")
+        web_port = free_port()
+        base = f"https://127.0.0.1:{web_port}"
+        context = ssl.create_default_context(cafile=str(cert))
+        # The throwaway certificate is its own CA, which strict mode refuses.
+        context.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+
+        def delete_log(headers):
+            req = urllib.request.Request(base + "/api/ServerLog", method="DELETE", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=15, context=context) as response:
+                    return response.status
+            except urllib.error.HTTPError as error:
+                return error.code
+
+        log_path = tmp / "https.log"
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen(
+                [str(RUST_EXE), f"--urls={base}", "--smtpport=0", "--imapport=0", "--pop3port=0",
+                 "--baseappdatapath", str(data_dir)],
+                cwd=str(RUST_CWD), stdout=log, stderr=subprocess.STDOUT, env=clean_env(tmp))
+            try:
+                deadline = time.time() + 180
+                while True:
+                    try:
+                        with urllib.request.urlopen(base + "/api/Version", timeout=15, context=context):
+                            break
+                    except OSError:
+                        if proc.poll() is not None or time.time() > deadline:
+                            raise RuntimeError(f"HTTPS server not ready: {log_path.read_text(errors='replace')[-2500:]}")
+                        time.sleep(0.25)
+                check("same-origin https unsafe request is allowed", delete_log({"Origin": base}) == 200)
+                check("http origin is rejected by an https listener",
+                      delete_log({"Origin": f"http://127.0.0.1:{web_port}"}) == 403)
+                check("foreign origin is rejected by an https listener",
+                      delete_log({"Origin": "https://evil.example"}) == 403)
+            finally:
+                stop(proc, log)
 
 
 def post_server(base, dto):
@@ -534,6 +592,7 @@ def main():
     test_api_contract_and_persistence()
     test_settings_paths()
     test_auth_basepath_and_ipv6()
+    test_https_origin_checks()
     test_api_compatibility_edges()
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
     return 1 if failures else 0

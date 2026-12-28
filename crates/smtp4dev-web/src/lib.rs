@@ -265,6 +265,28 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
+/// Request extension added by TLS listeners. An HTTP/1.1 request target carries
+/// no scheme, so only the listener knows that a request arrived over HTTPS.
+#[derive(Clone, Copy)]
+pub struct TlsConnection;
+
+/// Scheme and authority the client used to reach this server.
+fn request_target(req: &Request) -> (&str, &str) {
+    let scheme = if req.extensions().get::<TlsConnection>().is_some() {
+        "https"
+    } else {
+        req.uri().scheme_str().unwrap_or("http")
+    };
+    // HTTP/2 sends `:authority` (exposed on the URI) instead of `Host`.
+    let authority = req
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| req.headers().get(header::HOST).and_then(|value| value.to_str().ok()))
+        .unwrap_or("");
+    (scheme, authority)
+}
+
 fn parse_origin_url(value: &str) -> Option<url::Url> {
     let url = url::Url::parse(value.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -347,8 +369,8 @@ async fn csrf_middleware(State(state): State<Arc<AppState>>, req: Request, next:
     };
     let (host, scheme, origin_header, referer_header, sec_fetch_site) = {
         let headers = req.headers();
-        let host = headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
-        let scheme = req.uri().scheme_str().unwrap_or("http").to_string();
+        let (scheme, host) = request_target(&req);
+        let (scheme, host) = (scheme.to_string(), host.to_string());
         let origin = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
         let referer = headers.get(header::REFERER).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
         let sec_fetch_site = headers
@@ -673,7 +695,28 @@ mod path_normalization_tests {
 
 #[cfg(test)]
 mod csrf_tests {
-    use super::{browser_request_same_origin, expected_origin, parse_public_origin};
+    use super::{browser_request_same_origin, expected_origin, parse_public_origin, request_target, TlsConnection};
+    use axum::body::Body;
+    use axum::extract::Request;
+
+    #[test]
+    fn request_target_reflects_the_listener_and_http2_authority() {
+        let mut http1 = Request::builder()
+            .uri("/api/Messages")
+            .header("host", "127.0.0.1:5000")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_target(&http1), ("http", "127.0.0.1:5000"));
+        http1.extensions_mut().insert(TlsConnection);
+        assert_eq!(request_target(&http1), ("https", "127.0.0.1:5000"));
+
+        let mut http2 = Request::builder()
+            .uri("https://smtp4dev.example:8443/api/Messages")
+            .body(Body::empty())
+            .unwrap();
+        http2.extensions_mut().insert(TlsConnection);
+        assert_eq!(request_target(&http2), ("https", "smtp4dev.example:8443"));
+    }
 
     #[test]
     fn direct_request_origin_must_match_scheme_host_and_port() {
