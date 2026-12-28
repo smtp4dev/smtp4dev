@@ -82,6 +82,8 @@ smtp4dev looks for the bundled runtime in this order:
 
 The directory must contain both `rspamd-wasi-scan.wasm` and the `runtime/` folder. Keep the `rspamd-wasi/` folder intact when copying or packaging smtp4dev. For local development, extract the runtime bundle from the [smtp4dev/rspamd-wasm releases](https://github.com/smtp4dev/rspamd-wasm/releases) into `rspamd-wasi/` at the repository root; the build and publish targets copy it to the output directory.
 
+The upstream Wasmtime NuGet package does not include native libraries for `linux-musl-x64` or `linux-arm`, so the publish/pack targets download the C API native library from the matching Wasmtime GitHub release (using the version of the `Wasmtime` package reference) and add it to those release assets automatically. When the `Wasmtime` package reference is updated, the native library download follows the same version without a separate version pin.
+
 ## Viewing results
 
 - The message list has one unified **Warnings** column with a rolled-up warning count. Hover the count for details grouped by category (MIME, Spam, Grammar, HTML Compatibility and HTML Validation). While analysis is running the cell shows a loading indicator; it updates live when analysis completes.

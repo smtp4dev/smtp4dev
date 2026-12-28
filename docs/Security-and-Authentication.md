@@ -77,7 +77,7 @@ See [OAuth2/XOAUTH2 Authentication](OAuth2-XOAUTH2.md) for complete settings and
 ## IMAP and POP3 authentication
 
 - **IMAP**: when `AuthenticationRequired=true`, IMAP login requires a configured username/password and selects the user's `DefaultMailbox`. When false, any login is accepted (the client still sends `LOGIN`) and `Default` mailbox is used. IMAP currently has no TLS listener.
-- **POP3**: `USER`/`PASS` require non-empty values. When `AuthenticationRequired=true`, the username selects a configured user's `DefaultMailbox`; **POP3 does not currently verify the password**. `Pop3SecureConnectionRequired` is exposed but not enforced; use `Pop3TlsMode=ImplicitTls` or network controls. See [IMAP and POP3](IMAP-and-POP3.md).
+- **POP3**: `USER`/`PASS` require non-empty values. When `AuthenticationRequired=true`, the username/password must match an entry in `Users` and the user's `DefaultMailbox` is selected; when false, any non-empty credentials are accepted and the `Default` mailbox is used. `Pop3SecureConnectionRequired` is exposed but not enforced; use `Pop3TlsMode=ImplicitTls` or network controls. See [IMAP and POP3](IMAP-and-POP3.md).
 
 ## Protecting settings and deployments
 

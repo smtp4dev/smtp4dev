@@ -315,6 +315,12 @@ namespace Rnwood.Smtp4dev.Tests.E2E
                 {
                     args.Insert(runIndex + 1, "--name");
                     args.Insert(runIndex + 2, dockerContainerName);
+                    int insertIndex = runIndex + 3;
+                    foreach (var environmentVariable in options?.EnvironmentVariables ?? new Dictionary<string, string>())
+                    {
+                        args.Insert(insertIndex++, "-e");
+                        args.Insert(insertIndex++, $"{environmentVariable.Key}={environmentVariable.Value}");
+                    }
                 }
             }
 
