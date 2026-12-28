@@ -253,6 +253,10 @@ def run_env_case():
         rust_ext = {k: rust_server.pop(k, None) for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "grammarChecker", "grammarLanguage")}
         check("Environment-bound /api/Server exposes Rust config extensions", rust_ext.get("imapTlsMode") == "None" and rust_ext.get("maxMessageSize") is None and rust_ext.get("tlsCipherSuites") == "",
               repr(rust_ext))
+        # Mailbox restriction fields, which are off unless configured.
+        restriction = (rust_server.pop("restrictUsersToOwnMailbox", None), rust_server.pop("currentUserIsAdmin", None),
+                       [user.pop("isAdmin", None) for user in rust_server.get("users", [])])
+        check("Environment-bound /api/Server leaves the mailbox restriction off", restriction == (False, True, [False]), repr(restriction))
         server_ok = ref["server"] == rust_server
         detail = ""
         if not server_ok:
