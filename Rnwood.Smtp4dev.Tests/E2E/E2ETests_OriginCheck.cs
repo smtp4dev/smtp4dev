@@ -19,6 +19,7 @@ namespace Rnwood.Smtp4dev.Tests.E2E
             ("POST", $"api/Messages/{Id}/markRead"),
             ("POST", "api/Messages/markAllRead"),
             ("POST", $"api/Messages/{Id}/analysis"),
+            ("GET", $"api/Messages/{Id}/analysis"),
             ("PUT", "api/Messages"),
             ("DELETE", $"api/Messages/{Id}"),
             ("DELETE", "api/Messages/*"),
@@ -61,6 +62,26 @@ namespace Rnwood.Smtp4dev.Tests.E2E
         }
 
         [Fact]
+        public void HttpsProxyWhichRewritesHostWorksWithoutPublicOrigin()
+        {
+            RunE2ETest(context =>
+            {
+                using var client = new HttpClient();
+                var baseUrl = new Uri(context.BaseUrl.AbsoluteUri.TrimEnd('/') + "/");
+
+                // What a browser on https://public.example sends; Host is the address the proxy connects to.
+                foreach (var (method, path) in StateChangingRequests)
+                {
+                    var url = new Uri(baseUrl, path);
+                    Assert.True(Send(client, method, url, "https://public.example", "same-origin") != HttpStatusCode.Forbidden,
+                        $"Same-origin {method} {path} was rejected");
+                    Assert.True(Send(client, method, url, "https://public.example", "cross-site") == HttpStatusCode.Forbidden,
+                        $"Cross-site {method} {path} was not rejected");
+                }
+            }, new E2ETestOptions { InMemoryDB = true });
+        }
+
+        [Fact]
         public void ConfiguredPublicOriginIsAccepted()
         {
             RunE2ETest(context =>
@@ -77,12 +98,17 @@ namespace Rnwood.Smtp4dev.Tests.E2E
             });
         }
 
-        private static HttpStatusCode Send(HttpClient client, string method, Uri url, string origin)
+        private static HttpStatusCode Send(HttpClient client, string method, Uri url, string origin, string secFetchSite = null)
         {
             using var request = new HttpRequestMessage(new HttpMethod(method), url);
             if (origin != null)
             {
                 request.Headers.Add("Origin", origin);
+            }
+
+            if (secFetchSite != null)
+            {
+                request.Headers.Add("Sec-Fetch-Site", secFetchSite);
             }
 
             using var response = client.Send(request, HttpCompletionOption.ResponseHeadersRead);

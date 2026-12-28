@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 using Rnwood.Smtp4dev.Server.Settings;
 using Serilog;
@@ -9,7 +10,7 @@ namespace Rnwood.Smtp4dev
 {
     /// <summary>
     /// Rejects state changing requests and notification hub connections which a browser sends from another origin.
-    /// Clients which send neither Origin nor Referer are not affected.
+    /// Clients which send none of Sec-Fetch-Site, Origin and Referer are not affected.
     /// </summary>
     public class OriginCheckMiddleware
     {
@@ -27,14 +28,14 @@ namespace Rnwood.Smtp4dev
         {
             HttpRequest request = context.Request;
 
-            if (!RequiresCheck(request) || HasExpectedOrigin(request))
+            if (!RequiresCheck(request) || IsAllowed(context))
             {
                 return next(context);
             }
 
-            log.Warning("Rejected cross-origin request. Method: {method}, Path: {path}, Origin: {origin}, Referer: {referer}, Host: {host}, Scheme: {scheme}. " +
+            log.Warning("Rejected cross-origin request. Method: {method}, Path: {path}, Sec-Fetch-Site: {secFetchSite}, Origin: {origin}, Referer: {referer}, Host: {host}, Scheme: {scheme}. " +
                 "If smtp4dev is accessed through a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
-                request.Method, request.Path.Value, request.Headers["Origin"].ToString(), request.Headers["Referer"].ToString(), request.Host.Value, request.Scheme);
+                request.Method, request.Path.Value, request.Headers["Sec-Fetch-Site"].ToString(), request.Headers["Origin"].ToString(), request.Headers["Referer"].ToString(), request.Host.Value, request.Scheme);
 
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return Task.CompletedTask;
@@ -42,13 +43,108 @@ namespace Rnwood.Smtp4dev
 
         private static bool RequiresCheck(HttpRequest request)
         {
+            if (HttpMethods.IsOptions(request.Method))
+            {
+                return false;
+            }
+
             // A WebSocket handshake is a GET which browsers allow cross-origin, so hubs are checked for every method.
             if (request.Path.StartsWithSegments("/hubs"))
             {
                 return true;
             }
 
-            return !(HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method) || HttpMethods.IsOptions(request.Method));
+            if (!HttpMethods.IsGet(request.Method) && !HttpMethods.IsHead(request.Method))
+            {
+                return true;
+            }
+
+            // Reading a message's analysis queues it if it has not run yet.
+            return request.Path.StartsWithSegments("/api/Messages")
+                && request.Path.Value.TrimEnd('/').EndsWith("/analysis", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool IsAllowed(HttpContext context)
+        {
+            HttpRequest request = context.Request;
+            string secFetchSite = request.Headers["Sec-Fetch-Site"].ToString();
+
+            // The browser compares the page with the address it requested, so this holds behind proxies too.
+            if (secFetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (secFetchSite.Equals("same-site", StringComparison.OrdinalIgnoreCase)
+                || secFetchSite.Equals("cross-site", StringComparison.OrdinalIgnoreCase))
+            {
+                return IsPublicOrigin(request.Headers["Origin"].ToString());
+            }
+
+            // Chromium sends no Sec-Fetch-Site on WebSocket handshakes, so a proxy which terminates HTTPS
+            // can only be recognised by the Host header it passes on.
+            if (secFetchSite.Length == 0 && IsWebSocketHandshake(context))
+            {
+                string origin = request.Headers["Origin"].ToString();
+                return origin.Length == 0 || IsSameHost(origin, request.Host) || IsPublicOrigin(origin);
+            }
+
+            // "none", unknown values and browsers or clients which do not send the header.
+            return HasExpectedOrigin(request);
+        }
+
+        private static bool IsWebSocketHandshake(HttpContext context)
+        {
+            // HTTP/2 uses an extended CONNECT request instead of an Upgrade header.
+            IHttpExtendedConnectFeature extendedConnect = context.Features.Get<IHttpExtendedConnectFeature>();
+            if (extendedConnect?.IsExtendedConnect == true)
+            {
+                return string.Equals(extendedConnect.Protocol, "websocket", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return HttpMethods.IsGet(context.Request.Method)
+                && context.Request.Headers["Upgrade"].ToString().Equals("websocket", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Compares host and port, ignoring whether the scheme is http or https.
+        /// </summary>
+        private static bool IsSameHost(string origin, HostString host)
+        {
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+                || !Uri.TryCreate($"http://{host}", UriKind.Absolute, out var hostUri))
+            {
+                return false;
+            }
+
+            static int Port(int port) => port == 443 ? 80 : port;
+
+            return uri.IdnHost.Equals(hostUri.IdnHost, StringComparison.OrdinalIgnoreCase)
+                && Port(uri.Port) == Port(hostUri.Port);
+        }
+
+        private bool IsPublicOrigin(string origin)
+        {
+            return !string.IsNullOrWhiteSpace(serverOptions.CurrentValue.PublicOrigin)
+                && TryGetPublicOrigin(out var publicOrigin)
+                && IsSameOrigin(origin, publicOrigin);
+        }
+
+        private bool TryGetPublicOrigin(out Uri publicOrigin)
+        {
+            if (!Uri.TryCreate(serverOptions.CurrentValue.PublicOrigin, UriKind.Absolute, out publicOrigin)
+                || (publicOrigin.Scheme != Uri.UriSchemeHttp && publicOrigin.Scheme != Uri.UriSchemeHttps)
+                || !string.IsNullOrEmpty(publicOrigin.UserInfo)
+                || publicOrigin.AbsolutePath != "/"
+                || !string.IsNullOrEmpty(publicOrigin.Query)
+                || !string.IsNullOrEmpty(publicOrigin.Fragment))
+            {
+                log.Error("ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
+                return false;
+            }
+
+            return true;
         }
 
         private bool HasExpectedOrigin(HttpRequest request)
@@ -63,17 +159,10 @@ namespace Rnwood.Smtp4dev
             }
 
             Uri expected;
-            string publicOrigin = serverOptions.CurrentValue.PublicOrigin;
-            if (!string.IsNullOrWhiteSpace(publicOrigin))
+            if (!string.IsNullOrWhiteSpace(serverOptions.CurrentValue.PublicOrigin))
             {
-                if (!Uri.TryCreate(publicOrigin, UriKind.Absolute, out expected)
-                    || (expected.Scheme != Uri.UriSchemeHttp && expected.Scheme != Uri.UriSchemeHttps)
-                    || !string.IsNullOrEmpty(expected.UserInfo)
-                    || expected.AbsolutePath != "/"
-                    || !string.IsNullOrEmpty(expected.Query)
-                    || !string.IsNullOrEmpty(expected.Fragment))
+                if (!TryGetPublicOrigin(out expected))
                 {
-                    log.Error("ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
                     return false;
                 }
             }

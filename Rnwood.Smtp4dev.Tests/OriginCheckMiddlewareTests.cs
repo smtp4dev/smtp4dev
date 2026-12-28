@@ -1,5 +1,6 @@
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 using NSubstitute;
 using Rnwood.Smtp4dev.Server.Settings;
@@ -50,6 +51,9 @@ namespace Rnwood.Smtp4dev.Tests
         [InlineData("PATCH", "/api/Messages", false)]
         [InlineData("GET", "/hubs/notifications", false)]
         [InlineData("GET", "/Hubs/Notifications", false)]
+        [InlineData("GET", "/api/Messages/1/analysis", false)]
+        [InlineData("HEAD", "/api/messages/1/Analysis/", false)]
+        [InlineData("OPTIONS", "/hubs/notifications", true)]
         [InlineData("GET", "/api/Messages", true)]
         [InlineData("HEAD", "/api/Messages", true)]
         [InlineData("OPTIONS", "/api/Messages", true)]
@@ -59,6 +63,87 @@ namespace Rnwood.Smtp4dev.Tests
             context.Request.Headers["Origin"] = "http://attacker.example";
 
             await AssertResult(context, null, allowed);
+        }
+
+        [Theory]
+        // same-origin is allowed whatever the other headers say, e.g. an HTTPS proxy which rewrites Host
+        [InlineData("same-origin", null, "https://public.example", true)]
+        [InlineData("same-origin", "https://smtp4dev.example", "https://public.example", true)]
+        [InlineData("Same-Origin", null, null, true)]
+        // Other sites are rejected, even if Origin matches the request, unless it is PublicOrigin
+        [InlineData("cross-site", null, "http://smtp4dev.internal", false)]
+        [InlineData("same-site", null, "http://smtp4dev.internal", false)]
+        [InlineData("cross-site", null, null, false)]
+        [InlineData("cross-site", "https://public.example", "https://public.example", true)]
+        [InlineData("same-site", "https://public.example", "https://public.example", true)]
+        [InlineData("same-site", "https://public.example", "https://other.public.example", false)]
+        [InlineData("cross-site", "https://public.example/path", "https://public.example", false)]
+        // none and unknown values use the Origin check
+        [InlineData("none", null, null, true)]
+        [InlineData("none", null, "http://smtp4dev.internal", true)]
+        [InlineData("none", null, "https://public.example", false)]
+        [InlineData("something-new", null, "http://attacker.example", false)]
+        // Without the header, an HTTPS proxy which rewrites Host needs PublicOrigin
+        [InlineData(null, null, "https://public.example", false)]
+        [InlineData(null, "https://public.example", "https://public.example", true)]
+        public async Task Post_SecFetchSiteIsHonoured(string secFetchSite, string publicOrigin, string origin, bool allowed)
+        {
+            var context = CreateContext("POST", "/api/Messages/send");
+            context.Request.Host = new HostString("smtp4dev.internal");
+            SetHeader(context, "Sec-Fetch-Site", secFetchSite);
+            SetHeader(context, "Origin", origin);
+
+            await AssertResult(context, publicOrigin, allowed);
+        }
+
+        [Theory]
+        // No Sec-Fetch-Site (Chromium): Host and port have to match, whichever of http and https
+        [InlineData(null, "smtp4dev.example", null, "https://smtp4dev.example", true)]
+        [InlineData(null, "smtp4dev.example:443", null, "http://smtp4dev.example", true)]
+        [InlineData(null, "smtp4dev.example:80", null, "https://smtp4dev.example", true)]
+        [InlineData(null, "smtp4dev.example:8443", null, "https://smtp4dev.example:8443", true)]
+        [InlineData(null, "smtp4dev.example", null, "https://smtp4dev.example:8443", false)]
+        [InlineData(null, "smtp4dev.example", null, "https://attacker.example", false)]
+        [InlineData(null, "smtp4dev.example", null, "null", false)]
+        [InlineData(null, "smtp4dev.example", null, null, true)]
+        [InlineData(null, "smtp4dev.internal", "https://smtp4dev.example", "https://smtp4dev.example", true)]
+        [InlineData(null, "smtp4dev.internal", "https://smtp4dev.example", "http://smtp4dev.internal", true)]
+        [InlineData(null, "smtp4dev.internal", null, "https://smtp4dev.example", false)]
+        // With Sec-Fetch-Site (Firefox) the same rules as other requests apply
+        [InlineData("same-origin", "smtp4dev.internal", null, "https://smtp4dev.example", true)]
+        [InlineData("cross-site", "smtp4dev.example", null, "https://smtp4dev.example", false)]
+        public async Task WebSocketHandshake_IsChecked(string secFetchSite, string host, string publicOrigin, string origin, bool allowed)
+        {
+            var context = CreateContext("GET", "/hubs/notifications");
+            context.Request.Host = new HostString(host);
+            context.Request.Headers["Upgrade"] = "websocket";
+            SetHeader(context, "Sec-Fetch-Site", secFetchSite);
+            SetHeader(context, "Origin", origin);
+
+            await AssertResult(context, publicOrigin, allowed);
+        }
+
+        [Theory]
+        [InlineData("https://smtp4dev.example", true)]
+        [InlineData("https://attacker.example", false)]
+        public async Task Http2WebSocketHandshake_IsChecked(string origin, bool allowed)
+        {
+            var context = CreateContext("CONNECT", "/hubs/notifications");
+            var extendedConnect = Substitute.For<IHttpExtendedConnectFeature>();
+            extendedConnect.IsExtendedConnect.Returns(true);
+            extendedConnect.Protocol.Returns("websocket");
+            context.Features.Set(extendedConnect);
+            context.Request.Headers["Origin"] = origin;
+
+            await AssertResult(context, null, allowed);
+        }
+
+        private static void SetHeader(HttpContext context, string name, string value)
+        {
+            if (value != null)
+            {
+                context.Request.Headers[name] = value;
+            }
         }
 
         private static DefaultHttpContext CreateContext(string method, string path)
