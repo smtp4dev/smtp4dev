@@ -67,6 +67,18 @@ namespace Rnwood.Smtp4dev.Tests.Server
         }
 
         [Fact]
+        public async Task ServerHtmlChecksService_CheckCompatibilityAsync_UnknownClientSupport_DoesNotThrow()
+        {
+            using var service = new ServerHtmlChecksService(NullLogger<ServerHtmlChecksService>.Instance);
+
+            // Some email clients have no support data for accent-color. Fails if the bundle was
+            // built without ClientApp/patches applied.
+            var warnings = await service.CheckCompatibilityAsync("<div style=\"accent-color:red\">x</div>");
+
+            Assert.Contains(warnings, warning => warning.Feature == "accent-color" && warning.Type == "not known");
+        }
+
+        [Fact]
         public async Task ServerHtmlChecksService_ValidateHtmlAsync_ReturnsWarnings()
         {
             using var service = new ServerHtmlChecksService(NullLogger<ServerHtmlChecksService>.Instance);
