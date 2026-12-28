@@ -8,7 +8,6 @@ using System.Security.Authentication;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
-using Esprima.Ast;
 
 namespace Rnwood.Smtp4dev.Server.Settings
 {
@@ -17,6 +16,7 @@ namespace Rnwood.Smtp4dev.Server.Settings
         private string database = "database.db";
 
         public string Urls { get; set; }
+        public string PublicOrigin { get; set; }
 
         public int Port { get; set; } = 25;
         public bool AllowRemoteConnections { get; set; } = true;
@@ -94,6 +94,20 @@ namespace Rnwood.Smtp4dev.Server.Settings
         public bool DisableHtmlValidation { get; set; } = false;
 
         public bool DisableHtmlCompatibilityCheck { get; set; } = false;
+
+        /// <summary>
+        /// When true, messages are scored on receipt by the bundled Rspamd WebAssembly runtime
+        /// (hosted in-process with Wasmtime) and the score/rules are shown in the web UI.
+        /// If the runtime is unavailable, messages are still accepted and left unscored.
+        /// </summary>
+        public bool SpamScoringEnabled { get; set; } = true;
+
+        /// <summary>
+        /// Optional path to a custom Rspamd config file or directory of config overrides.
+        /// A file replaces the bundled rspamd.conf; a directory is overlaid onto the bundled
+        /// Rspamd config directory (local.d, override.d, maps.d, etc.). Requires restart.
+        /// </summary>
+        public string SpamScoringConfigPath { get; set; } = "";
 
         public long? MaxMessageSize { get; set; }
         

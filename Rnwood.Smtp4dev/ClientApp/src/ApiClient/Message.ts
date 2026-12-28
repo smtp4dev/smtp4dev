@@ -3,6 +3,7 @@ import MessageEntitySummary from "./MessageEntitySummary";
 //Header[] from Message 
 import Header from "./Header";
 import MessageWarning from "./MessageWarning";
+import type { AnalysisSummary } from "./MessageAnalysis";
 export default class Message {
   deliveredTo: string[];
   constructor(
@@ -56,5 +57,15 @@ export default class Message {
   hasHtmlBody: boolean;
   hasPlainTextBody: boolean;
   warnings: MessageWarning[];
+  spamScore?: number | null;
+  spamThreshold?: number | null;
+  isSpam?: boolean | null;
+  spamAction?: string | null;
+  spamRules?: string[] | null;
+  spamSymbols?: { name: string; score: number; description?: string }[] | null;
+  spamThresholds?: Record<string, number> | null;
+  warningCount?: number;
+  analysisStatus?: string;
+  analysis?: AnalysisSummary | null;
   
 }

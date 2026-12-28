@@ -1,4 +1,6 @@
-﻿export default class MessageSummary {
+﻿import type { AnalysisSummary } from "./MessageAnalysis";
+
+export default class MessageSummary {
   deliveredTo: string[];
   constructor(
     id: string,
@@ -33,4 +35,14 @@
   isUnread: boolean;
   isRelayed: boolean;
   hasWarnings: boolean;
+  spamScore?: number | null;
+  spamThreshold?: number | null;
+  isSpam?: boolean | null;
+  spamAction?: string | null;
+  spamRules?: string[] | null;
+  spamSymbols?: { name: string; score: number; description?: string }[] | null;
+  spamThresholds?: Record<string, number> | null;
+  warningCount?: number;
+  analysisStatus?: string;
+  analysis?: AnalysisSummary | null;
 }

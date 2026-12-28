@@ -16,6 +16,8 @@ using Rnwood.Smtp4dev.Server.Settings;
 using Org.BouncyCastle.Cms;
 using StreamLib;
 using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Options;
 using Rnwood.SmtpServer;
 using Microsoft.AspNetCore.Http;
 using MimeKit;
@@ -31,16 +33,103 @@ namespace Rnwood.Smtp4dev.Controllers
     {
         private readonly ILogger log = Log.ForContext<MessagesController>();
         
-        public MessagesController(IMessagesRepository messagesRepository, ISmtp4devServer server, MimeProcessingService mimeProcessingService)
+        public MessagesController(IMessagesRepository messagesRepository, ISmtp4devServer server, MimeProcessingService mimeProcessingService,
+            HarperService harperService = null, ServerHtmlChecksService htmlChecksService = null, IOptionsMonitor<Server.Settings.ServerOptions> serverOptions = null,
+            MessageAnalysisQueue analysisQueue = null)
         {
             this.messagesRepository = messagesRepository;
             this.server = server;
             this.mimeProcessingService = mimeProcessingService;
+            this.harperService = harperService;
+            this.htmlChecksService = htmlChecksService;
+            this.serverOptions = serverOptions;
+            this.analysisQueue = analysisQueue;
         }
 
         private readonly IMessagesRepository messagesRepository;
         private readonly ISmtp4devServer server;
         private readonly MimeProcessingService mimeProcessingService;
+        private readonly HarperService harperService;
+        private readonly ServerHtmlChecksService htmlChecksService;
+        private readonly IOptionsMonitor<Server.Settings.ServerOptions> serverOptions;
+        private readonly MessageAnalysisQueue analysisQueue;
+
+        private bool IsSameOriginRequest()
+        {
+            bool isSameOrigin = HasExpectedOrigin();
+            if (!isSameOrigin)
+            {
+                log.Warning("Rejected cross-origin request. Origin: {origin}, Referer: {referer}, Host: {host}, Scheme: {scheme}. " +
+                    "If smtp4dev is accessed through a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
+                    Request.Headers["Origin"].ToString(), Request.Headers["Referer"].ToString(), Request.Host.Value, Request.Scheme);
+            }
+
+            return isSameOrigin;
+        }
+
+        private bool HasExpectedOrigin()
+        {
+            string originHeader = Request.Headers["Origin"].ToString();
+            string refererHeader = Request.Headers["Referer"].ToString();
+            string origin = originHeader;
+            if (string.IsNullOrEmpty(origin))
+            {
+                origin = refererHeader;
+            }
+
+            if (string.IsNullOrEmpty(origin))
+            {
+                // Non-browser API clients may not send either header.
+                return true;
+            }
+
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri))
+            {
+                return false;
+            }
+
+            Uri requestUri;
+            string publicOrigin = serverOptions?.CurrentValue.PublicOrigin;
+            if (!string.IsNullOrWhiteSpace(publicOrigin))
+            {
+                if (!Uri.TryCreate(publicOrigin, UriKind.Absolute, out requestUri)
+                    || (requestUri.Scheme != Uri.UriSchemeHttp && requestUri.Scheme != Uri.UriSchemeHttps)
+                    || !string.IsNullOrEmpty(requestUri.UserInfo)
+                    || requestUri.AbsolutePath != "/"
+                    || !string.IsNullOrEmpty(requestUri.Query)
+                    || !string.IsNullOrEmpty(requestUri.Fragment))
+                {
+                    log.Error("ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
+                    return false;
+                }
+            }
+            else if (!Uri.TryCreate($"{Request.Scheme}://{Request.Host}", UriKind.Absolute, out requestUri))
+            {
+                return false;
+            }
+
+            bool originMatchesRequest = originUri.Scheme.Equals(requestUri.Scheme, StringComparison.OrdinalIgnoreCase)
+                && originUri.IdnHost.Equals(requestUri.IdnHost, StringComparison.OrdinalIgnoreCase)
+                && originUri.Port == requestUri.Port;
+            if (!originMatchesRequest)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(originHeader) && !string.IsNullOrEmpty(refererHeader))
+            {
+                if (!Uri.TryCreate(refererHeader, UriKind.Absolute, out var refererUri))
+                {
+                    return false;
+                }
+
+                return refererUri.Scheme.Equals(requestUri.Scheme, StringComparison.OrdinalIgnoreCase)
+                    && refererUri.IdnHost.Equals(requestUri.IdnHost, StringComparison.OrdinalIgnoreCase)
+                    && refererUri.Port == requestUri.Port;
+            }
+
+            return true;
+        }
 
         /// <summary>
         /// Returns all new messages in the INBOX folder since the provided message ID. Returns only the summary without message content.
@@ -68,7 +157,7 @@ namespace Rnwood.Smtp4dev.Controllers
         /// </summary>
         /// <param name="searchTerms">Case insensitive term to search for in subject, from, to, cc, body content, and attachment filenames</param>
         /// <param name="mailboxName">Mailbox name. If not specified, defaults to the mailboxName with name 'Default'</param>
-        /// <param name="folderName">Folder name (INBOX, Sent). If not specified, returns all messages in mailbox</param>
+        /// <param name="folderName">Folder name (for example INBOX or Sent). If not specified, defaults to INBOX.</param>
         /// <param name="sortColumn">Property name from response type to sort by</param>
         /// <param name="sortIsDescending">True if sort should be descending</param>
         /// <param name="page">Page number to retrieve</param>
@@ -200,6 +289,11 @@ namespace Rnwood.Smtp4dev.Controllers
             [FromForm] string bodyHtml = null,
             [FromForm] List<IFormFile> attachments = null)
         {
+            if (!IsSameOriginRequest())
+            {
+                return StatusCode(StatusCodes.Status403Forbidden);
+            }
+
             // Handle different content types
             if (HttpContext.Request.ContentType?.StartsWith("text/html") == true)
             {
@@ -265,6 +359,11 @@ namespace Rnwood.Smtp4dev.Controllers
             [FromForm] string bodyHtml = null,
             [FromForm] List<IFormFile> attachments = null)
         {
+            if (!IsSameOriginRequest())
+            {
+                return StatusCode(StatusCodes.Status403Forbidden);
+            }
+
             // Handle different content types
             if (HttpContext.Request.ContentType?.StartsWith("text/html") == true)
             {
@@ -337,6 +436,11 @@ namespace Rnwood.Smtp4dev.Controllers
         [HttpPost("{id}/relay")]
         public async Task<IActionResult> RelayMessage(Guid id, [FromBody] MessageRelayOptions options)
         {
+            if (!IsSameOriginRequest())
+            {
+                return StatusCode(StatusCodes.Status403Forbidden);
+            }
+
             var message = await GetDbMessage(id, true);
             var relayResult = server.TryRelayMessage(message,
                 options?.OverrideRecipientAddresses?.Length > 0
@@ -407,6 +511,166 @@ namespace Rnwood.Smtp4dev.Controllers
         public async Task<string> GetPartSourceRaw(Guid id, string partid)
         {
             return ApiModel.Message.GetPartSource(await GetMessage(id), partid);
+        }
+
+        /// <summary>
+        /// Returns the rolled-up analysis result for the message, including spam, grammar, HTML compatibility,
+        /// HTML validation and MIME findings. Queues analysis if it has not started yet.
+        /// </summary>
+        [HttpGet("{id}/analysis")]
+        [SwaggerResponse(System.Net.HttpStatusCode.OK, typeof(MessageAnalysisDetails), Description = "")]
+        [SwaggerResponse(System.Net.HttpStatusCode.NotFound, typeof(void), Description = "If the message does not exist")]
+        [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
+        public async Task<ActionResult<MessageAnalysisDetails>> GetMessageAnalysis(Guid id)
+        {
+            var dbMessage = await messagesRepository.TryGetMessageById(id, false);
+            if (dbMessage == null)
+            {
+                return NotFound();
+            }
+
+            string status = dbMessage.AnalysisStatus;
+            if (string.IsNullOrWhiteSpace(status) || status == AnalysisStatuses.NotAnalyzed || status == AnalysisStatuses.Pending)
+            {
+                if (analysisQueue != null)
+                {
+                    analysisQueue.Enqueue(id);
+                    status = AnalysisStatuses.Pending;
+                }
+            }
+
+            return Ok(MessageAnalysisJson.BuildDetails(dbMessage, status));
+        }
+
+        /// <summary>
+        /// Queues (or re-queues) analysis for the message.
+        /// </summary>
+        [HttpPost("{id}/analysis")]
+        [SwaggerResponse(System.Net.HttpStatusCode.Accepted, typeof(MessageAnalysisDetails), Description = "Analysis queued")]
+        [SwaggerResponse(System.Net.HttpStatusCode.NotFound, typeof(void), Description = "If the message does not exist")]
+        [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
+        public async Task<ActionResult<MessageAnalysisDetails>> QueueMessageAnalysis(Guid id)
+        {
+            var dbMessage = await messagesRepository.TryGetMessageById(id, true);
+            if (dbMessage == null)
+            {
+                return NotFound();
+            }
+
+            string previousStatus = dbMessage.AnalysisStatus;
+            string previousSummary = dbMessage.AnalysisSummaryJson;
+            string previousResults = dbMessage.AnalysisResultsJson;
+            int previousWarningCount = dbMessage.AnalysisWarningCount;
+
+            dbMessage.AnalysisStatus = AnalysisStatuses.Pending;
+            dbMessage.AnalysisSummaryJson = null;
+            dbMessage.AnalysisResultsJson = null;
+            dbMessage.AnalysisWarningCount = 0;
+            if (messagesRepository.DbContext != null)
+            {
+                await messagesRepository.DbContext.SaveChangesAsync();
+            }
+
+            bool queued = analysisQueue == null || analysisQueue.Enqueue(id, forceRerun: true);
+            if (!queued)
+            {
+                dbMessage.AnalysisStatus = previousStatus;
+                dbMessage.AnalysisSummaryJson = previousSummary;
+                dbMessage.AnalysisResultsJson = previousResults;
+                dbMessage.AnalysisWarningCount = previousWarningCount;
+                if (messagesRepository.DbContext != null)
+                {
+                    await messagesRepository.DbContext.SaveChangesAsync();
+                }
+
+                return new ObjectResult("The background analysis queue is unavailable.") { StatusCode = 503 };
+            }
+
+            return Accepted(MessageAnalysisJson.BuildDetails(dbMessage, AnalysisStatuses.Pending));
+        }
+
+        /// <summary>
+        /// Checks the message body grammar with the bundled Harper WebAssembly runtime.
+        /// </summary>
+        [HttpGet("{id}/grammar")]
+        [SwaggerResponse(System.Net.HttpStatusCode.OK, typeof(HarperScanResult), Description = "")]
+        [SwaggerResponse(System.Net.HttpStatusCode.NotFound, typeof(void), Description = "If the message does not exist")]
+        [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
+        public async Task<ActionResult<HarperScanResult>> GetMessageGrammar(Guid id)
+        {
+            var dbMessage = await messagesRepository.TryGetMessageById(id, false);
+            if (dbMessage == null)
+            {
+                return NotFound();
+            }
+
+            if (harperService == null)
+            {
+                return Ok(new HarperScanResult
+                {
+                    Status = "unavailable",
+                    Error = "The bundled Harper WASI grammar runtime is not available."
+                });
+            }
+
+            var apiMessage = new ApiModel.Message(dbMessage);
+            string text = apiMessage.MimeMessage != null
+                ? mimeProcessingService.ExtractBodyText(apiMessage.MimeMessage)
+                : Encoding.UTF8.GetString(dbMessage.Data ?? Array.Empty<byte>());
+
+            return Ok(await harperService.CheckAsync(text));
+        }
+
+        /// <summary>
+        /// Checks the HTML body compatibility using the server-side HTML compatibility checker.
+        /// </summary>
+        [HttpGet("{id}/html-compatibility")]
+        [SwaggerResponse(System.Net.HttpStatusCode.OK, typeof(List<HtmlCompatibilityWarning>), Description = "")]
+        [SwaggerResponse(System.Net.HttpStatusCode.NotFound, typeof(void), Description = "If the message does not exist")]
+        [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
+        public async Task<ActionResult<List<HtmlCompatibilityWarning>>> GetMessageHtmlCompatibility(Guid id)
+        {
+            var dbMessage = await messagesRepository.TryGetMessageById(id, false);
+            if (dbMessage == null)
+            {
+                return NotFound();
+            }
+
+            var apiMessage = new ApiModel.Message(dbMessage);
+            if (!apiMessage.HasHtmlBody || htmlChecksService == null || serverOptions?.CurrentValue.DisableHtmlCompatibilityCheck == true)
+            {
+                return Ok(new List<HtmlCompatibilityWarning>());
+            }
+
+            string html = apiMessage.MimeMessage?.HtmlBody ?? "";
+            return Ok(await htmlChecksService.CheckCompatibilityAsync(html));
+        }
+
+        /// <summary>
+        /// Validates the HTML body using the server-side HTML validator.
+        /// </summary>
+        [HttpGet("{id}/html-validation")]
+        [SwaggerResponse(System.Net.HttpStatusCode.OK, typeof(object), Description = "")]
+        [SwaggerResponse(System.Net.HttpStatusCode.NotFound, typeof(void), Description = "If the message does not exist")]
+        [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
+        public async Task<ActionResult<JsonElement>> GetMessageHtmlValidation(Guid id)
+        {
+            var dbMessage = await messagesRepository.TryGetMessageById(id, false);
+            if (dbMessage == null)
+            {
+                return NotFound();
+            }
+
+            var apiMessage = new ApiModel.Message(dbMessage);
+            if (!apiMessage.HasHtmlBody || htmlChecksService == null || serverOptions?.CurrentValue.DisableHtmlValidation == true)
+            {
+                using var empty = JsonDocument.Parse("[]");
+                return Ok(empty.RootElement.Clone());
+            }
+
+            string html = apiMessage.MimeMessage?.HtmlBody ?? "";
+            string config = serverOptions?.CurrentValue.HtmlValidateConfig ?? "{}";
+            return Ok(await htmlChecksService.ValidateHtmlAsync(html, config));
         }
 
         /// <summary>
@@ -606,9 +870,10 @@ namespace Rnwood.Smtp4dev.Controllers
 
                 dbMessage.ImapUid = ImapUidAllocator.AllocateNextUid(dbContext);
 
-                // Add to database
+                // Add to database first so the imported message appears immediately; analysis runs in the background.
                 dbContext.Messages.Add(dbMessage);
                 await dbContext.SaveChangesAsync();
+                analysisQueue?.Enqueue(dbMessage.Id);
 
                 return Ok(dbMessage.Id);
             }
