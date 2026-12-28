@@ -4,7 +4,7 @@ smtp4dev checks message grammar, HTML compatibility and HTML validation on the s
 
 ## Grammar check
 
-The grammar checker uses [Harper](https://github.com/Automattic/harper) compiled to `wasm32-wasip1` and hosted in-process with Wasmtime. The compiled scanner (`harper-wasi-scan.wasm`) is bundled in the `harper-wasi` folder next to the application.
+The grammar checker uses [Harper](https://github.com/Automattic/harper) compiled to `wasm32-wasip1` and hosted in-process with Wasmtime. The compiled scanner (`harper-wasi-scan.wasm`) is bundled in the `harper-wasi` folder next to the application. Native Wasmtime libraries for the `linux-musl-x64` and `linux-arm` release assets are fetched from the matching Wasmtime GitHub release during publish/pack, tracking the version of the `Wasmtime` package reference automatically.
 
 - Messages are stored and shown in the list immediately; grammar checking and the other analysis checks run in a background worker after ingest. The unified **Warnings** column shows a loading indicator until analysis completes, then updates live with the rolled-up count and hover details.
 - In the message view, open **Analysis -> Grammar**. The check extracts the message body text (plain text and/or the text content of HTML) and uses the stored analysis result from `GET /api/Messages/{id}/analysis`.
