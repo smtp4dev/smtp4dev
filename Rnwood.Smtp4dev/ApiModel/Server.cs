@@ -63,6 +63,7 @@ namespace Rnwood.Smtp4dev.ApiModel
         public string RelayTlsMode { get; set; }
         public string RelayAutomaticRelayExpression { get; set; }
         public bool WebAuthenticationRequired { get; set; }
+        public bool RestrictUsersToOwnMailbox { get; set; }
         public bool DeliverMessagesToUsersDefaultMailbox { get; set; }
         public bool DesktopMinimiseToTrayIcon { get;  set; }
         public bool IsDesktopApp { get; internal set; }
@@ -74,6 +75,8 @@ namespace Rnwood.Smtp4dev.ApiModel
         public string CurrentUserName { get; set; }
 
         public string CurrentUserDefaultMailboxName { get; set; }
+
+        public bool CurrentUserIsAdmin { get; set; }
         public string HtmlValidateConfig { get; set; }
         public bool DisableHtmlValidation { get; set; }
         public bool DisableHtmlCompatibilityCheck { get; set; }

@@ -624,9 +624,22 @@ namespace Rnwood.Smtp4dev.Server
 
             private string GetMailboxName(IMAP_Session session)
             {
-                var userName = session.AuthenticatedUserIdentity?.Name;
-                var configUser = this.serverOptions.CurrentValue.Users?.FirstOrDefault(u => string.Equals(userName, u.Username, StringComparison.OrdinalIgnoreCase));
+                var configUser = FindUser(session.AuthenticatedUserIdentity?.Name);
+
+                // A user who has been removed or renamed since logging in gets no mailbox, not the default one.
+                if (configUser == null && this.serverOptions.CurrentValue.AuthenticationRequired)
+                {
+                    return null;
+                }
+
                 return configUser?.DefaultMailbox ?? "Default";
+            }
+
+            // Login and mailbox selection must find the same user. A culture-aware comparison also matches
+            // names containing ignorable characters, which would then not be found here.
+            private UserOptions FindUser(string userName)
+            {
+                return this.serverOptions.CurrentValue.Users?.FirstOrDefault(u => string.Equals(userName, u.Username, StringComparison.OrdinalIgnoreCase));
             }
 
             private void Session_Fetch(object sender, IMAP_e_Fetch e)
@@ -658,7 +671,7 @@ namespace Rnwood.Smtp4dev.Server
                     return;
                 }
 
-                var user = serverOptions.CurrentValue.Users?.FirstOrDefault(u => e.UserName.Equals(u.Username, StringComparison.CurrentCultureIgnoreCase));
+                var user = FindUser(e.UserName);
 
                 if (user != null && e.Password.Equals(user.Password))
                 {

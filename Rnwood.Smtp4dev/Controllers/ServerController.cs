@@ -1,3 +1,4 @@
+using Rnwood.Smtp4dev.Access;
 using System;
 using System.Linq;
 using Microsoft.AspNetCore.Mvc;
@@ -58,6 +59,7 @@ namespace Rnwood.Smtp4dev.Controllers
         /// </summary>
         /// <returns></returns>
         [HttpGet]
+        [AllowMailboxUser(MailboxUserScope.General)]
         public ApiModel.Server GetServer()
         {
             string currentUserName = this.User?.Identity?.Name;
@@ -70,6 +72,12 @@ namespace Rnwood.Smtp4dev.Controllers
                 {
                     currentUserDefaultMailbox = user.DefaultMailbox ?? MailboxOptions.DEFAULTNAME;
                 }
+            }
+
+            UserAccess access = UserAccess.Resolve(serverOptions.CurrentValue, this.User);
+            if (!access.IsAdmin)
+            {
+                return GetServerForMailboxUser(currentUserName, access.MailboxName);
             }
 
             var lockedSettings = GetLockedSettings(true);
@@ -113,6 +121,7 @@ namespace Rnwood.Smtp4dev.Controllers
                 CommandValidationExpression = serverOptionsCurrentValue.CommandValidationExpression,
                 DisableIPv6 = serverOptionsCurrentValue.DisableIPv6,
                 WebAuthenticationRequired = serverOptionsCurrentValue.WebAuthenticationRequired,
+                RestrictUsersToOwnMailbox = serverOptionsCurrentValue.RestrictUsersToOwnMailbox,
                 DeliverMessagesToUsersDefaultMailbox = serverOptionsCurrentValue.GetDeliverMessagesToUsersDefaultMailbox(),
                 Users = serverOptionsCurrentValue.Users,
                 Mailboxes = serverOptionsCurrentValue.Mailboxes,
@@ -122,6 +131,7 @@ namespace Rnwood.Smtp4dev.Controllers
                 SmtpEnabledAuthTypesWhenSecureConnection = serverOptionsCurrentValue.SmtpEnabledAuthTypesWhenSecureConnection.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
                 CurrentUserName = currentUserName,
                 CurrentUserDefaultMailboxName = currentUserDefaultMailbox,
+                CurrentUserIsAdmin = true,
                 HtmlValidateConfig = serverOptionsCurrentValue.HtmlValidateConfig != null ? serverOptionsCurrentValue.HtmlValidateConfig : null,
                 DisableHtmlValidation = serverOptionsCurrentValue.DisableHtmlValidation,
                 DisableHtmlCompatibilityCheck = serverOptionsCurrentValue.DisableHtmlCompatibilityCheck,
@@ -130,6 +140,37 @@ namespace Rnwood.Smtp4dev.Controllers
                 OAuth2Authority = serverOptionsCurrentValue.OAuth2Authority,
                 OAuth2Audience = serverOptionsCurrentValue.OAuth2Audience,
                 OAuth2Issuer = serverOptionsCurrentValue.OAuth2Issuer
+            };
+        }
+
+        /// <summary>
+        /// Only what the message pages need. No users, passwords, relay or routing settings.
+        /// </summary>
+        private ApiModel.Server GetServerForMailboxUser(string userName, string mailboxName)
+        {
+            ServerOptions options = serverOptions.CurrentValue;
+
+            return new ApiModel.Server
+            {
+                IsRunning = server.IsRunning,
+                SettingsAreEditable = false,
+                LockedSettings = new Dictionary<string, string>(),
+                HostName = options.HostName,
+                Port = options.Port,
+                DisableMessageSanitisation = options.DisableMessageSanitisation,
+                DisableHtmlValidation = options.DisableHtmlValidation,
+                DisableHtmlCompatibilityCheck = options.DisableHtmlCompatibilityCheck,
+                SpamScoringEnabled = options.SpamScoringEnabled,
+                WebAuthenticationRequired = options.WebAuthenticationRequired,
+                RestrictUsersToOwnMailbox = options.RestrictUsersToOwnMailbox,
+                Users = [],
+                Mailboxes = [],
+                RelayAutomaticEmails = [],
+                SmtpEnabledAuthTypesWhenNotSecureConnection = [],
+                SmtpEnabledAuthTypesWhenSecureConnection = [],
+                CurrentUserName = userName,
+                CurrentUserDefaultMailboxName = mailboxName,
+                CurrentUserIsAdmin = false
             };
         }
 
@@ -247,6 +288,11 @@ namespace Rnwood.Smtp4dev.Controllers
                 return Unauthorized("Settings are locked");
             }
 
+            if (serverUpdate.RestrictUsersToOwnMailbox && serverUpdate.WebAuthenticationRequired && !UserAccess.HasAdmin(serverUpdate.Users))
+            {
+                return BadRequest("At least one user must be an admin when users are restricted to their own mailbox.");
+            }
+
             var currentSettings = GetServer();
 
             var lockedSettings = GetLockedSettings(false);
@@ -303,6 +349,7 @@ namespace Rnwood.Smtp4dev.Controllers
             newSettings.Users = serverUpdate.Users != defaultSettingsFile.ServerOptions.Users ? serverUpdate.Users : null;
             newSettings.Mailboxes = serverUpdate.Mailboxes != defaultSettingsFile.ServerOptions.Mailboxes ? serverUpdate.Mailboxes : null;
             newSettings.WebAuthenticationRequired = serverUpdate.WebAuthenticationRequired != defaultSettingsFile.ServerOptions.WebAuthenticationRequired ? serverUpdate.WebAuthenticationRequired : null;
+            newSettings.RestrictUsersToOwnMailbox = serverUpdate.RestrictUsersToOwnMailbox != defaultSettingsFile.ServerOptions.RestrictUsersToOwnMailbox ? serverUpdate.RestrictUsersToOwnMailbox : null;
             newSettings.DeliverMessagesToUsersDefaultMailbox = serverUpdate.DeliverMessagesToUsersDefaultMailbox != defaultSettingsFile.ServerOptions.DeliverMessagesToUsersDefaultMailbox ? serverUpdate.DeliverMessagesToUsersDefaultMailbox : null;
             newSettings.SmtpAllowAnyCredentials = serverUpdate.SmtpAllowAnyCredentials != defaultSettingsFile.ServerOptions.SmtpAllowAnyCredentials ? serverUpdate.SmtpAllowAnyCredentials : null;
             newSettings.SmtpEnabledAuthTypesWhenNotSecureConnection = string.Join(",", serverUpdate.SmtpEnabledAuthTypesWhenNotSecureConnection) != defaultSettingsFile.ServerOptions.SmtpEnabledAuthTypesWhenNotSecureConnection ? string.Join(",", serverUpdate.SmtpEnabledAuthTypesWhenNotSecureConnection) : null;

@@ -8,7 +8,7 @@ smtp4dev is a development and testing tool. It captures email in plaintext stora
 - **SMTP requires no authentication and accepts any credentials** when authentication is required (`AuthenticationRequired=false`, `SmtpAllowAnyCredentials=true` by default).
 - **IMAP and POP3 are plain TCP**; IMAP has no TLS listener and POP3 TLS is opt-in via `Pop3TlsMode`.
 - The database is an unencrypted SQLite file and stored messages/attachments can be read from disk.
-- `GET /api/Server` returns configured users (including passwords) and, when settings are editable, the relay password. Never expose the API to untrusted callers.
+- `GET /api/Server` returns configured users (including passwords) and, when settings are editable, the relay password to admins, which means everyone when `WebAuthenticationRequired=false`. Never expose the API to untrusted callers.
 
 See [Docker Security](Docker-Security.md) for safe container port publishing and [HTTPS for Web Interface](HTTPS-TLS-SSL-for-the-web-interface.md) for TLS/reverse-proxy options.
 
@@ -29,7 +29,48 @@ Users are configured in `ServerOptions:Users` (or **Settings → Users**):
 - `Username` and `Password` are shared by web/API Basic auth, SMTP authentication and IMAP login.
 - `DefaultMailbox` selects the mailbox for IMAP/POP3 and authenticated-user mailbox routing; it must name a configured mailbox (or `Default`).
 - Usernames are compared case-insensitively; passwords are compared exactly.
-- There are no roles/permissions: every authenticated user can access all API endpoints and settings when editable.
+- `IsAdmin` (default `false`) marks an admin. It only matters when [users are restricted to their own mailbox](#restricting-users-to-their-own-mailbox).
+- By default every authenticated web/API user can access every mailbox, the sessions, the server log and the settings.
+
+## Restricting users to their own mailbox
+
+This is off by default. To turn it on:
+
+1. Set `WebAuthenticationRequired=true` (`--webauthenticationrequired`).
+2. Set `RestrictUsersToOwnMailbox=true` (`--restrictuserstoownmailbox`, environment variable `ServerOptions__RestrictUsersToOwnMailbox`, or **Settings > General**).
+3. Mark at least one user as admin with `"IsAdmin": true` (or the **Admin** checkbox under **Settings > Users**). Only marked users are admins.
+4. Set `AuthenticationRequired=true` if IMAP or POP3 are reachable, see below.
+
+```json
+{
+  "ServerOptions": {
+    "WebAuthenticationRequired": true,
+    "RestrictUsersToOwnMailbox": true,
+    "AuthenticationRequired": true,
+    "Users": [
+      { "Username": "admin", "Password": "secret1", "IsAdmin": true },
+      { "Username": "shop", "Password": "secret2", "DefaultMailbox": "Shop" }
+    ],
+    "Mailboxes": [ { "Name": "Shop", "Recipients": "*@shop.example" } ]
+  }
+}
+```
+
+In the web interface, API and live notifications:
+
+- Admins can access all mailboxes, sessions, the server log and settings.
+- Every other user can access only the mailbox in their `DefaultMailbox`: read, mark as read and delete its messages. Relaying, replying, sending and importing are for admins only. A message in another mailbox is reported as not found (404), other refused requests return 403.
+- Sessions and the server log are for admins only, including a user's own sessions. A session log shows every recipient (including Bcc) of all its messages and the `AUTH` lines with the credentials, and one session can deliver to several mailboxes.
+- Each mailbox's copy of a message lists **every** recipient of that message (`To`, and `Bcc` for recipients not named in the headers), including recipients delivered to other mailboxes. A user can therefore see the addresses of other recipients, including Bcc, of messages delivered to their mailbox. IMAP and POP3 show only the message headers.
+- The web interface hides what the user cannot access. Their settings dialog contains only the **User Settings** stored in the browser.
+- API requests without `mailboxName` use the user's own mailbox.
+- Settings cannot be saved with the restriction and web authentication on and no admin. If a settings file has no admin, nobody is one until the file is edited.
+
+Changes apply immediately. The restriction has no effect while `WebAuthenticationRequired=false`, because users are then unknown.
+
+IMAP and POP3 are not changed by this option. They have no admins: every user, admin or not, gets only their own `DefaultMailbox`, and only when `AuthenticationRequired=true`. **`AuthenticationRequired` is `false` by default, and then anyone who can connect can read any user's mailbox over IMAP** by logging in with that user's name and any password. Set it to `true`, or do not expose the IMAP and POP3 ports.
+
+SMTP is for submission only and gives no access to stored mail. Any sender can deliver to any mailbox, and messages sent over SMTP are relayed automatically if automatic relaying is configured, whoever sent them. The terminal UI (`--tui`) is not restricted.
 
 ## Web and API authentication
 
@@ -76,7 +117,7 @@ See [OAuth2/XOAUTH2 Authentication](OAuth2-XOAUTH2.md) for complete settings and
 
 ## IMAP and POP3 authentication
 
-- **IMAP**: when `AuthenticationRequired=true`, IMAP login requires a configured username/password and selects the user's `DefaultMailbox`. When false, any login is accepted (the client still sends `LOGIN`) and `Default` mailbox is used. IMAP currently has no TLS listener.
+- **IMAP**: when `AuthenticationRequired=true`, IMAP login requires a configured username/password and selects the user's `DefaultMailbox`. When false, any login is accepted (the client still sends `LOGIN`); a configured username selects that user's `DefaultMailbox`, any other name the `Default` mailbox. IMAP currently has no TLS listener.
 - **POP3**: `USER`/`PASS` require non-empty values. When `AuthenticationRequired=true`, the username/password must match an entry in `Users` and the user's `DefaultMailbox` is selected; when false, any non-empty credentials are accepted and the `Default` mailbox is used. `Pop3SecureConnectionRequired` is exposed but not enforced; use `Pop3TlsMode=ImplicitTls` or network controls. See [IMAP and POP3](IMAP-and-POP3.md).
 
 ## Protecting settings and deployments

@@ -12,6 +12,12 @@ namespace Rnwood.Smtp4dev.Server.Settings
         public string Password { get; set; }
 
         public string DefaultMailbox { get; set; } = "Default";
+
+        /// <summary>
+        /// Admins can access every mailbox, the sessions, the server log and the settings.
+        /// Only used when <see cref="ServerOptions.RestrictUsersToOwnMailbox"/> is on.
+        /// </summary>
+        public bool IsAdmin { get; set; }
     }
 
     public class UserFromStringConverter : TypeConverter

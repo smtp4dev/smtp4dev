@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Rnwood.Smtp4dev.Access;
 using Rnwood.Smtp4dev.Data;
 using Rnwood.Smtp4dev.Server;
 using Rnwood.Smtp4dev.Server.Settings;
@@ -39,6 +40,13 @@ namespace Rnwood.Smtp4dev
 
         public Task<bool> IsValidAsync(string username, string password)
         {
+            if (UserAccess.IsRestrictionActive(this.serverOptions.CurrentValue))
+            {
+                // A second entry with the same name must not log in and then get the role and mailbox of the first.
+                UserOptions user = UserAccess.FindUser(this.serverOptions.CurrentValue, username);
+                return Task.FromResult(user != null && password == user.Password);
+            }
+
             return Task.FromResult(this.serverOptions.CurrentValue.Users?
                 .Any(u =>
                     username.Equals(u.Username, System.StringComparison.CurrentCultureIgnoreCase) &&

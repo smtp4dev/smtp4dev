@@ -42,6 +42,7 @@ namespace Rnwood.Smtp4dev.TUI
         private CheckBox authenticationRequiredCheck;
         private CheckBox smtpAllowAnyCredentialsCheck;
         private CheckBox webAuthenticationRequiredCheck;
+        private CheckBox restrictUsersToOwnMailboxCheck;
         
         // Message processing settings
         private CheckBox disableMessageSanitisationCheck;
@@ -287,6 +288,13 @@ namespace Rnwood.Smtp4dev.TUI
                 Y = y++
             };
             contentView.Add(webAuthenticationRequiredCheck);
+
+            restrictUsersToOwnMailboxCheck = new CheckBox("Restrict Non-Admin Users To Own Mailbox")
+            {
+                X = 3,
+                Y = y++
+            };
+            contentView.Add(restrictUsersToOwnMailboxCheck);
 
             y++; // Blank line
 
@@ -538,6 +546,7 @@ namespace Rnwood.Smtp4dev.TUI
             authenticationRequiredCheck.Checked = serverOptions.AuthenticationRequired;
             smtpAllowAnyCredentialsCheck.Checked = serverOptions.SmtpAllowAnyCredentials;
             webAuthenticationRequiredCheck.Checked = serverOptions.WebAuthenticationRequired;
+            restrictUsersToOwnMailboxCheck.Checked = serverOptions.RestrictUsersToOwnMailbox;
 
             // Storage settings
             databaseField.Text = serverOptions.Database ?? "database.db";
@@ -594,6 +603,7 @@ namespace Rnwood.Smtp4dev.TUI
                 serverOptions.AuthenticationRequired = authenticationRequiredCheck.Checked;
                 serverOptions.SmtpAllowAnyCredentials = smtpAllowAnyCredentialsCheck.Checked;
                 serverOptions.WebAuthenticationRequired = webAuthenticationRequiredCheck.Checked;
+                serverOptions.RestrictUsersToOwnMailbox = restrictUsersToOwnMailboxCheck.Checked;
 
                 // Storage settings
                 serverOptions.Database = databaseField.Text.ToString();

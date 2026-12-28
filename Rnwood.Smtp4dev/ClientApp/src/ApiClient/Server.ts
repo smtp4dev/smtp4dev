@@ -3,6 +3,7 @@ import User from './User';
 export default class Server {
     currentUserName: string;
     currentUserDefaultMailboxName: string;
+    currentUserIsAdmin: boolean = false;
     bindAddress: any;
     disableHtmlValidation: any;
     disableHtmlCompatibilityCheck: any;
@@ -126,6 +127,7 @@ export default class Server {
     relayPassword: string;
     lockedSettings: { [key: string]: string };
     webAuthenticationRequired: boolean;
+    restrictUsersToOwnMailbox: boolean = false;
     deliverMessagesToUsersDefaultMailbox: boolean;
     smtpAllowAnyCredentials: boolean;
     minimiseToTrayIcon: boolean;
