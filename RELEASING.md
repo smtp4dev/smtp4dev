@@ -14,7 +14,7 @@ settings files or database files.
 | Docker Hub | Image repository `rnwood/smtp4dev`; stable moving tags `latest`, `v<major>`, `v<major>.<minor>`; Rust branch pre-release moving tag `v4-prerelease` (kept separate from the old .NET `prerelease` tag); architecture tags `linux-amd64-<tag>`, `linux-arm64-<tag>`, `windows-ltsc2019-amd64-<tag>`, `windows-ltsc2022-amd64-<tag>` | Multi-architecture OCI manifests built from the Rust Linux/Windows binaries. Linux image keeps `/smtp4dev` as a volume with `XDG_CONFIG_HOME=/`, exposes 80/25/143/110, sets `SERVEROPTIONS__URLS=http://*:80` and `DOTNET_RUNNING_IN_CONTAINER=true` (used by UI Docker notices and container-port locking). Windows images use nanoserver ltsc2019/ltsc2022, set the same container environment flag, and use `c:\smtp4dev` volume. |
 | NuGet / .NET global tool | Package `Rnwood.Smtp4dev`, command `smtp4dev` | `compat/legacy-tool` is a .NET 10 compatibility launcher packed under the same package ID and command name. It carries a compressed payload containing all native Rust runtimes plus shared web/runtime assets, extracts it to the user cache, forwards arguments/stdio/exit code and supplies `--installpath` so `wwwroot`/WASI assets are found. `dotnet tool update -g Rnwood.Smtp4dev` upgrades in place. |
 | Architecture-independent `.NET` download | `Rnwood.Smtp4dev-noruntime-<tag>.zip`, runs on any platform with .NET 10+ | Same idea without extraction: the archive contains the .NET launcher, shared assets and `native/<rid>/` binaries for Windows/Linux/macOS; use `dotnet smtp4dev.dll` or the supplied `Rnwood.Smtp4dev` launcher. |
-| GitHub release automation | `.github/workflows/ci.yml`, `winget-stable.yml`, `cleanup-releases.yml` | Pushes to `main`, `master` or `rust-port` and stable tag pushes build tests, archives, Docker manifests, NuGet package, GitHub release notes, SHA-256 sums and keep the last 20 `-ci` releases. Rust branch pre-releases are marked GitHub pre-releases, publish to `v4-prerelease`, and do not move stable Docker tags or trigger WinGet. |
+| GitHub release automation | `.github/workflows/ci.yml`, `winget-stable.yml`, `cleanup-releases.yml` | Pushes to `master` or `rust-port` and stable tag pushes build tests, archives, Docker manifests, NuGet package, GitHub release notes, SHA-256 sums and keep the last 20 `-ci` releases. Rust branch pre-releases are marked GitHub pre-releases, publish to `v4-prerelease`, and do not move stable Docker tags or trigger WinGet. |
 
 ## Seamless upgrade from .NET 3.x to Rust 4.x
 
@@ -62,7 +62,7 @@ settings files or database files.
 - Stable tags: `X.Y.Z` (or `vX.Y.Z`; package versions strip the leading `v`).
 - `V3` is the stable .NET 3.x line for now until we receive feedback on v4. It
   remains the stable release line while v4 is being validated.
-- `main` is the v4 Rust implementation. Pushes to `main` or `rust-port` (and
+- `master` is the v4 Rust implementation. Pushes to `master` or `rust-port` (and
   manual `workflow_dispatch`) publish Rust `4.0.0-ciYYYYMMDDNNN` pre-releases
   derived from the workspace `Cargo.toml` version. They upload assets to `-ci`
   GitHub pre-releases, push NuGet pre-release packages, and move the isolated
@@ -70,7 +70,7 @@ settings files or database files.
   WinGet. Do not push a Rust stable tag until intentional v4 cutover after
   feedback.
 - For now every feature and bug fix must consider both implementations: update
-  and test both `V3` (.NET) and `main` (v4 Rust), or link the companion change
+  and test both `V3` (.NET) and `master` (v4 Rust), or link the companion change
   on the other branch when a platform-specific difference applies.
 - WinGet publication from the Rust workflow is disabled for now. `winget-stable.yml` ignores automatic release events for `4.x`/`v4.x` tags; dispatch `winget-stable` manually (with the intended version) only when WinGet publication for Rust stable releases is ready.
 - `cleanup-releases.yml` removes old `-ci` pre-releases keeping 20, matching the
@@ -98,16 +98,16 @@ NuGet push and WinGet publication steps cannot succeed.
   GitHub release, while the package identifiers stay `Rnwood.Smtp4dev` and
   `Rnwood.Smtp4dev.Desktop`, which is what makes upgrades continuous.
 
-## Publishing prereleases from `main` / `rust-port`
+## Publishing prereleases from `master` / `rust-port`
 
-Push a commit to `main` or `rust-port` (or run `workflow_dispatch`). The
+Push a commit to `master` or `rust-port` (or run `workflow_dispatch`). The
 workflow builds and publishes a `4.0.0-ciYYYYMMDDNNN` GitHub pre-release, NuGet
 pre-release package and Docker `v4-prerelease` image without moving stable
 Docker tags or touching WinGet.
 
 ## Creating a stable release (tag procedure)
 
-1. Ensure `main` is green and the version in `Cargo.toml` is the
+1. Ensure `master` is green and the version in `Cargo.toml` is the
    intended `4.x` version.
 2. Choose a SemVer tag strictly greater than upstream `3.21.0`, for example
    `4.0.0` (both `4.0.0` and `v4.0.0` are accepted; the leading `v` is stripped

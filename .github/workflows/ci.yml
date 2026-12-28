@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - master
-      - main
       - rust-port
     tags:
       - '*.*.*'
@@ -13,7 +12,6 @@ on:
   pull_request:
     branches:
       - master
-      - main
     paths-ignore:
       - 'docs/**'
       - 'README.md'
@@ -103,7 +101,7 @@ jobs:
           $isRelease = $false
           $isPr = $false
 
-          if ($ref -eq 'refs/heads/master' -or $ref -eq 'refs/heads/main' -or $ref -eq 'refs/heads/rust-port') {
+          if ($ref -eq 'refs/heads/master' -or $ref -eq 'refs/heads/rust-port') {
               $isCi = $true
               $tag = $buildVersion
               $version = $buildVersion
