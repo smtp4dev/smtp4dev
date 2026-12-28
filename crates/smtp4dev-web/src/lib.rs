@@ -351,11 +351,26 @@ fn browser_request_same_origin(origin_header: &str, referer_header: &str, expect
     true
 }
 
-/// Rejects browser-initiated cross-site state changes. Requests without
-/// Origin/Sec-Fetch-Site (CLI, SDK, same-host tools) remain allowed.
-async fn csrf_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+/// Whether a request must pass the origin check. `path` is the normalized path,
+/// including any BasePath.
+fn needs_origin_check(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
-    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+    if *method == Method::OPTIONS {
+        return false;
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return true;
+    }
+    // Reads that are not safe: browsers let any site open a WebSocket, and
+    // fetching analysis details queues the analysis if it has not run yet.
+    path.ends_with("/hubs/notifications")
+        || (path.contains("/api/Messages/") && path.ends_with("/analysis"))
+}
+
+/// Rejects browser-initiated cross-site state changes. Requests without
+/// Origin/Referer/Sec-Fetch-Site (CLI, SDK, desktop client) remain allowed.
+async fn csrf_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if !needs_origin_check(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
     let forbidden = || {
@@ -710,9 +725,24 @@ mod path_normalization_tests {
 
 #[cfg(test)]
 mod csrf_tests {
-    use super::{browser_request_same_origin, expected_origin, parse_public_origin, request_target, TlsConnection};
+    use super::{browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_target, TlsConnection};
     use axum::body::Body;
     use axum::extract::Request;
+
+    #[test]
+    fn origin_check_covers_writes_and_state_changing_reads() {
+        use axum::http::Method;
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(needs_origin_check(&method, "/api/Messages/markAllRead"));
+        }
+        for path in ["/hubs/notifications", "/base/hubs/notifications", "/api/Messages/1/analysis"] {
+            assert!(needs_origin_check(&Method::GET, path), "{path}");
+            assert!(needs_origin_check(&Method::HEAD, path), "{path}");
+            assert!(!needs_origin_check(&Method::OPTIONS, path), "{path}");
+        }
+        assert!(!needs_origin_check(&Method::GET, "/api/Messages"));
+        assert!(!needs_origin_check(&Method::GET, "/"));
+    }
 
     #[test]
     fn request_target_reflects_the_listener_and_http2_authority() {

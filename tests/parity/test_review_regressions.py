@@ -166,6 +166,94 @@ def test_https_origin_checks():
                 stop(proc, log)
 
 
+def test_csrf_every_endpoint():
+    """No browser page from another origin may change state (#2163, #2219)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        (data_dir / "appsettings.json").write_text(json.dumps({"ServerOptions": {
+            "WebAuthenticationRequired": True,
+            "Users": [{"Username": "alice", "Password": "secret"}],
+        }}), encoding="utf-8")
+        # Credentials a browser would attach to a cross-origin request by itself.
+        auth = {"Authorization": "Basic " + base64.b64encode(b"alice:secret").decode()}
+        proc, log, base, web_port = start_server(
+            RUST_CWD, data_dir, ["--baseappdatapath", str(data_dir), "--basepath=/smtp4dev"],
+            clean_env(tmp), tmp / "csrf.log", path="/smtp4dev/api/Version", headers=auth)
+        base += "/smtp4dev"
+        try:
+            def call(method, path, headers, data=None):
+                return request(base, path, method=method, data=data, headers=dict(auth, **headers))[0]
+
+            def messages():
+                body = request(base, "/api/Messages?pageSize=50", headers=auth)[2]
+                return [(m["id"], m["isUnread"]) for m in json.loads(body)["results"]]
+
+            eml = b"From: a@example.test\r\nTo: b@example.test\r\nSubject: csrf\r\n\r\nbody\r\n"
+            call("PUT", "/api/Messages", {"Content-Type": "message/rfc822"}, eml)
+            before = messages()
+            check("CSRF fixture message is stored and unread", len(before) == 1 and before[0][1], repr(before))
+            message_id = before[0][0] if before else "00000000-0000-0000-0000-000000000000"
+
+            spec = json.loads(request(base, "/api/v1/swagger.json")[2])
+            operations = {(method.upper(), path) for path, item in spec["paths"].items()
+                          for method in item if method in ("post", "put", "patch", "delete")}
+            # Reads that change state, and the hub, which is not in the OpenAPI document.
+            operations |= {("GET", "/api/Messages/{id}/analysis"), ("HEAD", "/api/Messages/{id}/analysis"),
+                           ("POST", "/hubs/notifications/negotiate"), ("GET", "/hubs/notifications")}
+            expected = {("POST", "/api/Messages/send"), ("POST", "/api/Messages/{id}/reply"),
+                        ("POST", "/api/Messages/{id}/relay"), ("POST", "/api/Messages/{id}/markRead"),
+                        ("POST", "/api/Messages/markAllRead"), ("POST", "/api/Messages/{id}/analysis"),
+                        ("PUT", "/api/Messages"), ("DELETE", "/api/Messages/{id}"), ("DELETE", "/api/Messages/*"),
+                        ("DELETE", "/api/Sessions/{id}"), ("DELETE", "/api/Sessions/*"),
+                        ("DELETE", "/api/ServerLog"), ("POST", "/api/Server")}
+            check("CSRF sweep covers every known state-changing endpoint", expected <= operations,
+                  repr(expected - operations))
+
+            cross_origin = {
+                "foreign Origin": {"Origin": "http://evil.example"},
+                "other port": {"Origin": f"http://127.0.0.1:{web_port + 1}"},
+                "opaque Origin": {"Origin": "null"},
+                "foreign Referer": {"Referer": "http://evil.example/page"},
+                "cross-site fetch metadata": {"Sec-Fetch-Site": "cross-site"},
+            }
+            ordered = sorted(operations)
+            for label, headers in cross_origin.items():
+                allowed = [(m, p, s) for m, p in ordered
+                           for s in [call(m, p.replace("{id}", message_id), headers)] if s != 403]
+                check(f"every state-changing endpoint rejects: {label}", not allowed, repr(allowed))
+            check("rejected requests changed nothing", messages() == before, repr(messages()))
+
+            # The UI (same Origin) and CLI/SDK clients (no headers) must get past the guard.
+            # Deletes run last so that the other calls still have a message to act on.
+            ordered = sorted(operations, key=lambda op: op[0] == "DELETE")
+            own = f"http://127.0.0.1:{web_port}"
+            for label, headers in (("same origin", {"Origin": own}), ("no Origin or Referer", {})):
+                blocked = [(m, p, s) for m, p in ordered
+                           for s in [call(m, p.replace("{id}", message_id), headers)] if s in (401, 403)]
+                check(f"every state-changing endpoint accepts: {label}", not blocked, repr(blocked))
+
+            def websocket_status(extra):
+                headers = "".join(f"{k}: {v}\r\n" for k, v in dict(auth, **extra).items())
+                with socket.create_connection(("127.0.0.1", web_port), timeout=5) as sock:
+                    sock.sendall((
+                        f"GET /smtp4dev/HUBS/Notifications/ HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                        f"{headers}\r\n").encode())
+                    return sock.recv(64).split(b" ")[1]
+
+            for label, headers, status in (
+                    ("foreign origin is refused", {"Origin": "http://evil.example"}, b"403"),
+                    ("same origin is accepted", {"Origin": own}, b"101"),
+                    ("client without Origin is accepted", {}, b"101")):
+                actual = websocket_status(headers)
+                check(f"notifications WebSocket: {label}", actual == status, repr(actual))
+        finally:
+            stop(proc, log)
+
+
 def post_server(base, dto):
     return request(base, "/api/Server", method="POST", data=json.dumps(dto).encode(), headers={"Content-Type": "application/json"})
 
@@ -593,6 +681,7 @@ def main():
     test_settings_paths()
     test_auth_basepath_and_ipv6()
     test_https_origin_checks()
+    test_csrf_every_endpoint()
     test_api_compatibility_edges()
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
     return 1 if failures else 0
