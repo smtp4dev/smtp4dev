@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "postinstall": "patch-package",
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "build:server-checks": "esbuild server-checks-entry.ts --bundle --format=iife --platform=browser --target=es2020 --alias:path=./path-shim.js --outfile=../../Rnwood.Smtp4dev.HtmlChecks/server-checks.bundle.js",
