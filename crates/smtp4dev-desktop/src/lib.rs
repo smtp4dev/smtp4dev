@@ -4,6 +4,7 @@ pub mod app;
 pub mod browser_preview;
 pub mod html_preview;
 pub mod hub;
+mod hub_fallback;
 pub mod models;
 pub mod rich_editor;
 pub mod tray;

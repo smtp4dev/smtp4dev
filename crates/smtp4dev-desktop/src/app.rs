@@ -209,6 +209,8 @@ pub(crate) enum Msg {
     PartBundle { id: String, part_id: String, result: Result<Box<PartBundle>, String> },
     Analysis { id: String, result: Result<AnalysisDetails, String> },
     HubConnected(bool),
+    HubPoll,
+    HubPolled(Box<crate::hub_fallback::PollResult>),
     HubEvent { target: String, args: Vec<Value> },
     Tick,
     Sessions(Result<Paged<SessionSummary>, String>),
@@ -268,6 +270,9 @@ pub struct DesktopApp {
     pub message_list_pane_size: f32,
     pub session_list_pane_size: f32,
     pub hub_connected: bool,
+    /// The disconnected-hub refresh loop is waiting or fetching.
+    pub(crate) hub_poll_active: bool,
+    pub(crate) hub_poll_failures: u32,
     pub version: VersionInfo,
     pub server: Value,
     pub mailboxes: Vec<Mailbox>,
@@ -456,7 +461,7 @@ pub(crate) struct ComposePrefill {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn<Fut>(tx: UnboundedSender<Msg>, future: Fut)
+pub(crate) fn spawn<Fut>(tx: UnboundedSender<Msg>, future: Fut)
 where
     Fut: Future<Output = Msg> + Send + 'static,
 {
@@ -467,13 +472,34 @@ where
 }
 
 #[cfg(target_arch = "wasm32")]
-fn spawn<Fut>(tx: UnboundedSender<Msg>, future: Fut)
+pub(crate) fn spawn<Fut>(tx: UnboundedSender<Msg>, future: Fut)
 where
     Fut: Future<Output = Msg> + 'static,
 {
     wasm_bindgen_futures::spawn_local(async move {
         let _ = tx.send(future.await);
     });
+}
+
+/// Unread counts per mailbox and folder.
+pub(crate) async fn fetch_unread_counts(
+    api: &Api,
+    targets: Vec<(String, String)>,
+) -> Result<BTreeMap<String, BTreeMap<String, i32>>, String> {
+    // The upstream API has no unread-count endpoint; derive folder counts
+    // from the same message-summary list the reference web UI uses.
+    let mut counts: BTreeMap<String, BTreeMap<String, i32>> = BTreeMap::new();
+    for (mailbox, folder) in targets {
+        let url = format!(
+            "/api/Messages?mailboxName={}&folderName={}&page=1&pageSize=100000&sortColumn=receivedDate&sortIsDescending=false",
+            encode(&mailbox),
+            encode(&folder),
+        );
+        let page = api.get_json::<Paged<MessageSummary>>(&url).await?;
+        let unread = page.results.iter().filter(|m| m.is_unread).count() as i32;
+        counts.entry(mailbox).or_default().insert(folder, unread);
+    }
+    Ok(counts)
 }
 
 impl DesktopApp {
@@ -544,6 +570,8 @@ impl DesktopApp {
             message_list_pane_size: load_panel_percent(MESSAGE_LIST_PANESIZE_KEY),
             session_list_pane_size: load_panel_percent(SESSION_LIST_PANESIZE_KEY),
             hub_connected: false,
+            hub_poll_active: false,
+            hub_poll_failures: 0,
             version: VersionInfo::default(),
             server: Value::Null,
             mailboxes: Vec::new(),
@@ -1053,7 +1081,10 @@ impl DesktopApp {
                     let tx = self.tx.clone();
                     spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
                 }
+                self.start_hub_poll();
             }
+            Msg::HubPoll => self.run_hub_poll(),
+            Msg::HubPolled(result) => self.apply_hub_poll(*result, cx),
             Msg::HubEvent { target, args } => match target.as_str() {
                 "messageschanged" | "messagechanged" => {
                     let mailbox = args.first().and_then(Value::as_str);
@@ -1524,6 +1555,13 @@ impl DesktopApp {
     pub(crate) fn refresh_unread_counts(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let tx = self.tx.clone();
+        let targets = self.unread_count_targets();
+        spawn(tx, async move { Msg::UnreadCounts(fetch_unread_counts(&api, targets).await) });
+        cx.notify();
+    }
+
+    /// Every (mailbox, folder) pair that shows an unread count.
+    pub(crate) fn unread_count_targets(&self) -> Vec<(String, String)> {
         let mut targets: Vec<(String, String)> = Vec::new();
         for mailbox in &self.mailboxes {
             let Some(name) = mailbox.name.clone() else { continue };
@@ -1540,27 +1578,7 @@ impl DesktopApp {
         if targets.is_empty() {
             targets.push(("Default".into(), "INBOX".into()));
         }
-        spawn(tx, async move {
-            // The upstream API has no unread-count endpoint; derive folder counts
-            // from the same message-summary list the reference web UI uses.
-            let mut counts: BTreeMap<String, BTreeMap<String, i32>> = BTreeMap::new();
-            for (mailbox, folder) in targets {
-                let url = format!(
-                    "/api/Messages?mailboxName={}&folderName={}&page=1&pageSize=100000&sortColumn=receivedDate&sortIsDescending=false",
-                    encode(&mailbox),
-                    encode(&folder),
-                );
-                match api.get_json::<Paged<MessageSummary>>(&url).await {
-                    Ok(page) => {
-                        let unread = page.results.iter().filter(|m| m.is_unread).count() as i32;
-                        counts.entry(mailbox).or_default().insert(folder, unread);
-                    }
-                    Err(e) => return Msg::UnreadCounts(Err(e.to_string())),
-                }
-            }
-            Msg::UnreadCounts(Ok(counts))
-        });
-        cx.notify();
+        targets
     }
 
     pub(crate) fn refresh_messages(&mut self, cx: &mut Context<Self>) {
@@ -1571,22 +1589,25 @@ impl DesktopApp {
         self.messages_loading = true;
         let api = self.api.clone();
         let tx = self.tx.clone();
-        let mailbox = if self.selected_mailbox.is_empty() { "Default".to_string() } else { self.selected_mailbox.clone() };
-        let folder = if self.selected_folder.is_empty() { "INBOX".to_string() } else { self.selected_folder.clone() };
-        let search = self.search_text.clone();
-        let sort_col = match self.sort_col { 1 => "from", 2 => "to", 3 => "subject", 4 => "attachmentCount", _ => "receivedDate" };
-        let sort_desc = self.sort_desc;
-        let page = self.page.max(1);
-        let page_size = self.page_size.max(1);
+        let url = self.messages_url();
         spawn(tx, async move {
-            let mut url = format!(
-                "/api/Messages?mailboxName={}&folderName={}&page={}&pageSize={}&sortColumn={}&sortIsDescending={}",
-                encode(&mailbox), encode(&folder), page, page_size, sort_col, sort_desc
-            );
-            if !search.trim().is_empty() { url.push_str(&format!("&searchTerms={}", encode(search.trim()))); }
             Msg::Messages(api.get_json::<Paged<MessageSummary>>(&url).await.map_err(|e| e.to_string()))
         });
         cx.notify();
+    }
+
+    /// The list request for the current mailbox, folder, search, sort and page.
+    pub(crate) fn messages_url(&self) -> String {
+        let mailbox = if self.selected_mailbox.is_empty() { "Default" } else { self.selected_mailbox.as_str() };
+        let folder = if self.selected_folder.is_empty() { "INBOX" } else { self.selected_folder.as_str() };
+        let sort_col = match self.sort_col { 1 => "from", 2 => "to", 3 => "subject", 4 => "attachmentCount", _ => "receivedDate" };
+        let mut url = format!(
+            "/api/Messages?mailboxName={}&folderName={}&page={}&pageSize={}&sortColumn={}&sortIsDescending={}",
+            encode(mailbox), encode(folder), self.page.max(1), self.page_size.max(1), sort_col, self.sort_desc
+        );
+        let search = self.search_text.trim();
+        if !search.is_empty() { url.push_str(&format!("&searchTerms={}", encode(search))); }
+        url
     }
 
     pub(crate) fn mark_getting_started_seen(&mut self) {
