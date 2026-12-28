@@ -120,6 +120,7 @@ smtp4dev supports many advanced features:
 | POP3 TLS mode | `--pop3tlsmode=StartTls` | `ServerOptions__Pop3TlsMode=StartTls` | `ServerOptions.Pop3TlsMode` | `None`, `StartTls` (`STLS`), `ImplicitTls`; shares TLS certificate settings with SMTP/IMAP |
 | OAuth2 token validation | `--oauth2authority=...`, `--oauth2audience=...`, `--oauth2issuer=...` | `ServerOptions__OAuth2*` | `ServerOptions.OAuth2*` | Applies to SMTP `XOAUTH2`, IMAP `XOAUTH2`/`OAUTHBEARER` and POP3 `XOAUTH2`; editable in Settings → SMTP Server |
 | Docker detection | — | `DOTNET_RUNNING_IN_CONTAINER=true` | — | All shipped Dockerfiles set this; Linux also auto-detects `/.dockerenv`, `/run/.containerenv` and container cgroups |
+| Compiled scanner cache | — | `SMTP4DEV_WASM_CACHE_DIR=<folder>` | — | The spam and grammar scanners are compiled on first use after an install or upgrade and then loaded from here. Defaults to `%LOCALAPPDATA%\smtp4dev\wasm-cache` (Windows), `~/Library/Caches/smtp4dev/wasm-cache` (macOS) or `~/.cache/smtp4dev/wasm-cache` (Linux). The folder holds native code, so only the user running smtp4dev may be able to write to it. In the Linux container it is `/root/.cache/smtp4dev/wasm-cache`, which is lost when the container is recreated unless you mount a volume there |
 
 ## User interface features
 

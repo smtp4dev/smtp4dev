@@ -237,6 +237,17 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_still_compiles() {
+        let f = Fixture::new("readonly");
+        // Stands in for a read-only or full disk: entries cannot be written
+        // because a file is where their folder should be.
+        std::fs::create_dir_all(f.cache()).unwrap();
+        std::fs::write(f.cache().join("modules"), b"").unwrap();
+        let messages = f.load(f.cache(), Config::new());
+        assert!(messages.iter().any(|m| m.contains("could not be saved")), "{messages:?}");
+    }
+
+    #[test]
     fn an_abandoned_temporary_file_does_not_block_caching() {
         let f = Fixture::new("stale");
         f.load(f.cache(), Config::new());
