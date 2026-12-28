@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk.Web">
+<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -34,7 +34,7 @@
     <PackageReference Include="DeepEqual" Version="5.1.0" />
     <PackageReference Include="DotNet.Glob" Version="3.1.3" />
     <PackageReference Include="HtmlAgilityPack" Version="1.12.4" />
-    <PackageReference Include="Jint" Version="3.0.1" />
+    <PackageReference Include="Jint" Version="4.18.2" />
     <PackageReference Include="Linq.Expression.Optimizer" Version="1.0.42" />
     <PackageReference Include="LinqKit" Version="1.3.11" />
     <PackageReference Include="MailKit" Version="4.18.2" />
@@ -55,6 +55,7 @@
     <PackageReference Include="MimeKit" Version="4.18.2" />
     <PackageReference Include="Mono.Options" Version="6.12.0.148" />
     <PackageReference Include="NSwag.AspNetCore" Version="14.6.3" />
+    <PackageReference Include="Wasmtime" Version="48.0.2" />
 
 
     <PackageReference Include="Serilog" Version="4.3.1" />
@@ -78,6 +79,8 @@
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
     <PackageReference Include="VueCliMiddleware" Version="6.0.0" />
     </ItemGroup>
+
+
 
   <ItemGroup>
     <DotNetCliToolReference Include="Microsoft.VisualStudio.Web.CodeGeneration.Tools" Version="2.1.0-preview1-final" />
@@ -200,6 +203,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\imapserver\New.LumiSoft.Net\Rnwood.LumiSoft.Net.csproj" />
+    <ProjectReference Include="..\Rnwood.Smtp4dev.HtmlChecks\Rnwood.Smtp4dev.HtmlChecks.csproj" />
     <ProjectReference Include="..\smtpserver\Rnwood.SmtpServer\Rnwood.SmtpServer.csproj" />
   </ItemGroup>
 
@@ -234,6 +238,96 @@
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       </ResolvedFileToPublish>
     </ItemGroup>
+  </Target>
+
+  <PropertyGroup>
+    <BundledRspamdWasiSource>$(MSBuildProjectDirectory)\..\rspamd-wasi</BundledRspamdWasiSource>
+    <BundledRspamdWasiAvailable Condition="Exists('$(BundledRspamdWasiSource)\rspamd-wasi-scan.wasm')">true</BundledRspamdWasiAvailable>
+    <BundledHarperWasiSource>$(MSBuildProjectDirectory)\..\harper-wasi</BundledHarperWasiSource>
+    <BundledHarperWasiAvailable Condition="Exists('$(BundledHarperWasiSource)\harper-wasi-scan.wasm')">true</BundledHarperWasiAvailable>
+  </PropertyGroup>
+
+  <Target Name="CopyBundledRspamdWasiRuntimeToOutput" AfterTargets="Build" Condition="'$(BundledRspamdWasiAvailable)' == 'true'">
+    <ItemGroup>
+      <BundledRspamdWasiOutputModule Include="$(BundledRspamdWasiSource)\rspamd-wasi-scan.wasm" />
+      <BundledRspamdWasiOutputRuntime Include="$(BundledRspamdWasiSource)\runtime\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(BundledRspamdWasiOutputModule)" DestinationFolder="$(OutputPath)rspamd-wasi" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(BundledRspamdWasiOutputRuntime)" DestinationFiles="@(BundledRspamdWasiOutputRuntime->'$(OutputPath)rspamd-wasi\runtime\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyBundledRspamdWasiRuntime" AfterTargets="Publish" Condition="'$(BundledRspamdWasiAvailable)' == 'true'">
+    <ItemGroup>
+      <BundledRspamdWasiModule Include="$(BundledRspamdWasiSource)\rspamd-wasi-scan.wasm" />
+      <BundledRspamdWasiRuntime Include="$(BundledRspamdWasiSource)\runtime\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(BundledRspamdWasiModule)" DestinationFolder="$(PublishDir)rspamd-wasi" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(BundledRspamdWasiRuntime)" DestinationFiles="@(BundledRspamdWasiRuntime->'$(PublishDir)rspamd-wasi\runtime\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyBundledHarperWasiRuntimeToOutput" AfterTargets="Build" Condition="'$(BundledHarperWasiAvailable)' == 'true'">
+    <Copy SourceFiles="$(BundledHarperWasiSource)\harper-wasi-scan.wasm" DestinationFolder="$(OutputPath)harper-wasi" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyBundledHarperWasiRuntime" AfterTargets="Publish" Condition="'$(BundledHarperWasiAvailable)' == 'true'">
+    <Copy SourceFiles="$(BundledHarperWasiSource)\harper-wasi-scan.wasm" DestinationFolder="$(PublishDir)harper-wasi" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!--
+    The upstream Wasmtime NuGet package does not include native libraries for linux-musl-x64 or
+    linux-arm, even though the matching Wasmtime GitHub release publishes C API binaries for both.
+    Download the extra libraries using the version from the Wasmtime PackageReference and place them
+    in the publish output so the runtime resolver can load them.
+  -->
+  <Target Name="IncludeExtraWasmtimeNativeLibraries" AfterTargets="Publish">
+    <ItemGroup>
+      <_WasmtimePackageReference Include="@(PackageReference)" Condition="'%(PackageReference.Identity)' == 'Wasmtime'" />
+    </ItemGroup>
+
+    <PropertyGroup>
+      <WasmtimeNuGetVersion>@(_WasmtimePackageReference->'%(Version)')</WasmtimeNuGetVersion>
+      <_WasmtimeExtraNativeCacheRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_WasmtimeExtraNativeCacheRid>
+      <_WasmtimeExtraNativeCacheRid Condition="'$(_WasmtimeExtraNativeCacheRid)' == ''">portable</_WasmtimeExtraNativeCacheRid>
+      <_WasmtimeExtraNativeRoot>$(BaseIntermediateOutputPath)wasmtime-extra-native/$(WasmtimeNuGetVersion)/$(_WasmtimeExtraNativeCacheRid)</_WasmtimeExtraNativeRoot>
+      <_WasmtimeFetchScript>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../tools/fetch-wasmtime-native-library.py'))</_WasmtimeFetchScript>
+      <_WasmtimePythonCommand Condition="$([MSBuild]::IsOSPlatform('Windows'))">python</_WasmtimePythonCommand>
+      <_WasmtimePythonCommand Condition="!$([MSBuild]::IsOSPlatform('Windows'))">python3</_WasmtimePythonCommand>
+
+      <_WasmtimeMuslLibrary>$(_WasmtimeExtraNativeRoot)/linux-musl-x64/lib/libwasmtime.so</_WasmtimeMuslLibrary>
+      <_WasmtimeArmLibrary>$(_WasmtimeExtraNativeRoot)/linux-arm/lib/libwasmtime.so</_WasmtimeArmLibrary>
+
+      <_WasmtimeNeedsMuslNative Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'any' Or '$(RuntimeIdentifier)' == 'linux-musl-x64'">true</_WasmtimeNeedsMuslNative>
+      <_WasmtimeNeedsArmNative Condition="'$(RuntimeIdentifier)' == '' Or '$(RuntimeIdentifier)' == 'any' Or '$(RuntimeIdentifier)' == 'linux-arm'">true</_WasmtimeNeedsArmNative>
+
+      <!-- RID-specific publishes use the flattened native layout; portable publishes use runtimes/<rid>. -->
+      <_WasmtimeMuslDestination Condition="'$(RuntimeIdentifier)' == 'linux-musl-x64'">$(PublishDir)libwasmtime.so</_WasmtimeMuslDestination>
+      <_WasmtimeMuslDestination Condition="'$(_WasmtimeMuslDestination)' == ''">$(PublishDir)runtimes/linux-musl-x64/native/libwasmtime.so</_WasmtimeMuslDestination>
+      <_WasmtimeArmDestination Condition="'$(RuntimeIdentifier)' == 'linux-arm'">$(PublishDir)libwasmtime.so</_WasmtimeArmDestination>
+      <_WasmtimeArmDestination Condition="'$(_WasmtimeArmDestination)' == ''">$(PublishDir)runtimes/linux-arm/native/libwasmtime.so</_WasmtimeArmDestination>
+
+      <_WasmtimeFetchMusl Condition="'$(_WasmtimeNeedsMuslNative)' == 'true'">true</_WasmtimeFetchMusl>
+      <_WasmtimeFetchArm Condition="'$(_WasmtimeNeedsArmNative)' == 'true'">true</_WasmtimeFetchArm>
+    </PropertyGroup>
+
+    <Error Condition="('$(_WasmtimeFetchMusl)' == 'true' Or '$(_WasmtimeFetchArm)' == 'true') And '$(WasmtimeNuGetVersion)' == ''" Text="Unable to determine the Wasmtime package version from the Wasmtime PackageReference." />
+
+    <Exec Condition="'$(_WasmtimeFetchMusl)' == 'true' And !Exists('$(_WasmtimeMuslLibrary)')"
+          Command="&quot;$(_WasmtimePythonCommand)&quot; &quot;$(_WasmtimeFetchScript)&quot; --version &quot;$(WasmtimeNuGetVersion)&quot; --rid linux-musl-x64 --output &quot;$(_WasmtimeMuslLibrary)&quot;"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Normal" />
+    <Copy Condition="'$(_WasmtimeFetchMusl)' == 'true'"
+          SourceFiles="$(_WasmtimeMuslLibrary)"
+          DestinationFiles="$(_WasmtimeMuslDestination)"
+          SkipUnchangedFiles="true" />
+
+    <Exec Condition="'$(_WasmtimeFetchArm)' == 'true' And !Exists('$(_WasmtimeArmLibrary)')"
+          Command="&quot;$(_WasmtimePythonCommand)&quot; &quot;$(_WasmtimeFetchScript)&quot; --version &quot;$(WasmtimeNuGetVersion)&quot; --rid linux-arm --output &quot;$(_WasmtimeArmLibrary)&quot;"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Normal" />
+    <Copy Condition="'$(_WasmtimeFetchArm)' == 'true'"
+          SourceFiles="$(_WasmtimeArmLibrary)"
+          DestinationFiles="$(_WasmtimeArmDestination)"
+          SkipUnchangedFiles="true" />
   </Target>
 
 </Project>

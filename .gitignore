@@ -263,3 +263,7 @@ out/
 # VS Code debugging profiles
 .chrome-debug-profile*
 .edge-debug-profile*
+
+rspamd-runtime/
+rspamd-wasi/
+harper-wasi/

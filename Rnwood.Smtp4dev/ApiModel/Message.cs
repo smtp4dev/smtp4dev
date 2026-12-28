@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using MimeKit;
 using Rnwood.Smtp4dev.Migrations;
+using Rnwood.Smtp4dev.Server;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -27,6 +28,13 @@ namespace Rnwood.Smtp4dev.ApiModel
             SecureConnection = dbMessage.SecureConnection;
             SessionEncoding = dbMessage.SessionEncoding;
             EightBitTransport = dbMessage.EightBitTransport;
+            SpamScore = dbMessage.SpamScore;
+            SpamThreshold = dbMessage.SpamThreshold;
+            IsSpam = dbMessage.SpamIsSpam;
+            SpamAction = dbMessage.SpamAction;
+            SpamRules = MessageSummary.ParseSpamRules(dbMessage.SpamRules);
+            SpamSymbols = MessageSummary.ParseSpamSymbols(dbMessage.SpamSymbols, SpamRules);
+            SpamThresholds = MessageSummary.ParseSpamThresholds(dbMessage.SpamThresholds);
 
             Parts = new List<MessageEntitySummary>(1);
             RelayError = dbMessage.RelayError;
@@ -101,6 +109,19 @@ namespace Rnwood.Smtp4dev.ApiModel
                 {
                     Warnings.Add(new MessageWarning { Details = $"Non unique MIME Content-Id headers found: {string.Join(", ", duplicateCids.Select(cid => string.Concat("'", cid, "'")))}" });
                 }
+            }
+
+            AnalysisStatus = string.IsNullOrWhiteSpace(dbMessage.AnalysisStatus) ? AnalysisStatuses.NotAnalyzed : dbMessage.AnalysisStatus;
+            var analysisSummary = MessageAnalysisJson.ParseSummary(dbMessage.AnalysisSummaryJson);
+            if (analysisSummary != null)
+            {
+                Analysis = analysisSummary;
+                WarningCount = analysisSummary.WarningCount;
+            }
+            else
+            {
+                WarningCount = Warnings.Count > 0 || dbMessage.HasBareLineFeed ? 1 : 0;
+                Analysis = MessageAnalysisJson.CreateFallbackSummary(AnalysisStatus, WarningCount);
             }
         }
 
@@ -298,8 +319,28 @@ namespace Rnwood.Smtp4dev.ApiModel
         public string MimeParseError { get; set; }
 
         public string RelayError { get; set; }
-        
+
+        public double? SpamScore { get; set; }
+
+        public double? SpamThreshold { get; set; }
+
+        public bool? IsSpam { get; set; }
+
+        public string SpamAction { get; set; }
+
+        public string[] SpamRules { get; set; } = Array.Empty<string>();
+
+        public SpamSymbol[] SpamSymbols { get; set; } = Array.Empty<SpamSymbol>();
+
+        public Dictionary<string, double> SpamThresholds { get; set; } = new Dictionary<string, double>();
+
         public List<MessageWarning> Warnings { get; set; } = new List<MessageWarning>();
+
+        public int WarningCount { get; set; }
+
+        public string AnalysisStatus { get; set; } = AnalysisStatuses.NotAnalyzed;
+
+        public AnalysisSummary Analysis { get; set; } = new AnalysisSummary();
 
         [JsonIgnore]
         internal MimeMessage MimeMessage { get; set; }
@@ -307,6 +348,6 @@ namespace Rnwood.Smtp4dev.ApiModel
         internal byte[] Data { get; set; }
 
         [JsonIgnore]
-        string ICacheByKey.CacheKey => Id.ToString() + "v5";
+        string ICacheByKey.CacheKey => Id.ToString() + AnalysisStatus + WarningCount + "v7";
     }
 }

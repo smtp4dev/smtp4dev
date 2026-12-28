@@ -745,6 +745,7 @@ namespace Rnwood.Smtp4dev.Server
             TrimMessages(dbContext, new List<Mailbox>() {message.Mailbox});
             dbContext.SaveChanges();
             notificationsHub.OnMessagesChanged(targetMailboxWithRecipients.Key.Name).Wait();
+            scope.ServiceProvider.GetService<MessageAnalysisQueue>()?.Enqueue(message.Id);
             log.Information("Message processing completed. MessageId: {messageId}, Mailbox: {mailbox}, ImapUid: {imapUid}", 
                 message.Id, message.Mailbox.Name, message.ImapUid);
 
