@@ -263,6 +263,17 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
             }
         }
     }
+    if settings_snapshot.restrict_users_to_own_mailbox {
+        let warn = |message: &str| state.log.warn("Rnwood.Smtp4dev.Program", message.to_string());
+        if !settings_snapshot.web_authentication_required {
+            warn("RestrictUsersToOwnMailbox has no effect on the web interface and API unless WebAuthenticationRequired is enabled.");
+        } else if !settings_snapshot.users.iter().any(|u| u.is_admin) {
+            warn("RestrictUsersToOwnMailbox is enabled but no user has IsAdmin, so nobody can access settings, sessions or the server log.");
+        }
+        if !settings_snapshot.authentication_required {
+            warn("RestrictUsersToOwnMailbox does not restrict IMAP and POP3 unless AuthenticationRequired is enabled.");
+        }
+    }
     let mut listeners = Vec::new();
     let mut base_url = String::new();
     for spec in &specs {

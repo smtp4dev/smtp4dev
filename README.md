@@ -226,6 +226,38 @@ There are several fake SMTP servers available for development and testing. Here'
 **⚠️ Docker Users**: Please read [Docker Security Guidelines](https://smtp4dev.github.io/docs/docker-security/) to prevent accidental public exposure of your smtp4dev instance to the world!
 
 
+## Keeping users out of each other's mailboxes
+
+By default every user can read every mailbox. To give each user only their own:
+
+1. Turn on web authentication (`WebAuthenticationRequired`) and protocol authentication (`AuthenticationRequired`).
+2. Define the users, each with a `DefaultMailbox`, and mark at least one as an admin with `IsAdmin`.
+3. Turn on `RestrictUsersToOwnMailbox` (`--restrictuserstoownmailbox`, `ServerOptions__RestrictUsersToOwnMailbox=true`, `appsettings.json` or Settings > General).
+
+```json
+{
+  "ServerOptions": {
+    "WebAuthenticationRequired": true,
+    "AuthenticationRequired": true,
+    "RestrictUsersToOwnMailbox": true,
+    "Users": [
+      { "Username": "admin", "Password": "change-me", "DefaultMailbox": "Default", "IsAdmin": true },
+      { "Username": "shop", "Password": "change-me-too", "DefaultMailbox": "Shop" }
+    ],
+    "Mailboxes": [ { "Name": "Shop", "Recipients": "*@shop.example" } ]
+  }
+}
+```
+
+What this covers:
+
+- **Web UI, REST API and live notifications:** users who are not admins can read, mark as read, analyse and delete only the messages in their default mailbox. Sessions, the server log, settings, sending, importing, replying and relaying are for admins. Admins see everything. Nothing is restricted unless web authentication is on. `--user` cannot set `IsAdmin`, so use `appsettings.json`, the environment or Settings > Users.
+- **IMAP and POP3:** every user, admins included, gets their own default mailbox. Turn on `AuthenticationRequired`: without it IMAP and POP3 do not check passwords. Sessions already open keep the settings they started with until they reconnect.
+- **Duplicate usernames** (ignoring case): only the first entry can log in.
+- **SMTP** gives no access to stored messages. The **terminal UI** and anyone with access to the machine or its files are not restricted.
+
+A message delivered to several mailboxes is copied to each, and every copy lists all of its recipients, **Bcc recipients included**. The restriction does not change this.
+
 ## Screenshots
 
 ### Main Message Interface

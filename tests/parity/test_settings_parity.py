@@ -147,7 +147,7 @@ def main():
                     # Rust-only ServerDto extensions are locked along with all other
                     # settings when the reference is out of editable properties, but
                     # 3.21.0 does not expose them.
-                    rust_only_fields = {"imapTlsMode", "maxMessageSize", "sslProtocols", "tlsCertificate", "tlsCertificatePassword", "tlsCertificatePrivateKey", "tlsCertificateStoreThumbprint", "tlsCipherSuites", "grammarChecker", "grammarLanguage"}
+                    rust_only_fields = {"imapTlsMode", "maxMessageSize", "sslProtocols", "tlsCertificate", "tlsCertificatePassword", "tlsCertificatePrivateKey", "tlsCertificateStoreThumbprint", "tlsCipherSuites", "grammarChecker", "grammarLanguage", "restrictUsersToOwnMailbox"}
                     rust_locked_cmp = {k: v for k, v in rust_locked.items() if k not in rust_only_fields}
                     check(
                         f"[{name}] lockedSettings keys match 3.21.0",
