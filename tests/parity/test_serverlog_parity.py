@@ -89,8 +89,12 @@ def start_server(exe, cwd, label, temp):
 
 def normalize_text(text, endpoint, label):
     text = text.replace(endpoint["cwd"], "<CWD>")
-    text = text.replace(endpoint["data"], "<DATA>")
-    text = text.replace(str(Path(endpoint["data"]).parent), "<TMP>")
+    # 3.21.0 logs some paths with Windows short names (RUNNER~1) expanded.
+    data = Path(endpoint["data"])
+    for path in (endpoint["data"], str(data.resolve())):
+        text = text.replace(path, "<DATA>")
+    for path in (data.parent, data.parent.resolve()):
+        text = text.replace(str(path), "<TMP>")
     # Only replace whole numeric tokens: random high ports can otherwise occur
     # inside timestamps (for example EF migration names) and corrupt them.
     text = re.sub(rf"(?<!\d){endpoint['imap']}(?!\d)", "<IMAP>", text)

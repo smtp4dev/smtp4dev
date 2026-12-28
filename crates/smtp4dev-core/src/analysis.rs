@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -29,12 +29,20 @@ pub const ANALYSIS_STAGE: &str = "MessageAnalysis";
 // ---------------------------------------------------------------------------
 
 struct RspamdInner {
-    engine: Engine,
-    module: Module,
-    linker: Linker<WasiP1Ctx>,
+    wasm: PathBuf,
+    /// Compiling the module takes seconds (minutes in unoptimised builds), so
+    /// it happens on the first scan rather than holding up server startup.
+    compiled: OnceLock<Option<RspamdCompiled>>,
     runtime_dir: PathBuf,
     config_path: String,
     semaphore: Arc<Semaphore>,
+    log: Arc<ServerLog>,
+}
+
+struct RspamdCompiled {
+    engine: Engine,
+    module: Module,
+    linker: Linker<WasiP1Ctx>,
 }
 
 pub struct RspamdService {
@@ -55,14 +63,14 @@ pub struct RspamdScanResult {
 }
 
 impl RspamdService {
-    pub fn new(custom_config_path: &str, log: &ServerLog) -> Self {
+    pub fn new(custom_config_path: &str, log: &Arc<ServerLog>) -> Self {
         let mut svc = Self { inner: None, temp_dir: None, is_available: false };
         match Self::find_runtime() {
             Some((wasm, runtime)) => {
                 match prepare_runtime_directory(&runtime, custom_config_path, log) {
                     Ok((prepared_runtime, config_path, temp)) => {
                         svc.temp_dir = temp;
-                        match Self::build_inner(&wasm, &prepared_runtime, &config_path) {
+                        match Self::build_inner(&wasm, &prepared_runtime, &config_path, log) {
                             Ok(inner) => { svc.inner = Some(Arc::new(inner)); svc.is_available = true; }
                             Err(e) => {
                                 log.warn(ANALYSIS_STAGE, format!("Failed to initialise bundled Rspamd WASI runtime; spam scoring will be skipped: {e}"));
@@ -86,24 +94,22 @@ impl RspamdService {
         }
     }
 
-    fn build_inner(wasm: &Path, runtime_dir: &Path, config: &str) -> Result<RspamdInner> {
+    /// True once the scanner module has been compiled.
+    pub fn is_loaded(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.compiled.get().is_some())
+    }
+
+    fn build_inner(wasm: &Path, runtime_dir: &Path, config: &str, log: &Arc<ServerLog>) -> Result<RspamdInner> {
         if !wasm.is_file() { bail!("Rspamd WASI module not found: {}", wasm.display()); }
         if !runtime_dir.is_dir() { bail!("Rspamd WASI runtime directory not found: {}", runtime_dir.display()); }
-        let mut config_engine = wasmtime::Config::new();
-        config_engine.wasm_exceptions(true);
-        config_engine.consume_fuel(true);
-        let engine = Engine::new(&config_engine)?;
-        let module = Module::from_file(&engine, wasm)?;
-        let mut linker = Linker::<WasiP1Ctx>::new(&engine);
-        p1::add_to_linker_sync(&mut linker, |t| t)?;
         let conc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4) as usize;
         Ok(RspamdInner {
-            engine,
-            module,
-            linker,
+            wasm: wasm.to_path_buf(),
+            compiled: OnceLock::new(),
             runtime_dir: runtime_dir.to_path_buf(),
             config_path: config.to_string(),
             semaphore: Arc::new(Semaphore::new(conc)),
+            log: log.clone(),
         })
     }
 
@@ -133,6 +139,12 @@ impl RspamdService {
         if data.len() > MAX_RSPAMD_INPUT { bail!("Message exceeds Rspamd scanner input limit"); }
         let permit = inner.semaphore.clone().acquire_owned().await?;
         let data = data.to_vec();
+        // Compile outside the scan timeout: it is a one-off cost. A module that
+        // cannot be compiled on this platform means scoring is skipped.
+        let loader = inner.clone();
+        if !tokio::task::spawn_blocking(move || loader.compiled().is_some()).await? {
+            return Ok(None);
+        }
         let json = tokio::time::timeout(
             Duration::from_secs(60),
             tokio::task::spawn_blocking(move || { let _permit = permit; inner.scan_rspamd(&data) }),
@@ -154,7 +166,30 @@ impl RspamdService {
 }
 
 impl RspamdInner {
+    /// Compiles the module once. A failure is logged once and remembered.
+    fn compiled(&self) -> Option<&RspamdCompiled> {
+        self.compiled
+            .get_or_init(|| {
+                self.compile()
+                    .map_err(|e| self.log.warn(ANALYSIS_STAGE, format!("Failed to initialise bundled Rspamd WASI runtime; spam scoring will be skipped: {e:#}")))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    fn compile(&self) -> Result<RspamdCompiled> {
+        let mut config_engine = wasmtime::Config::new();
+        config_engine.wasm_exceptions(true);
+        config_engine.consume_fuel(true);
+        let engine = Engine::new(&config_engine)?;
+        let module = Module::from_file(&engine, &self.wasm)?;
+        let mut linker = Linker::<WasiP1Ctx>::new(&engine);
+        p1::add_to_linker_sync(&mut linker, |t| t)?;
+        Ok(RspamdCompiled { engine, module, linker })
+    }
+
     fn scan_rspamd(&self, data: &[u8]) -> Result<String> {
+        let compiled = self.compiled().context("Rspamd WASI runtime is not initialised")?;
         let temp_dir = std::env::temp_dir().join("smtp4dev-rspamd-wasm").join(Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(&temp_dir)?;
         let _guard = TempDirGuard(temp_dir.clone());
@@ -180,9 +215,9 @@ impl RspamdInner {
             builder.stderr(OutputFile::new(std::fs::File::create(&stderr)?));
             builder.preopened_dir(&self.runtime_dir, "/", FsPerms::ReadOnly)?;
             let wasi = builder.build_p1();
-            let mut store = Store::new(&self.engine, wasi);
+            let mut store = Store::new(&compiled.engine, wasi);
             store.set_fuel(100_000_000_000).map_err(|e| anyhow!("Setting Rspamd WASI fuel failed: {e}"))?;
-            let instance = self.linker.instantiate(&mut store, &self.module)?;
+            let instance = compiled.linker.instantiate(&mut store, &compiled.module)?;
             let start = instance.get_typed_func::<(), ()>(&mut store, "_start").map_err(|_| anyhow!("Rspamd WASI module exports no _start"))?;
             let call = start.call(&mut store, ());
             let exit_code = match call {

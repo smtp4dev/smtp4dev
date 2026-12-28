@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -60,13 +60,19 @@ struct PackManifest {
 }
 
 struct LtInner {
-    engine: Engine,
-    module: Module,
-    linker: Linker<WasiP1Ctx>,
+    /// Compiling the module takes seconds (minutes in unoptimised builds), so
+    /// it happens on the first check rather than holding up server startup.
+    compiled: OnceLock<std::result::Result<LtCompiled, String>>,
     assets_dir: PathBuf,
     cache_root: PathBuf,
     manifest: PackManifest,
     unpack_lock: Mutex<()>,
+}
+
+struct LtCompiled {
+    engine: Engine,
+    module: Module,
+    linker: Linker<WasiP1Ctx>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -135,25 +141,8 @@ impl LanguageToolService {
         {
             return None;
         }
-        let mut config = wasmtime::Config::new();
-        config.wasm_exceptions(true);
-        config.epoch_interruption(true);
-        let engine = Engine::new(&config).ok()?;
-        let module = Module::from_file(&engine, assets_dir.join("languagetool-wasi-scan.wasm")).ok()?;
-        let ticker_engine = engine.clone();
-        std::thread::Builder::new()
-            .name("languagetool-epoch".into())
-            .spawn(move || loop {
-                std::thread::sleep(EPOCH_TICK);
-                ticker_engine.increment_epoch();
-            })
-            .ok()?;
-        let mut linker = Linker::<WasiP1Ctx>::new(&engine);
-        p1::add_to_linker_sync(&mut linker, |t| t).ok()?;
         let inner = LtInner {
-            engine,
-            module,
-            linker,
+            compiled: OnceLock::new(),
             assets_dir,
             cache_root: data_dir.join("languagetool-wasi-cache"),
             manifest,
@@ -185,6 +174,11 @@ impl LanguageToolService {
         candidates.into_iter().find(|dir| dir.join("languagetool-wasi-scan.wasm").is_file())
     }
 
+    /// True once the scanner module has been compiled.
+    pub fn is_loaded(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.compiled.get().is_some())
+    }
+
     pub fn supports_language(&self, language: &str) -> bool {
         let lang = normalize_language(language);
         self.languages.iter().any(|l| *l == lang)
@@ -206,6 +200,9 @@ impl LanguageToolService {
             text = text.chars().take(SCRIPT_MAX_INPUT_CHARS).collect();
         }
         let permit = self.semaphore.clone().acquire_owned().await?;
+        // Compile outside the scan timeout: it is a one-off cost.
+        let loader = inner.clone();
+        tokio::task::spawn_blocking(move || loader.compiled().map(|_| ())).await??;
         let result = tokio::time::timeout(SCAN_TIMEOUT, tokio::task::spawn_blocking(move || {
             let _permit = permit;
             inner.scan(&text, &lang)
@@ -215,6 +212,31 @@ impl LanguageToolService {
 }
 
 impl LtInner {
+    fn compiled(&self) -> Result<&LtCompiled> {
+        self.compiled
+            .get_or_init(|| self.compile().map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow!("Failed to initialise bundled LanguageTool WASI scanner: {e}"))
+    }
+
+    fn compile(&self) -> Result<LtCompiled> {
+        let mut config = wasmtime::Config::new();
+        config.wasm_exceptions(true);
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config)?;
+        let module = Module::from_file(&engine, self.assets_dir.join("languagetool-wasi-scan.wasm"))?;
+        let ticker_engine = engine.clone();
+        std::thread::Builder::new()
+            .name("languagetool-epoch".into())
+            .spawn(move || loop {
+                std::thread::sleep(EPOCH_TICK);
+                ticker_engine.increment_epoch();
+            })?;
+        let mut linker = Linker::<WasiP1Ctx>::new(&engine);
+        p1::add_to_linker_sync(&mut linker, |t| t)?;
+        Ok(LtCompiled { engine, module, linker })
+    }
+
     fn ensure_data(&self, lang: &str) -> Result<PathBuf> {
         let entry = self
             .manifest
@@ -275,6 +297,7 @@ impl LtInner {
     }
 
     fn scan(&self, text: &str, lang: &str) -> Result<HarperScanResult> {
+        let compiled = self.compiled()?;
         let data_dir = self.ensure_data(lang)?;
         let temp_dir = std::env::temp_dir()
             .join("smtp4dev-languagetool-wasi")
@@ -299,11 +322,11 @@ impl LtInner {
         builder.preopened_dir(&data_dir, "/data", FsPerms::ReadOnly)?;
         builder.preopened_dir(&temp_dir, "/work", FsPerms::ReadOnly)?;
         let wasi = builder.build_p1();
-        let mut store = Store::new(&self.engine, wasi);
+        let mut store = Store::new(&compiled.engine, wasi);
         let tick_ms = EPOCH_TICK.as_millis() as u64;
         let ms = SCAN_TIMEOUT.as_millis() as u64;
         store.set_epoch_deadline((ms + tick_ms - 1) / tick_ms);
-        let instance = self.linker.instantiate(&mut store, &self.module)?;
+        let instance = compiled.linker.instantiate(&mut store, &compiled.module)?;
         let start = instance
             .get_typed_func::<(), ()>(&mut store, "_start")
             .map_err(|_| anyhow!("LanguageTool WASI module exports no _start"))?;

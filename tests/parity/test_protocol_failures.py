@@ -66,8 +66,15 @@ def wait_up(base_url, timeout=80):
     return False
 
 
+# A loaded CI runner can take seconds to answer, and a reply read late shifts every
+# later step. Steps which expect silence wait this long too.
+REPLY_TIMEOUT = 10
+# Silence which ends a reply that has arrived.
+REPLY_IDLE = 0.3
+
+
 def recv_reply(sock, wait=0.6):
-    sock.settimeout(wait)
+    sock.settimeout(max(wait, REPLY_TIMEOUT))
     try:
         chunk = sock.recv(65536)
     except socket.timeout:
@@ -77,7 +84,7 @@ def recv_reply(sock, wait=0.6):
     if not chunk:
         return "<EOF>"
     data = bytearray(chunk)
-    sock.settimeout(0.12)
+    sock.settimeout(REPLY_IDLE)
     while True:
         try:
             more = sock.recv(65536)
