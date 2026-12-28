@@ -356,6 +356,7 @@ namespace Rnwood.Smtp4dev
 
             Action<IApplicationBuilder> configure = subdir =>
             {
+                subdir.UseMiddleware<OriginCheckMiddleware>();
                 subdir.UseOpenApi(c =>
                 {
                     c.Path = "/api/{documentName}/swagger.json";

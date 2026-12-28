@@ -54,83 +54,6 @@ namespace Rnwood.Smtp4dev.Controllers
         private readonly IOptionsMonitor<Server.Settings.ServerOptions> serverOptions;
         private readonly MessageAnalysisQueue analysisQueue;
 
-        private bool IsSameOriginRequest()
-        {
-            bool isSameOrigin = HasExpectedOrigin();
-            if (!isSameOrigin)
-            {
-                log.Warning("Rejected cross-origin request. Origin: {origin}, Referer: {referer}, Host: {host}, Scheme: {scheme}. " +
-                    "If smtp4dev is accessed through a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
-                    Request.Headers["Origin"].ToString(), Request.Headers["Referer"].ToString(), Request.Host.Value, Request.Scheme);
-            }
-
-            return isSameOrigin;
-        }
-
-        private bool HasExpectedOrigin()
-        {
-            string originHeader = Request.Headers["Origin"].ToString();
-            string refererHeader = Request.Headers["Referer"].ToString();
-            string origin = originHeader;
-            if (string.IsNullOrEmpty(origin))
-            {
-                origin = refererHeader;
-            }
-
-            if (string.IsNullOrEmpty(origin))
-            {
-                // Non-browser API clients may not send either header.
-                return true;
-            }
-
-            if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri))
-            {
-                return false;
-            }
-
-            Uri requestUri;
-            string publicOrigin = serverOptions?.CurrentValue.PublicOrigin;
-            if (!string.IsNullOrWhiteSpace(publicOrigin))
-            {
-                if (!Uri.TryCreate(publicOrigin, UriKind.Absolute, out requestUri)
-                    || (requestUri.Scheme != Uri.UriSchemeHttp && requestUri.Scheme != Uri.UriSchemeHttps)
-                    || !string.IsNullOrEmpty(requestUri.UserInfo)
-                    || requestUri.AbsolutePath != "/"
-                    || !string.IsNullOrEmpty(requestUri.Query)
-                    || !string.IsNullOrEmpty(requestUri.Fragment))
-                {
-                    log.Error("ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
-                    return false;
-                }
-            }
-            else if (!Uri.TryCreate($"{Request.Scheme}://{Request.Host}", UriKind.Absolute, out requestUri))
-            {
-                return false;
-            }
-
-            bool originMatchesRequest = originUri.Scheme.Equals(requestUri.Scheme, StringComparison.OrdinalIgnoreCase)
-                && originUri.IdnHost.Equals(requestUri.IdnHost, StringComparison.OrdinalIgnoreCase)
-                && originUri.Port == requestUri.Port;
-            if (!originMatchesRequest)
-            {
-                return false;
-            }
-
-            if (!string.IsNullOrEmpty(originHeader) && !string.IsNullOrEmpty(refererHeader))
-            {
-                if (!Uri.TryCreate(refererHeader, UriKind.Absolute, out var refererUri))
-                {
-                    return false;
-                }
-
-                return refererUri.Scheme.Equals(requestUri.Scheme, StringComparison.OrdinalIgnoreCase)
-                    && refererUri.IdnHost.Equals(requestUri.IdnHost, StringComparison.OrdinalIgnoreCase)
-                    && refererUri.Port == requestUri.Port;
-            }
-
-            return true;
-        }
-
         /// <summary>
         /// Returns all new messages in the INBOX folder since the provided message ID. Returns only the summary without message content.
         /// </summary>
@@ -289,11 +212,6 @@ namespace Rnwood.Smtp4dev.Controllers
             [FromForm] string bodyHtml = null,
             [FromForm] List<IFormFile> attachments = null)
         {
-            if (!IsSameOriginRequest())
-            {
-                return StatusCode(StatusCodes.Status403Forbidden);
-            }
-
             // Handle different content types
             if (HttpContext.Request.ContentType?.StartsWith("text/html") == true)
             {
@@ -359,11 +277,6 @@ namespace Rnwood.Smtp4dev.Controllers
             [FromForm] string bodyHtml = null,
             [FromForm] List<IFormFile> attachments = null)
         {
-            if (!IsSameOriginRequest())
-            {
-                return StatusCode(StatusCodes.Status403Forbidden);
-            }
-
             // Handle different content types
             if (HttpContext.Request.ContentType?.StartsWith("text/html") == true)
             {
@@ -436,11 +349,6 @@ namespace Rnwood.Smtp4dev.Controllers
         [HttpPost("{id}/relay")]
         public async Task<IActionResult> RelayMessage(Guid id, [FromBody] MessageRelayOptions options)
         {
-            if (!IsSameOriginRequest())
-            {
-                return StatusCode(StatusCodes.Status403Forbidden);
-            }
-
             var message = await GetDbMessage(id, true);
             var relayResult = server.TryRelayMessage(message,
                 options?.OverrideRecipientAddresses?.Length > 0
