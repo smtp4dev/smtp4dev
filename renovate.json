@@ -4,5 +4,7 @@
     "config:recommended"
   ],
 
+  "baseBranchPatterns": ["V3"],
+
   "schedule": ["* 0-3 * * *"]
 }
