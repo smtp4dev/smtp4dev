@@ -486,10 +486,12 @@ async fn wasi_languagetool_scanner_checks_multiple_languages() {
     let english = service.check("She was not been here since Monday.", "en").await.unwrap();
     assert_eq!(english.status, "complete");
     assert!(!english.lints.is_empty(), "expected an English grammar diagnostic: {english:?}");
-    let german = service.check("Das ist ein Haus.", "de").await.unwrap();
+    let german = service.check("Ich bin größer wie du.", "de").await.unwrap();
     assert_eq!(german.status, "complete");
-    let spanish = service.check("El perro son grandes.", "es").await.unwrap();
+    assert!(!german.lints.is_empty(), "expected a German grammar diagnostic: {german:?}");
+    let spanish = service.check("Habían muchos problemas.", "es").await.unwrap();
     assert_eq!(spanish.status, "complete");
+    assert!(!spanish.lints.is_empty(), "expected a Spanish grammar diagnostic: {spanish:?}");
     let unsupported = service.check("Bonjour", "fr").await;
     assert!(unsupported.is_err(), "unsupported language should return an error");
     let _ = std::fs::remove_dir_all(&dir);

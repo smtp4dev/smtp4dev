@@ -1,38 +1,36 @@
-//! LanguageTool grammar checking through a bundled WASI scanner.
+//! LanguageTool grammar checking through our own compiled WASI scanner.
 //!
-//! The scanner is our own `wasm32-wasip1` wrapper around the nlprule engine and
-//! LanguageTool 5.2 rule/tokenizer binaries; language data packs are bundled
-//! compressed and unpacked lazily into the configured smtp4dev data directory.
+//! The scanner is actual LanguageTool 4.5 Java source compiled to
+//! `wasm32-wasi` with TeaVM's C backend and wasi-sdk. The compressed data pack
+//! contains the shared core resources plus English, German and Spanish
+//! LanguageTool rules/dictionaries and is unpacked once into the configured
+//! smtp4dev data directory.
 //! Supported languages: en, de, es.
 use crate::model::{HarperLint, HarperScanResult};
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use parking_lot::Mutex;
-use std::collections::HashSet;
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 use wasmtime::{Engine, Linker, Module, Store};
 use wasmtime_wasi::I32Exit;
-use wasmtime_wasi::cli::{InputFile, OutputFile};
+use wasmtime_wasi::cli::OutputFile;
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
 const SCRIPT_MAX_INPUT_CHARS: usize = 1_000_000;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
-const SCAN_FUEL: u64 = 100_000_000_000;
+const EPOCH_TICK: Duration = Duration::from_millis(50);
 
 /// Languages shipped in `assets/languagetool-wasi`.
 pub const SUPPORTED_LANGUAGES: &[&str] = &["en", "de", "es"];
 
-/// Artifact files inside a language pack: (unpacked name, compressed source suffix, required).
-const PACK_FILES: &[(&str, &str, bool)] = &[
-    ("tokenizer.bin", "tokenizer.bin.gz", true),
-    ("rules.bin", "rules.bin.gz", true),
-];
+const DATA_PACK_NAME: &str = "languagetool-data.pack.gz";
+const DATA_MARKER_NAME: &str = ".smtp4dev-data-complete";
 
 struct LtInner {
     engine: Engine,
@@ -40,7 +38,7 @@ struct LtInner {
     linker: Linker<WasiP1Ctx>,
     assets_dir: PathBuf,
     cache_root: PathBuf,
-    prepared: Mutex<HashSet<String>>,
+    unpack_lock: Mutex<()>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -71,22 +69,24 @@ pub fn normalize_language(raw: &str) -> String {
 impl LanguageToolService {
     pub fn new(data_dir: &Path) -> Option<Self> {
         let assets_dir = Self::find_runtime()?;
-        let mut languages = Vec::new();
-        for lang in SUPPORTED_LANGUAGES {
-            let tokenizer = assets_dir.join(format!("{lang}_tokenizer.bin.gz"));
-            let rules = assets_dir.join(format!("{lang}_rules.bin.gz"));
-            if tokenizer.is_file() && rules.is_file() {
-                languages.push(*lang);
-            }
-        }
-        if languages.is_empty() || !assets_dir.join("languagetool-wasi-scan.wasm").is_file() {
+        if !assets_dir.join("languagetool-wasi-scan.wasm").is_file()
+            || !assets_dir.join(DATA_PACK_NAME).is_file()
+        {
             return None;
         }
         let mut config = wasmtime::Config::new();
         config.wasm_exceptions(true);
-        config.consume_fuel(true);
+        config.epoch_interruption(true);
         let engine = Engine::new(&config).ok()?;
         let module = Module::from_file(&engine, assets_dir.join("languagetool-wasi-scan.wasm")).ok()?;
+        let ticker_engine = engine.clone();
+        std::thread::Builder::new()
+            .name("languagetool-epoch".into())
+            .spawn(move || loop {
+                std::thread::sleep(EPOCH_TICK);
+                ticker_engine.increment_epoch();
+            })
+            .ok()?;
         let mut linker = Linker::<WasiP1Ctx>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |t| t).ok()?;
         let inner = LtInner {
@@ -95,14 +95,14 @@ impl LanguageToolService {
             linker,
             assets_dir,
             cache_root: data_dir.join("languagetool-wasi-cache"),
-            prepared: Mutex::new(HashSet::new()),
+            unpack_lock: Mutex::new(()),
         };
         let conc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 2) as usize;
         Some(Self {
             inner: Some(Arc::new(inner)),
             semaphore: Arc::new(Semaphore::new(conc)),
             is_available: true,
-            languages,
+            languages: SUPPORTED_LANGUAGES.to_vec(),
         })
     }
 
@@ -153,55 +153,83 @@ impl LanguageToolService {
 }
 
 impl LtInner {
-    fn ensure_language(&self, lang: &str) -> Result<PathBuf> {
-        let lang_dir = self.cache_root.join(lang);
-        {
-            let prepared = self.prepared.lock();
-            if prepared.contains(lang) && lang_dir.join("tokenizer.bin").is_file() && lang_dir.join("rules.bin").is_file() {
-                return Ok(lang_dir);
-            }
+    fn ensure_data(&self) -> Result<PathBuf> {
+        let data_dir = self.cache_root.join("data");
+        let marker = data_dir.join(DATA_MARKER_NAME);
+        if marker.is_file() {
+            return Ok(data_dir);
         }
-        std::fs::create_dir_all(&lang_dir).with_context(|| format!("Creating LanguageTool cache directory {}", lang_dir.display()))?;
-        for (target, suffix, required) in PACK_FILES {
-            let source = self.assets_dir.join(format!("{lang}_{suffix}"));
-            let dest = lang_dir.join(target);
-            if source.is_file() {
-                unpack_gz(&source, &dest)?;
-            } else if *required {
-                bail!("LanguageTool data pack for '{lang}' is missing {suffix}");
-            }
+        let _guard = self.unpack_lock.lock();
+        if marker.is_file() {
+            return Ok(data_dir);
         }
-        self.prepared.lock().insert(lang.to_string());
-        Ok(lang_dir)
+        std::fs::create_dir_all(&self.cache_root)
+            .with_context(|| format!("Creating LanguageTool cache directory {}", self.cache_root.display()))?;
+        let source = self.assets_dir.join(DATA_PACK_NAME);
+        let staging = self
+            .cache_root
+            .join(format!("data-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&staging)?;
+        let result = (|| -> Result<()> {
+            unpack_data_pack(&source, &staging)?;
+            std::fs::write(staging.join(DATA_MARKER_NAME), b"ok")?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+        if data_dir.exists() {
+            std::fs::remove_dir_all(&data_dir)
+                .with_context(|| format!("Replacing LanguageTool cache directory {}", data_dir.display()))?;
+        }
+        std::fs::rename(&staging, &data_dir)
+            .with_context(|| format!("Moving unpacked LanguageTool data to {}", data_dir.display()))?;
+        Ok(data_dir)
     }
 
     fn scan(&self, text: &str, lang: &str) -> Result<HarperScanResult> {
-        let lang_dir = self.ensure_language(lang)?;
-        let temp_dir = std::env::temp_dir().join("smtp4dev-languagetool-wasi").join(Uuid::new_v4().simple().to_string());
+        let data_dir = self.ensure_data()?;
+        let temp_dir = std::env::temp_dir()
+            .join("smtp4dev-languagetool-wasi")
+            .join(Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(&temp_dir)?;
         let _guard = TempDirGuard(temp_dir.clone());
         let input = temp_dir.join("input.txt");
         let output = temp_dir.join("result.json");
         let stderr = temp_dir.join("stderr.log");
         std::fs::write(&input, text.as_bytes())?;
-        let args = vec!["languagetool-wasi-scan".to_string(), "--lang".into(), lang.to_string()];
+        let args = vec![
+            "languagetool-wasi-scan".to_string(),
+            "--lang".into(),
+            lang.to_string(),
+            "--input".into(),
+            "/work/input.txt".into(),
+        ];
         let mut builder = WasiCtxBuilder::new();
         builder.args(&args);
-        builder.stdin(InputFile::new(std::fs::File::open(&input)?));
         builder.stdout(OutputFile::new(std::fs::File::create(&output)?));
         builder.stderr(OutputFile::new(std::fs::File::create(&stderr)?));
-        builder.preopened_dir(&lang_dir, "/data", FsPerms::ReadOnly)?;
+        builder.preopened_dir(&data_dir, "/data", FsPerms::ReadOnly)?;
+        builder.preopened_dir(&temp_dir, "/work", FsPerms::ReadOnly)?;
         let wasi = builder.build_p1();
         let mut store = Store::new(&self.engine, wasi);
-        store.set_fuel(SCAN_FUEL).map_err(|e| anyhow!("Setting LanguageTool WASI fuel failed: {e}"))?;
+        let tick_ms = EPOCH_TICK.as_millis() as u64;
+        let ms = SCAN_TIMEOUT.as_millis() as u64;
+        store.set_epoch_deadline((ms + tick_ms - 1) / tick_ms);
         let instance = self.linker.instantiate(&mut store, &self.module)?;
-        let start = instance.get_typed_func::<(), ()>(&mut store, "_start").map_err(|_| anyhow!("LanguageTool WASI module exports no _start"))?;
+        let start = instance
+            .get_typed_func::<(), ()>(&mut store, "_start")
+            .map_err(|_| anyhow!("LanguageTool WASI module exports no _start"))?;
         let call = start.call(&mut store, ());
         let exit_code = match call {
             Ok(()) => 0,
             Err(e) => match e.downcast_ref::<I32Exit>() {
                 Some(code) => code.0,
-                None => bail!("LanguageTool WASI scan failed: {e}\n{}", read_stderr(&stderr)),
+                None => bail!(
+                    "LanguageTool WASI scan failed: {e:?}\nstderr:\n{}",
+                    read_stderr(&stderr)
+                ),
             },
         };
         if exit_code != 0 {
@@ -209,30 +237,79 @@ impl LtInner {
         }
         let json = std::fs::read_to_string(&output)?.trim().to_string();
         if json.is_empty() {
-            bail!("LanguageTool WASI scan returned an empty result.\n{}", read_stderr(&stderr));
+            bail!(
+                "LanguageTool WASI scan returned an empty result.\n{}",
+                read_stderr(&stderr)
+            );
         }
         parse_scan_result(&json)
     }
 }
 
-fn unpack_gz(source: &Path, dest: &Path) -> Result<()> {
-    if dest.is_file() && std::fs::metadata(dest).map(|m| m.len() > 0).unwrap_or(false) {
-        return Ok(());
+fn read_exact_or_eof(reader: &mut impl std::io::Read, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
     }
-    let temp = dest.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
-    let result = (|| -> Result<()> {
-        let file = std::fs::File::open(source).with_context(|| format!("Opening {}", source.display()))?;
-        let mut decoder = GzDecoder::new(file);
-        let mut out = std::fs::File::create(&temp).with_context(|| format!("Creating {}", temp.display()))?;
-        std::io::copy(&mut decoder, &mut out).with_context(|| format!("Unpacking {}", source.display()))?;
-        drop(out);
-        std::fs::rename(&temp, dest).with_context(|| format!("Moving unpacked file to {}", dest.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    Ok(filled)
+}
+
+/// Unpack the simple language-data stream produced by `build-languagetool-wasi.ps1`:
+/// repeated `[u32 little-endian path length][u32 little-endian data length][path][data]`.
+fn unpack_data_pack(source: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(source).with_context(|| format!("Opening {}", source.display()))?;
+    let mut decoder = GzDecoder::new(file);
+    loop {
+        let mut header = [0u8; 8];
+        let read = read_exact_or_eof(&mut decoder, &mut header)
+            .with_context(|| format!("Reading {}", source.display()))?;
+        if read == 0 {
+            break;
+        }
+        if read != header.len() {
+            bail!("LanguageTool data pack {} has a truncated header", source.display());
+        }
+        let path_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+        let data_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        if path_len == 0 || path_len > 4096 {
+            bail!("LanguageTool data pack {} has an invalid path length", source.display());
+        }
+        let mut path_bytes = vec![0u8; path_len];
+        if read_exact_or_eof(&mut decoder, &mut path_bytes)? != path_len {
+            bail!("LanguageTool data pack {} has a truncated path", source.display());
+        }
+        let rel = String::from_utf8(path_bytes).context("LanguageTool data pack contains a non-UTF-8 path")?;
+        let rel_path = Path::new(&rel);
+        if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+            bail!("LanguageTool data pack contains an unsafe path: {rel}");
+        }
+        let target = dest.join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(&target)
+            .with_context(|| format!("Creating {}", target.display()))?;
+        let mut remaining = data_len;
+        let mut buffer = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buffer.len());
+            let n = decoder.read(&mut buffer[..want])?;
+            if n == 0 {
+                bail!(
+                    "LanguageTool data pack {} is truncated while reading {}",
+                    source.display(),
+                    rel
+                );
+            }
+            out.write_all(&buffer[..n])?;
+            remaining -= n;
+        }
     }
-    result
+    Ok(())
 }
 
 fn read_stderr(path: &Path) -> String {

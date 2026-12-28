@@ -770,6 +770,7 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:18080/assets/gpui-web/smtp4dev_gpui_web_bg.wasm
           docker exec rspamd-verify test -f /app/rspamd-wasi/rspamd-wasi-scan.wasm
           docker exec rspamd-verify test -f /app/languagetool-wasi/languagetool-wasi-scan.wasm
+          docker exec rspamd-verify test -f /app/languagetool-wasi/languagetool-data.pack.gz
           docker rm -f rspamd-verify >/dev/null 2>&1 || true
 
       - name: Login to Docker Hub

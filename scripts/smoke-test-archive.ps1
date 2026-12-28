@@ -26,9 +26,7 @@ $required = @(
     "rspamd-wasi/rspamd-wasi-scan.wasm",
     "rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf",
     "languagetool-wasi/languagetool-wasi-scan.wasm",
-    "languagetool-wasi/en_tokenizer.bin.gz",
-    "languagetool-wasi/de_rules.bin.gz",
-    "languagetool-wasi/es_tokenizer.bin.gz"
+    "languagetool-wasi/languagetool-data.pack.gz"
 )
 if ($isDesktop) {
     $shim = if ($isWindowsPlatform) { "Rnwood.Smtp4dev.Desktop.cmd" } else { "Rnwood.Smtp4dev.Desktop" }

@@ -1,9 +1,13 @@
-LanguageTool-rule WASI grammar engine for smtp4dev
+LanguageTool WASI grammar engine for smtp4dev
 
-The bundled `languagetool-wasi-scan.wasm` is smtp4dev's own WebAssembly (wasm32-wasip1)
-wrapper around the Rust `nlprule` engine. Grammar rules and tokenizer binaries
-(`*_tokenizer.bin.gz`, `*_rules.bin.gz`) are from nlprule 0.6.4 and are derived from
-LanguageTool 5.2; they are licensed under LGPL-2.1-or-later. The scanner wrapper and
-nlprule code are licensed under MIT OR Apache-2.0 (see NLPROLE-LICENSE-*).
+The bundled `languagetool-wasi-scan.wasm` is smtp4dev's own WebAssembly build of
+actual LanguageTool 4.5 Java source, compiled to wasm32-wasi with TeaVM 0.17.1's
+C backend and wasi-sdk/LLVM. The patched LanguageTool source, TeaVM compatibility
+patches and build inputs live under `tools/languagetool-wasi/`.
+
+LanguageTool is Copyright Daniel Naber and contributors and is licensed under
+LGPL-2.1-or-later. Rule XML, dictionaries and other language data in
+`languagetool-data.pack.gz` are from LanguageTool 4.5 and retain their licenses
+(LGPL-2.1-or-later and the included dictionary/third-party licenses).
 
 Supported languages: English (en), German (de), Spanish (es).

@@ -719,7 +719,7 @@ pub async fn message_part_raw(State(state): State<Arc<AppState>>, Path((id, part
     params(
         ("id" = Uuid, Path, description = "Message UUID"),
         ("engine" = Option<String>, Query, description = "Grammar checker override: Harper or LanguageTool (default: server setting)"),
-        ("language" = Option<String>, Query, description = "Language code override (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: en, de, fr, es, it)"),
+        ("language" = Option<String>, Query, description = "Language code override (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: en, de, es)"),
     ),
     responses(
         (status = 200, description = "Grammar check result", body = HarperScanResult, content_type = "application/json"),

@@ -61,12 +61,7 @@ function Copy-CommonContent([string]$Stage) {
         "rspamd-wasi/rspamd-wasi-scan.wasm",
         "rspamd-wasi/runtime/usr/local/etc/rspamd/rspamd.conf",
         "languagetool-wasi/languagetool-wasi-scan.wasm",
-        "languagetool-wasi/en_tokenizer.bin.gz",
-        "languagetool-wasi/en_rules.bin.gz",
-        "languagetool-wasi/de_tokenizer.bin.gz",
-        "languagetool-wasi/de_rules.bin.gz",
-        "languagetool-wasi/es_tokenizer.bin.gz",
-        "languagetool-wasi/es_rules.bin.gz"
+        "languagetool-wasi/languagetool-data.pack.gz"
     )
     foreach ($rel in $required) {
         $full = Join-Path $Stage $rel
