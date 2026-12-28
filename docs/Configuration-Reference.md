@@ -53,6 +53,7 @@ All properties below live under the `ServerOptions` section (environment prefix 
 |---|---|---|
 | `Urls` / `--urls` | `http://localhost:5000` | Kestrel listening URL(s), separated by `;`, for example `http://*:5000` or `https://localhost:5001`. Ignored by the desktop app (always uses `http://127.0.0.1:0`). Requires restart. |
 | `BasePath` / `--basepath` | `/` | Virtual path prefix for the web UI/API (for example `/smtp4dev`). Also prefixes Swagger and `/hubs/notifications`. Requires restart. The CLI option is not available in the desktop app, and the desktop window always opens the root URL, so leave `BasePath` at `/` for desktop use. |
+| `PublicOrigin` | `""` | Scheme, host and optional port used in the browser (for example `https://smtp4dev.example`, no path). Needed behind a reverse proxy that terminates HTTPS or changes the `Host` header; otherwise send, reply and relay requests are rejected with `403`. When empty, the request's own scheme and `Host` are used. No command line option. |
 | `LockSettings` / `--locksettings` | `false` | Prevent changes to settings through the web UI/API. |
 | `HostName` / `--hostname` | machine DNS name | Hostname used for generated TLS certificates and IMAP greeting; should match the name clients use. |
 | `Port` / `--smtpport` | `25` | SMTP listen port. `0` assigns an ephemeral port automatically. |
