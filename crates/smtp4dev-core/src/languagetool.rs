@@ -6,6 +6,7 @@
 //! on first use from the versioned packs described by `packs.json` and cached
 //! by content hash, so unchanged packs are reused across smtp4dev upgrades.
 use crate::model::{HarperLint, HarperScanResult};
+use crate::serverlog::ServerLog;
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use parking_lot::Mutex;
@@ -65,6 +66,7 @@ struct LtInner {
     compiled: OnceLock<std::result::Result<LtCompiled, String>>,
     assets_dir: PathBuf,
     cache_root: PathBuf,
+    log: Arc<ServerLog>,
     manifest: PackManifest,
     unpack_lock: Mutex<()>,
 }
@@ -126,7 +128,7 @@ pub fn normalize_language(raw: &str) -> String {
 }
 
 impl LanguageToolService {
-    pub fn new(data_dir: &Path) -> Option<Self> {
+    pub fn new(data_dir: &Path, log: &Arc<ServerLog>) -> Option<Self> {
         let assets_dir = Self::find_runtime()?;
         if !assets_dir.join("languagetool-wasi-scan.wasm").is_file()
             || !assets_dir.join(ENGLISH_PACK_NAME).is_file()
@@ -143,6 +145,7 @@ impl LanguageToolService {
         }
         let inner = LtInner {
             compiled: OnceLock::new(),
+            log: log.clone(),
             assets_dir,
             cache_root: data_dir.join("languagetool-wasi-cache"),
             manifest,
@@ -223,8 +226,8 @@ impl LtInner {
         let mut config = wasmtime::Config::new();
         config.wasm_exceptions(true);
         config.epoch_interruption(true);
-        let engine = Engine::new(&config)?;
-        let module = Module::from_file(&engine, self.assets_dir.join("languagetool-wasi-scan.wasm"))?;
+        let wasm = self.assets_dir.join("languagetool-wasi-scan.wasm");
+        let (engine, module) = crate::wasm_cache::load_module(config, &wasm, "LanguageTool scanner", &self.log)?;
         let ticker_engine = engine.clone();
         std::thread::Builder::new()
             .name("languagetool-epoch".into())
