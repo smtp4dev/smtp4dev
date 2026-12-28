@@ -2,7 +2,8 @@
 """Headless Edge E2E: live updates when the notifications WebSocket is refused.
 
 A reverse proxy rewrites Host and PublicOrigin is unset, so the server refuses
-the WebSocket. New mail must still appear without reloading the page.
+the WebSocket. New mail must still appear without reloading the page: over
+Server-Sent Events, or by refreshing periodically if those fail too.
 """
 import json
 import shutil
@@ -72,6 +73,7 @@ def main():
 
     try:
         proxy = RewritingProxy(int(server.base.rsplit(":", 1)[1].strip("/")))
+        proxy.rewrite = False
         debug_port = free_port()
         edge = start_edge(debug_port, temp / "edge-profile")
         page = open_cdp_target(debug_port, proxy.base + "/?e2e=1")
@@ -79,32 +81,54 @@ def main():
         wait_e2e_ready(page)
         e2e_command(page, {"cmd": "dismiss_getting_started"})
         wait_until(lambda: proxy.seen("GET", "/hubs/notifications"), timeout=30, description="WebSocket attempt")
-        check("The rewritten Host gets the WebSocket refused",
-              all(status == 403 for _, _, status in proxy.seen("GET", "/hubs/notifications")),
-              repr(proxy.seen("GET", "/hubs/notifications")))
+        time.sleep(3)
+        check("A normal connection uses the WebSocket",
+              [status for _, _, status in proxy.seen("GET", "/hubs/notifications")] == [101]
+              and not proxy.event_streams(), repr(proxy.requests[-10:]))
         page.evaluate("window.__notReloaded = true")
 
+        # The WebSocket is now refused: the client falls back to Server-Sent Events.
+        proxy.rewrite = True
+        proxy.drop_live()
+        wait_until(lambda: 200 in proxy.event_streams(), timeout=45, description="event stream")
+        check("The rewritten Host gets the WebSocket refused",
+              any(status == 403 for _, _, status in proxy.seen("GET", "/hubs/notifications")),
+              repr(proxy.seen("GET", "/hubs/notifications")))
+        time.sleep(8)
+        before = list_requests()
+        time.sleep(12)
+        check("No periodic requests over Server-Sent Events", list_requests() == before,
+              f"{before} -> {list_requests()}")
+        send("zeroth")
+        expect("New mail appears over Server-Sent Events", lambda s: s.get("messagesCount") == 1)
+
+        # Neither transport connects: periodic refresh is the last resort.
+        proxy.block_events = True
+        proxy.drop_live()
+        wait_until(lambda: 502 in proxy.event_streams(), timeout=45, description="event stream refused")
         send("first")
-        expect("New mail appears while the WebSocket is refused", lambda s: s.get("messagesCount") == 1)
+        expect("New mail appears while the WebSocket is refused", lambda s: s.get("messagesCount") == 2)
         with urllib.request.urlopen(server.base.rstrip("/") + "/api/Messages", timeout=15) as response:
             first_id = json.load(response)["results"][0]["id"]
         e2e_command(page, {"cmd": "open_message", "id": first_id})
         expect("A message can be opened", lambda s: s.get("selectedMessage") == first_id and s.get("detailLoaded"))
 
         send("second")
-        state = expect("Later mail appears too", lambda s: s.get("messagesCount") == 2)
+        state = expect("Later mail appears too", lambda s: s.get("messagesCount") == 3)
         check("The selection is kept across a refresh", state.get("selectedMessage") == first_id, repr(state.get("selectedMessage")))
 
         e2e_command(page, {"cmd": "go", "nav": "sessions"})
-        expect("Sessions view loads", lambda s: s.get("nav") == "sessions" and s.get("sessionsCount") == 2)
+        expect("Sessions view loads", lambda s: s.get("nav") == "sessions" and s.get("sessionsCount") == 3)
         send("third")
-        expect("New sessions appear while the WebSocket is refused", lambda s: s.get("sessionsCount") == 3)
+        expect("New sessions appear while the WebSocket is refused", lambda s: s.get("sessionsCount") == 4)
         check("The page was never reloaded", page.evaluate("window.__notReloaded === true"))
 
         # The WebSocket connects again: polling must stop.
+        upgrades = lambda: sum(status == 101 for _, _, status in proxy.seen("GET", "/hubs/notifications"))
+        connected_before = upgrades()
         proxy.rewrite = False
-        wait_until(lambda: any(status == 101 for _, _, status in proxy.seen("GET", "/hubs/notifications")),
-                   timeout=30, description="WebSocket connected")
+        proxy.block_events = False
+        wait_until(lambda: upgrades() > connected_before, timeout=90, description="WebSocket connected")
         e2e_command(page, {"cmd": "go", "nav": "messages"})
         time.sleep(8)
         before = list_requests()
@@ -112,7 +136,7 @@ def main():
         check("No periodic requests while the hub is connected", list_requests() == before,
               f"{before} -> {list_requests()}")
         send("fourth")
-        expect("Mail still arrives over the hub", lambda s: s.get("messagesCount") == 4)
+        expect("Mail still arrives over the hub", lambda s: s.get("messagesCount") == 5)
     except TimeoutError as error:
         check("Scenario completed", False, str(error)[-600:])
     finally:

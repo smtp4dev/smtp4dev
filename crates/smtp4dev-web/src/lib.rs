@@ -6,7 +6,7 @@ pub mod server;
 
 use api::AuthUser;
 use axum::body::Body;
-use axum::extract::{OriginalUri, Request, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -37,7 +37,10 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
     let api_router = api_router.layer(middleware::from_fn(api_compat_middleware));
 
     let hub_router = Router::new().without_v07_checks()
-        .route("/hubs/notifications", get(hubs::websocket))
+        .route(
+            "/hubs/notifications",
+            get(hubs::connect).post(hubs::receive).layer(DefaultBodyLimit::max(hubs::MAX_CLIENT_MESSAGE)),
+        )
         .route("/hubs/notifications/negotiate", post(hubs::negotiate))
         .layer(middleware::from_fn_with_state(state.clone(), hub_auth_middleware));
 
@@ -567,9 +570,19 @@ async fn hub_auth_middleware(State(state): State<Arc<AppState>>, mut req: Reques
         return next.run(req).await;
     }
     if let Some(token) = query_token(req.uri().query(), "id").or_else(|| query_token(req.uri().query(), "access_token")) {
-        if let Some(username) = hubs::consume_ticket(token) {
-            req.extensions_mut().insert(AuthUser(username));
-            return next.run(req).await;
+        // A negotiate ticket opens one connection. An open event stream's id
+        // then authorizes the POSTs that go with it, and nothing else.
+        if req.method() == axum::http::Method::GET {
+            if let Some(username) = hubs::consume_ticket(token) {
+                req.extensions_mut().insert(AuthUser(username));
+                req.extensions_mut().insert(hubs::ConsumedTicket);
+                return next.run(req).await;
+            }
+        } else if req.method() == axum::http::Method::POST {
+            if let Some(username) = hubs::event_stream_user(token) {
+                req.extensions_mut().insert(AuthUser(username));
+                return next.run(req).await;
+            }
         }
     }
     unauthorized_response()
