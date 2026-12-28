@@ -3,7 +3,6 @@ name: Build and Release
 on:
   push:
     branches:
-      - master
       - V3
     tags:
       - '*.*.*'
@@ -11,7 +10,6 @@ on:
       - '!*-ci*'
   pull_request:
     branches:
-      - master
       - V3
     paths-ignore:
       - 'docs/**'
@@ -55,7 +53,7 @@ jobs:
               "$Name=$Value" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
 
-          # Derive the pre-release version prefix from the latest full 3.x release tag (4.x is released from main).
+          # Derive the pre-release version prefix from the latest full 3.x release tag (4.x is released from master).
           $latestRelease = $null
           $latestReleaseText = $null
           foreach ($tagName in (git tag --list)) {
@@ -89,7 +87,7 @@ jobs:
           $isRelease = $false
           $isPr = $false
 
-          if ($ref -eq 'refs/heads/master' -or $ref -ceq 'refs/heads/V3') {
+          if ($ref -ceq 'refs/heads/V3') {
               $isCi = $true
               $tag = $buildVersion
               $version = $buildVersion
