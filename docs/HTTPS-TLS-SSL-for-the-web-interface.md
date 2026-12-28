@@ -97,7 +97,10 @@ A reverse proxy (nginx, Traefik, Caddy, IIS) is often the simplest way to add TL
 - Forward WebSocket upgrades for `/hubs/notifications`; otherwise live updates and Server Log streaming will fall back/fail.
 - Set `ServerOptions:BasePath` if smtp4dev is hosted under a path prefix (for example `/smtp4dev`) and configure the proxy to preserve that prefix.
 - smtp4dev does not itself configure `ForwardedHeaders`, HSTS or automatic HTTP-to-HTTPS redirects. Configure redirects, forwarded headers and security headers on the proxy, or configure Kestrel redirect/HTTPS directly.
-- Set `ServerOptions:PublicOrigin` (environment variable `ServerOptions__PublicOrigin`) to the scheme, host and optional port that users type into the browser, for example `https://smtp4dev.example` with no path, even when using `BasePath`. Without it, sending, replying to and relaying messages from the web UI fail with `403 Forbidden` whenever the proxy terminates HTTPS or changes the `Host` header, because the browser's origin no longer matches the request smtp4dev receives. Once set, those actions are only accepted from that origin, not from a direct address such as `http://localhost:5000`.
+- A proxy that terminates HTTPS or changes the `Host` header normally needs no extra setting: current browsers mark the web UI's requests as same-origin (`Sec-Fetch-Site`), and smtp4dev accepts them. Set `ServerOptions:PublicOrigin` (environment variable `ServerOptions__PublicOrigin`) to the scheme, host and optional port that users type into the browser, for example `https://smtp4dev.example` with no path, even when using `BasePath`, if:
+  - the proxy changes the `Host` header and you want live updates over WebSockets. Chrome and Edge do not mark WebSocket requests, so these are refused and the web UI falls back to Server-Sent Events;
+  - users reach smtp4dev over plain HTTP (not `localhost`) through a proxy that changes `Host`, because browsers then send no `Sec-Fetch-Site` at all;
+  - users have older browsers that do not send `Sec-Fetch-Site` and the proxy terminates HTTPS or changes `Host`.
 - Enable `WebAuthenticationRequired`/`Users` as an additional application-level layer, or enforce access control at the proxy. See [Security and Authentication](Security-and-Authentication.md).
 
 Example nginx location:
