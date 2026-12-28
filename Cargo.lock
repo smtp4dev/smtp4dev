@@ -10678,8 +10678,11 @@ version = "4.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "chrono",
  "crossterm",
+ "h2",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde_json",

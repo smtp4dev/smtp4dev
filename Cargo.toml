@@ -10,7 +10,7 @@ repository = "https://github.com/smtp4dev/smtp4dev-rust"
 
 [workspace.dependencies]
 anyhow = "1"
-axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
+axum = { version = "0.8", features = ["ws", "multipart", "macros", "http2"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
