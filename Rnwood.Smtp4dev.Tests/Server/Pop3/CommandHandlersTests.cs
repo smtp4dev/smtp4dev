@@ -140,6 +140,31 @@ namespace Rnwood.Smtp4dev.Tests.Server.Pop3
         }
 
         [Fact]
+        public async Task UserCommand_Rejects_UserSwitch_After_Authentication()
+        {
+            var options = new ServerOptions
+            {
+                AuthenticationRequired = true,
+                Users = new[]
+                {
+                    new UserOptions { Username = "userA", Password = "secretA", DefaultMailbox = "MailboxA" },
+                    new UserOptions { Username = "userB", Password = "secretB", DefaultMailbox = "MailboxB" }
+                }
+            };
+            var (ctx, ms) = CreateContext(options: options);
+
+            await new UserCommand().ExecuteAsync(ctx, "userA", CancellationToken.None);
+            await new PassCommand().ExecuteAsync(ctx, "secretA", CancellationToken.None);
+            Assert.True(ctx.Authenticated);
+            ms.SetLength(0);
+
+            await new UserCommand().ExecuteAsync(ctx, "userB", CancellationToken.None);
+
+            Assert.StartsWith("-ERR", ReadOutput(ms));
+            Assert.Equal("userA", ctx.Username);
+        }
+
+        [Fact]
         public async Task StatCommand_Requires_Auth_And_Shows_Count_And_Size()
         {
             var repo = new TestMessagesRepository();
