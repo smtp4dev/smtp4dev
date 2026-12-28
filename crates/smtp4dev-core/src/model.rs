@@ -374,6 +374,8 @@ pub struct MailboxDto {
 #[derive(utoipa::ToSchema)]
 pub struct UserOptions {
     pub username: String,
+    /// Left out by clients posting back locked users.
+    #[serde(default)]
     pub password: String,
     #[serde(default = "default_mailbox")]
     pub default_mailbox: String,

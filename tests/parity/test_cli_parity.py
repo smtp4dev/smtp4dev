@@ -253,6 +253,10 @@ def run_env_case():
         rust_ext = {k: rust_server.pop(k, None) for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "grammarChecker", "grammarLanguage")}
         check("Environment-bound /api/Server exposes Rust config extensions", rust_ext.get("imapTlsMode") == "None" and rust_ext.get("maxMessageSize") is None and rust_ext.get("tlsCipherSuites") == "",
               repr(rust_ext))
+        # Environment variables lock the users, so Rust does not return their passwords (the 3.21.0 reference does).
+        check("Environment-locked users have no passwords", all(u.get("password") == "" for u in rust_server.get("users", [])), repr(rust_server.get("users")))
+        for user in ref["server"].get("users", []):
+            user["password"] = ""
         server_ok = ref["server"] == rust_server
         detail = ""
         if not server_ok:
