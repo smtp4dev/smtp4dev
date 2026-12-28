@@ -36,6 +36,8 @@ namespace Rnwood.Smtp4dev.Server
         public WasmRspamdScanner(string wasmPath, string runtimeDirectory, string configPath,
             int maxConcurrency = -1)
         {
+            WasmtimeNativeLibrary.EnsureInitialized();
+
             if (!File.Exists(wasmPath))
                 throw new FileNotFoundException("Rspamd WASI module not found", wasmPath);
             if (!Directory.Exists(runtimeDirectory))
