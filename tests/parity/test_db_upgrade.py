@@ -39,6 +39,13 @@ APPDATA_DB = Path(os.environ.get(
 
 failures = []
 
+# Added by Rust ahead of the 3.21.0 reference; 3.x gets it from smtp4dev/smtp4dev#2179.
+LIST_INDEX_MIGRATION = "20261210072101_AddMessageListIndexes"
+LIST_INDEXES = {
+    "IX_Messages_MailboxFolderId_ReceivedDate": "IX_Messages_MailboxFolderId",
+    "IX_Messages_MailboxId_ReceivedDate": "IX_Messages_MailboxId",
+}
+
 
 def check(name, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + name + (f" :: {detail}" if detail else ""))
@@ -105,7 +112,8 @@ def table_shape(path, table):
     if table == "Messages":
         cols = [c for c in cols if c[0] != "ImapFlags"]
     fks = sorted(tuple(r[2:7]) for r in con.execute(f'pragma foreign_key_list("{table}")'))
-    idx = sorted((r[1], r[2], r[3]) for r in con.execute(f'pragma index_list("{table}")'))
+    # Compare the composite list indexes as the single-column ones they replace.
+    idx = sorted((LIST_INDEXES.get(r[1], r[1]), r[2], r[3]) for r in con.execute(f'pragma index_list("{table}")'))
     con.close()
     return cols, fks, idx
 
@@ -132,7 +140,7 @@ def main():
             m = msgs["results"][0]
             check("Migrated message has parsable detail", get_json(f"http://127.0.0.1:5311/api/Messages/{m['id']}")[0] == 200)
         after_schema, after_migs = schema(data_a / "database.db")
-        check("Rust migrates old DB to all 26 EF migrations", len(after_migs) == 26 and len(before_migs) == 22, f"{len(before_migs)} -> {len(after_migs)}")
+        check("Rust migrates old DB to all 27 EF migrations", len(after_migs) == 27 and LIST_INDEX_MIGRATION in after_migs and len(before_migs) == 22, f"{len(before_migs)} -> {len(after_migs)}")
         check("Rust-added tables/columns match current schema", set(after_schema) == set(before_schema), f"tables={sorted(after_schema)}")
     finally:
         stop_server(proc, log)
@@ -141,6 +149,12 @@ def main():
     data_b = tmp / "appdata-db-rust-migrated-opened-by-dotnet"
     data_b.mkdir()
     shutil.copy2(data_a / "database.db", data_b / "database.db")
+    # 3.21.0 refuses to start on a migration it does not know, so remove the
+    # record of the one it lacks. The new indexes stay in place.
+    con = sqlite3.connect(str(data_b / "database.db"))
+    with con:
+        con.execute("delete from __EFMigrationsHistory where MigrationId = ?", (LIST_INDEX_MIGRATION,))
+    con.close()
     proc, log = start_server(REF_EXE, REF_CWD, data_b, 5312, 2612, 1212, 1112, tmp / "ref-on-rustdb.log")
     try:
         st, ver = wait_ready("http://127.0.0.1:5312", proc, tmp / "ref-on-rustdb.log", timeout=60)
@@ -168,7 +182,7 @@ def main():
     rs, rm = schema(data_ref / "database.db")
     ss, sm = schema(data_rust / "database.db")
     check("Fresh .NET and Rust DBs have identical table sets", set(rs) == set(ss), f"only_ref={sorted(set(rs)-set(ss))} only_rust={sorted(set(ss)-set(rs))}")
-    check("Fresh .NET and Rust DBs have identical migrations", rm == sm, f"ref={len(rm)} rust={len(sm)}")
+    check("Fresh .NET and Rust DBs have identical migrations", sorted(rm + [LIST_INDEX_MIGRATION]) == sm, f"ref={len(rm)} rust={len(sm)}")
     diffs = [t for t in sorted(set(rs) & set(ss)) if rs[t] != ss[t]]
     check("Fresh .NET and Rust DBs have identical CREATE TABLE SQL apart from documented ImapFlags extension", not diffs, f"diffs={diffs}")
     ref_has_flags = any(c[0] == "ImapFlags" for c in table_shape(data_ref / "database.db", "Messages")[0])
