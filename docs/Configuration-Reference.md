@@ -76,7 +76,7 @@ All properties below live under the `ServerOptions` section (environment prefix 
 | `ImapPort` / `--imapport` | `143` | IMAP port. `null`/empty (`--imapport=""`) disables IMAP; `0` assigns an ephemeral port. |
 | `Pop3Port` / `--pop3port` | `110` | POP3 port. `null`/empty (`--pop3port=""`) disables POP3; `0` assigns an ephemeral port. |
 | `DisableMessageSanitisation` / `--disablemessagesanitisation` | `false` | Disable HTML sanitisation in the preview. Dangerous with untrusted messages. |
-| `AuthenticationRequired` / `--authenticationrequired` | `false` | Require SMTP/IMAP/POP3 authentication (web/API auth is controlled separately by `WebAuthenticationRequired`). |
+| `AuthenticationRequired` / `--authenticationrequired` | `false` | Require SMTP/IMAP/POP3 authentication (web/API auth is controlled separately by `WebAuthenticationRequired`). When enabled, IMAP and POP3 validate credentials against `Users`; SMTP validation is controlled by `SmtpAllowAnyCredentials`. |
 | `SmtpAllowAnyCredentials` / `--smtpallowanycredentials` | `true` | When SMTP auth is required, accept any credentials without checking `Users`. Set `false` to validate against configured users. |
 | `SmtpEnabledAuthTypesWhenNotSecureConnection` / `--SmtpAuthTypesNotSecure` | `PLAIN,LOGIN,CRAM-MD5,XOAUTH2` | Comma-separated SMTP SASL mechanisms allowed on non-TLS connections (`ANONYMOUS`, `PLAIN`, `LOGIN`, `CRAM-MD5`, `XOAUTH2`). |
 | `SmtpEnabledAuthTypesWhenSecureConnection` / `--SmtpAuthTypesSecure` | `PLAIN,LOGIN,CRAM-MD5,XOAUTH2` | Same, for TLS connections. |
@@ -176,7 +176,6 @@ Logging is configured through the standard Serilog section in `appsettings.json`
 ## Notes and known limitations (3.19.x)
 
 - `Pop3SecureConnectionRequired` is not enforced.
-- POP3 `PASS` does not validate passwords; when `AuthenticationRequired=true` the username selects a user's `DefaultMailbox`.
 - `ValidateBareLineFeed` exists as an internal `ServerOptions` property but is unused and not exposed in `appsettings.json`; do not rely on it.
 - OAuth2/XOAUTH2 authenticated sessions cannot participate in `AuthenticatedUsers`/legacy default-mailbox routing because only password-based credentials are inspected.
 - `GET /api/Server` exposes user passwords and (when editable) relay password; lock settings and protect the API/UI.
