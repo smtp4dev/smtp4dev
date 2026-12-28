@@ -456,6 +456,9 @@
             let successCount = 0;
             let failCount = 0;
             const importedIds: string[] = [];
+            // Where the user was when the import started, even if they navigate away while it runs
+            const mailboxName = this.selectedMailbox!;
+            const folderName = this.selectedFolder || "INBOX";
 
             // Show initial progress notification and store reference to dismiss it later
             const progressNotification = ElNotification.info({
@@ -471,7 +474,7 @@
                         const emlContent = await this.readFileAsText(file);
                         
                         // Call the import API for this single file
-                        const messageId = await new MessagesController().import(emlContent, this.selectedMailbox);
+                        const messageId = await new MessagesController().import(emlContent, mailboxName, folderName);
                         
                         successCount++;
                         importedIds.push(messageId);

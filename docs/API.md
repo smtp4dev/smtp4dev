@@ -77,7 +77,7 @@ Base path: `/api/Messages`
 | `POST /api/Messages/markAllRead?mailboxName=Default` | Mark all messages in a mailbox read. |
 | `DELETE /api/Messages/{id}` | Delete one message. No-op with `200` for an unknown id. |
 | `DELETE /api/Messages/*?mailboxName=Default` | Delete all messages in a mailbox. The `*` is literal; `DELETE /api/Messages` returns `405`. |
-| `PUT /api/Messages?mailboxName=Default` | Import an RFC822/EML message (`Content-Type: message/rfc822`). Creates the mailbox if needed, stores the message unread in `INBOX`, and returns the new message GUID. Invalid content returns `400`. |
+| `PUT /api/Messages?mailboxName=Default&folderName=INBOX` | Import an RFC822/EML message (`Content-Type: message/rfc822`). Creates the mailbox if needed, stores the message unread in `folderName` (default `INBOX`), and returns the new message GUID. The folder must already exist, apart from `INBOX` and `Sent`, which every mailbox has; an unknown folder returns `404` and nothing is created or stored. Invalid content returns `400`. |
 | `GET /api/Messages/folders?mailboxName=Default` | List folder names for a mailbox. |
 
 ### Message shapes

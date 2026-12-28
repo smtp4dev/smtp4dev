@@ -23,6 +23,7 @@ using Rnwood.SmtpServer;
 using Microsoft.AspNetCore.Http;
 using MimeKit;
 using HtmlAgilityPack;
+using Rnwood.Smtp4dev.Server.Imap;
 using Serilog;
 
 namespace Rnwood.Smtp4dev.Controllers
@@ -721,13 +722,17 @@ namespace Rnwood.Smtp4dev.Controllers
         /// Imports a single EML file as a new message.
         /// </summary>
         /// <param name="mailboxName">Mailbox name to import the message into</param>
+        /// <param name="folderName">Existing folder of the mailbox to import the message into. If not specified, defaults to INBOX.</param>
         /// <returns>The ID of the imported message</returns>
         [HttpPut]
         [Consumes("message/rfc822")]
         [SwaggerResponse(System.Net.HttpStatusCode.OK, typeof(Guid), Description = "ID of the imported message")]
         [SwaggerResponse(System.Net.HttpStatusCode.BadRequest, typeof(void), Description = "If the EML content is invalid")]
-        public async Task<ActionResult<Guid>> ImportMessage(string mailboxName = MailboxOptions.DEFAULTNAME)
+        [SwaggerResponse(System.Net.HttpStatusCode.NotFound, typeof(void), Description = "If the folder does not exist in the mailbox")]
+        public async Task<ActionResult<Guid>> ImportMessage(string mailboxName = MailboxOptions.DEFAULTNAME, string folderName = MailboxFolder.INBOX)
         {
+            folderName = string.IsNullOrEmpty(folderName) ? MailboxFolder.INBOX : ImapFolderNames.Normalize(folderName);
+
             try
             {
                 // Read EML content from request body
@@ -784,16 +789,39 @@ namespace Rnwood.Smtp4dev.Controllers
 
                 // Set the mailbox
                 var dbContext = messagesRepository.DbContext;
-                var mailbox = await dbContext.Mailboxes.FirstOrDefaultAsync(m => m.Name == mailboxName);
+                var mailbox = await dbContext.Mailboxes.Include(m => m.MailboxFolders).FirstOrDefaultAsync(m => m.Name == mailboxName);
+                var folder = mailbox?.MailboxFolders.FirstOrDefault(f => f.Name == folderName);
+
+                // INBOX and Sent belong to every mailbox. Other folders must already exist.
+                if (folder == null && !ImapFolderNames.IsDefaultFolder(folderName))
+                {
+                    return NotFound($"Folder '{folderName}' does not exist in mailbox '{mailboxName}'");
+                }
+
                 if (mailbox == null)
                 {
                     mailbox = new Mailbox { Name = mailboxName };
                     dbContext.Mailboxes.Add(mailbox);
+                }
+
+                if (folder == null)
+                {
+                    foreach (string name in new[] { MailboxFolder.INBOX, MailboxFolder.SENT })
+                    {
+                        if (!mailbox.MailboxFolders.Any(f => f.Name == name))
+                        {
+                            var newFolder = new MailboxFolder { Name = name, Mailbox = mailbox };
+                            mailbox.MailboxFolders.Add(newFolder);
+                            dbContext.MailboxFolders.Add(newFolder);
+                        }
+                    }
+
+                    folder = mailbox.MailboxFolders.First(f => f.Name == folderName);
                     await dbContext.SaveChangesAsync();
                 }
 
                 dbMessage.Mailbox = mailbox;
-                dbMessage.MailboxFolder = await dbContext.MailboxFolders.FirstOrDefaultAsync(f => f.Mailbox.Name == mailboxName && f.Name == MailboxFolder.INBOX);
+                dbMessage.MailboxFolder = folder;
                 dbMessage.IsUnread = true;
 
                 dbMessage.ImapUid = ImapUidAllocator.AllocateNextUid(dbContext);
