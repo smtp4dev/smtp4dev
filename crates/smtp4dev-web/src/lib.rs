@@ -388,11 +388,26 @@ async fn csrf_middleware(State(state): State<Arc<AppState>>, req: Request, next:
     }
     let Some(expected) = expected_origin(&scheme, &host, public_origin.as_deref()) else {
         if public_origin.as_deref().is_some_and(|value| !value.trim().is_empty()) {
-            tracing::error!("ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
+            state.log.error("Csrf", "ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
         }
         return forbidden();
     };
     if !browser_request_same_origin(&origin_header, &referer_header, &expected) {
+        // Only the origins are logged: a Referer path or query may be sensitive.
+        let describe = |value: &str| match parse_origin_url(value) {
+            Some(url) => url.origin().ascii_serialization(),
+            None if value.is_empty() => "none".to_string(),
+            None => "opaque or invalid".to_string(),
+        };
+        state.log.warn(
+            "Csrf",
+            format!(
+                "Rejected cross-origin request (Origin: {}, Referer: {}, expected: {}). Behind a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
+                describe(&origin_header),
+                describe(&referer_header),
+                expected.origin().ascii_serialization()
+            ),
+        );
         return forbidden();
     }
     next.run(req).await
