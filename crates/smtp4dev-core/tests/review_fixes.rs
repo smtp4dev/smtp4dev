@@ -475,24 +475,23 @@ async fn native_harper_grammar_checker_finds_known_lints_without_wasm_assets() {
 
 
 #[tokio::test]
-async fn wasi_languagetool_scanner_checks_multiple_languages() {
+async fn wasi_languagetool_scanner_checks_bundled_english_and_lists_all_languages() {
     let dir = std::env::temp_dir().join(format!("smtp4dev-lt-test-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
     let service = smtp4dev_core::languagetool::LanguageToolService::new(&dir)
-        .expect("bundled LanguageTool WASI scanner and assets must be available");
-    assert!(service.supports_language("en"));
-    assert!(service.supports_language("de"));
-    assert!(service.supports_language("es"));
+        .expect("bundled LanguageTool WASI scanner, manifest and English pack must be available");
+    assert_eq!(service.languages.len(), 33);
+    for lang in smtp4dev_core::languagetool::SUPPORTED_LANGUAGES {
+        assert!(service.supports_language(lang), "missing LanguageTool support for {lang}");
+    }
+    assert!(service.supports_language("de-DE-x-simple-language"));
+    assert!(service.supports_language("fr"));
+    assert!(service.supports_language("de-DE"));
+    assert!(!service.supports_language("xx"));
     let english = service.check("She was not been here since Monday.", "en").await.unwrap();
     assert_eq!(english.status, "complete");
     assert!(!english.lints.is_empty(), "expected an English grammar diagnostic: {english:?}");
-    let german = service.check("Ich bin größer wie du.", "de").await.unwrap();
-    assert_eq!(german.status, "complete");
-    assert!(!german.lints.is_empty(), "expected a German grammar diagnostic: {german:?}");
-    let spanish = service.check("Habían muchos problemas.", "es").await.unwrap();
-    assert_eq!(spanish.status, "complete");
-    assert!(!spanish.lints.is_empty(), "expected a Spanish grammar diagnostic: {spanish:?}");
-    let unsupported = service.check("Bonjour", "fr").await;
+    let unsupported = service.check("Bonjour", "xx").await;
     assert!(unsupported.is_err(), "unsupported language should return an error");
     let _ = std::fs::remove_dir_all(&dir);
 }

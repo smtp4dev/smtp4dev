@@ -109,7 +109,7 @@ pub struct ServerOptions {
     pub spam_scoring_config_path: String,
     /// Grammar checker backend: "Harper" (default, English dialects) or "LanguageTool" (WASI, multilingual).
     pub grammar_checker: String,
-    /// Language code for grammar checking (Harper: en/en-GB/en-AU/en-CA/en-IN; LanguageTool: en/de/es).
+    /// Language code for grammar checking (Harper: en/en-GB/en-AU/en-CA/en-IN; LanguageTool: 33 language codes, English bundled and others downloaded on first use).
     pub grammar_language: String,
     pub max_message_size: Option<i64>,
     pub validate_bare_line_feed: bool,
@@ -569,8 +569,8 @@ pub fn help_text(is_desktop: bool) -> String {
         ("--oauth2issuer=", "OAuth2/XOAUTH2 expected issuer value for token validation (optional, defaults to authority's issuer)"),
         ("--spamscoringenabled", "Enables bundled spam scoring for received and imported messages"),
         ("--spamscoringconfigpath=", "Optional path to a custom Rspamd config file or directory of config overrides"),
-        ("--grammarchecker=", "Grammar checker backend: Harper (default, English) or LanguageTool (WASI, multilingual en/de/es)"),
-        ("--grammarlanguage=", "Grammar check language (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: en, de, es)"),
+        ("--grammarchecker=", "Grammar checker backend: Harper (default, English) or LanguageTool (WASI, 33 languages)"),
+        ("--grammarlanguage=", "Grammar check language (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: ast, be, br, ca, da, de, de-DE-x-simple-language, el, en, eo, es, fa, fr, gl, is, it, ja, km, lt, ml, nl, pl, pt, ro, ru, sk, sl, sr, sv, ta, tl, uk, zh)"),
     ];
     if !is_desktop {
         lines.extend([

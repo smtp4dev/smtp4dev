@@ -257,10 +257,12 @@ Full dark mode support for comfortable viewing in low-light environments.
 ![Dark Mode Interface](screenshots/fluent-preview-dark-force.png)
 
 ### Background Message Analysis
-Messages appear in the list immediately and are analysed in the background with the bundled Rspamd WebAssembly runtime, server-side HTML checks and grammar checking via either the native Harper crate (English dialects) or the bundled multilingual LanguageTool WASI engine (actual LanguageTool 4.5 compiled to WebAssembly; English, German, Spanish; selectable in Analysis settings, source at https://github.com/smtp4dev/languagetool-wasi). The unified **Warnings** column shows the rolled-up warning count with details on hover and updates live when analysis completes. The **Analysis** tab contains Spam, Grammar, HTML Compatibility and HTML Validation results; clicking a grammar issue highlights it in the message preview. No message content leaves the machine, and all results are available through `GET /api/Messages/{id}/analysis`. See the Analysis settings for spam scoring and grammar configuration.
+Messages appear in the list immediately and are analysed in the background with the bundled Rspamd WebAssembly runtime, server-side HTML checks and grammar checking via either the native Harper crate (English dialects) or the bundled multilingual LanguageTool WASI engine (actual LanguageTool 4.5 compiled to WebAssembly; 33 languages, English bundled, other language packs downloaded lazily on first use; selectable in Analysis settings, source at https://github.com/smtp4dev/languagetool-wasi). The unified **Warnings** column shows the rolled-up warning count with details on hover and updates live when analysis completes. The **Analysis** tab contains Spam, Grammar, HTML Compatibility and HTML Validation results; clicking a grammar issue highlights it in the message preview. No message content leaves the machine, and all results are available through `GET /api/Messages/{id}/analysis`. See the Analysis settings for spam scoring and grammar configuration.
 ![Message List with Warnings](screenshots/fluent-messages.png)
 ![Analysis Tab](screenshots/fluent-analysis.png)
 ![Grammar Analysis](screenshots/fluent-analysis-grammar.png)
+![LanguageTool French Grammar Analysis](screenshots/languagetool-french-analysis.png)
+![LanguageTool French Language Setting](screenshots/languagetool-french-settings.png)
 ![Rspamd WebAssembly Setting](screenshots/fluent-settings-analysis.png)
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fsmtp4dev%2Fsmtp4dev.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fsmtp4dev%2Fsmtp4dev?ref=badge_shield)
 

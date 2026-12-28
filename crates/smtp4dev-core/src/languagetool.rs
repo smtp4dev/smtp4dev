@@ -1,15 +1,17 @@
 //! LanguageTool grammar checking through our own compiled WASI scanner.
 //!
 //! The scanner is actual LanguageTool 4.5 Java source compiled to
-//! `wasm32-wasi` with TeaVM's C backend and wasi-sdk. The compressed data pack
-//! contains the shared core resources plus English, German and Spanish
-//! LanguageTool rules/dictionaries and is unpacked once into the configured
-//! smtp4dev data directory.
-//! Supported languages: en, de, es.
+//! `wasm32-wasi` with TeaVM's C backend and wasi-sdk. English language data is
+//! bundled with smtp4dev. Every other supported language is downloaded lazily
+//! on first use from the versioned packs described by `packs.json` and cached
+//! by content hash, so unchanged packs are reused across smtp4dev upgrades.
 use crate::model::{HarperLint, HarperScanResult};
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use parking_lot::Mutex;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -26,11 +28,36 @@ const SCRIPT_MAX_INPUT_CHARS: usize = 1_000_000;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 const EPOCH_TICK: Duration = Duration::from_millis(50);
 
-/// Languages shipped in `assets/languagetool-wasi`.
-pub const SUPPORTED_LANGUAGES: &[&str] = &["en", "de", "es"];
+/// All LanguageTool languages supported by the WASI scanner.
+pub const SUPPORTED_LANGUAGES: &[&str] = &[
+    "ast", "be", "br", "ca", "da", "de", "de-DE-x-simple-language", "el",
+    "en", "eo", "es", "fa", "fr", "gl", "is", "it", "ja", "km", "lt", "ml",
+    "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sr", "sv", "ta", "tl", "uk",
+    "zh",
+];
 
-const DATA_PACK_NAME: &str = "languagetool-data.pack.gz";
+const PACK_MANIFEST_NAME: &str = "packs.json";
+const ENGLISH_PACK_NAME: &str = "languagetool-data-en.pack.gz";
 const DATA_MARKER_NAME: &str = ".smtp4dev-data-complete";
+const PACK_MANIFEST_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Deserialize)]
+struct PackEntry {
+    #[allow(dead_code)]
+    file: String,
+    url: String,
+    sha256: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PackManifest {
+    schema: u32,
+    #[allow(dead_code)]
+    version: String,
+    languages: BTreeMap<String, PackEntry>,
+}
 
 struct LtInner {
     engine: Engine,
@@ -38,6 +65,7 @@ struct LtInner {
     linker: Linker<WasiP1Ctx>,
     assets_dir: PathBuf,
     cache_root: PathBuf,
+    manifest: PackManifest,
     unpack_lock: Mutex<()>,
 }
 
@@ -55,22 +83,55 @@ pub struct LanguageToolService {
     pub languages: Vec<&'static str>,
 }
 
+/// Normalize a user-supplied language name/code to the canonical LanguageTool code.
 pub fn normalize_language(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase().replace('_', "-");
-    let base = lower.split('-').next().unwrap_or("");
-    match base {
-        "en" | "english" => "en".into(),
-        "de" | "german" | "deutsch" => "de".into(),
-        "es" | "spanish" | "espanol" | "español" => "es".into(),
-        _ => base.to_string(),
+    let lower = raw.trim().replace('_', "-").to_ascii_lowercase();
+    if lower.is_empty() {
+        return "en".into();
     }
+    if lower == "de-de-x-simple-language" || lower == "simple-german" || lower == "simple german" {
+        return "de-DE-x-simple-language".into();
+    }
+    if let Some(code) = SUPPORTED_LANGUAGES.iter().find(|code| code.eq_ignore_ascii_case(&lower)) {
+        return (*code).to_string();
+    }
+    let base = lower.split('-').next().unwrap_or("");
+    let mapped = match lower.as_str() {
+        "english" => "en",
+        "german" | "deutsch" => "de",
+        "spanish" | "espanol" | "español" => "es",
+        "french" | "francais" | "français" => "fr",
+        "italian" | "italiano" => "it",
+        "portuguese" | "portugues" | "português" => "pt",
+        "dutch" | "nederlands" => "nl",
+        "polish" | "polski" => "pl",
+        "russian" | "russkiy" => "ru",
+        "ukrainian" | "ukrayinska" => "uk",
+        "chinese" | "mandarin" => "zh",
+        "japanese" => "ja",
+        "korean" => "ko",
+        _ => base,
+    };
+    SUPPORTED_LANGUAGES
+        .iter()
+        .find(|code| code.eq_ignore_ascii_case(mapped))
+        .map(|code| (*code).to_string())
+        .unwrap_or_else(|| mapped.to_string())
 }
 
 impl LanguageToolService {
     pub fn new(data_dir: &Path) -> Option<Self> {
         let assets_dir = Self::find_runtime()?;
         if !assets_dir.join("languagetool-wasi-scan.wasm").is_file()
-            || !assets_dir.join(DATA_PACK_NAME).is_file()
+            || !assets_dir.join(ENGLISH_PACK_NAME).is_file()
+        {
+            return None;
+        }
+        let manifest_text = std::fs::read_to_string(assets_dir.join(PACK_MANIFEST_NAME)).ok()?;
+        let manifest: PackManifest = serde_json::from_str(&manifest_text).ok()?;
+        if manifest.schema != PACK_MANIFEST_SCHEMA
+            || !manifest.languages.contains_key("en")
+            || !SUPPORTED_LANGUAGES.iter().all(|lang| manifest.languages.contains_key(*lang))
         {
             return None;
         }
@@ -95,6 +156,7 @@ impl LanguageToolService {
             linker,
             assets_dir,
             cache_root: data_dir.join("languagetool-wasi-cache"),
+            manifest,
             unpack_lock: Mutex::new(()),
         };
         let conc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 2) as usize;
@@ -153,8 +215,19 @@ impl LanguageToolService {
 }
 
 impl LtInner {
-    fn ensure_data(&self) -> Result<PathBuf> {
-        let data_dir = self.cache_root.join("data");
+    fn ensure_data(&self, lang: &str) -> Result<PathBuf> {
+        let entry = self
+            .manifest
+            .languages
+            .get(lang)
+            .with_context(|| format!("LanguageTool language '{lang}' has no data pack in {PACK_MANIFEST_NAME}"))?;
+        let sha = entry.sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("LanguageTool data pack for '{lang}' has an invalid sha256 in {PACK_MANIFEST_NAME}");
+        }
+        let lang_cache = self.cache_root.join("packs").join(lang);
+        let version_dir = lang_cache.join(&sha);
+        let data_dir = version_dir.join("data");
         let marker = data_dir.join(DATA_MARKER_NAME);
         if marker.is_file() {
             return Ok(data_dir);
@@ -163,33 +236,46 @@ impl LtInner {
         if marker.is_file() {
             return Ok(data_dir);
         }
-        std::fs::create_dir_all(&self.cache_root)
-            .with_context(|| format!("Creating LanguageTool cache directory {}", self.cache_root.display()))?;
-        let source = self.assets_dir.join(DATA_PACK_NAME);
-        let staging = self
-            .cache_root
-            .join(format!("data-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&lang_cache)
+            .with_context(|| format!("Creating LanguageTool cache directory {}", lang_cache.display()))?;
+        let staging = lang_cache.join(format!(".staging-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&staging)?;
         let result = (|| -> Result<()> {
-            unpack_data_pack(&source, &staging)?;
-            std::fs::write(staging.join(DATA_MARKER_NAME), b"ok")?;
+            let staging_data = staging.join("data");
+            std::fs::create_dir_all(&staging_data)?;
+            let pack_path = if lang == "en" {
+                let bundled = self.assets_dir.join(ENGLISH_PACK_NAME);
+                verify_file_hash_and_size(&bundled, entry)
+                    .with_context(|| format!("Verifying bundled LanguageTool data pack {}", bundled.display()))?;
+                bundled
+            } else {
+                let downloaded = staging.join("pack.gz");
+                download_pack(entry, &downloaded)
+                    .with_context(|| format!("Downloading LanguageTool language pack '{lang}' from {}", entry.url))?;
+                downloaded
+            };
+            unpack_data_pack(&pack_path, &staging_data)?;
+            if pack_path.starts_with(&staging) {
+                let _ = std::fs::remove_file(&pack_path);
+            }
+            std::fs::write(staging_data.join(DATA_MARKER_NAME), b"ok")?;
+            if version_dir.exists() {
+                std::fs::remove_dir_all(&version_dir)
+                    .with_context(|| format!("Replacing incomplete LanguageTool cache directory {}", version_dir.display()))?;
+            }
+            std::fs::rename(&staging, &version_dir)
+                .with_context(|| format!("Moving unpacked LanguageTool data to {}", version_dir.display()))?;
             Ok(())
         })();
         if let Err(err) = result {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(err);
         }
-        if data_dir.exists() {
-            std::fs::remove_dir_all(&data_dir)
-                .with_context(|| format!("Replacing LanguageTool cache directory {}", data_dir.display()))?;
-        }
-        std::fs::rename(&staging, &data_dir)
-            .with_context(|| format!("Moving unpacked LanguageTool data to {}", data_dir.display()))?;
         Ok(data_dir)
     }
 
     fn scan(&self, text: &str, lang: &str) -> Result<HarperScanResult> {
-        let data_dir = self.ensure_data()?;
+        let data_dir = self.ensure_data(lang)?;
         let temp_dir = std::env::temp_dir()
             .join("smtp4dev-languagetool-wasi")
             .join(Uuid::new_v4().simple().to_string());
@@ -235,15 +321,100 @@ impl LtInner {
         if exit_code != 0 {
             bail!("LanguageTool WASI scan failed (exit {exit_code}):\n{}", read_stderr(&stderr));
         }
-        let json = std::fs::read_to_string(&output)?.trim().to_string();
-        if json.is_empty() {
-            bail!(
+        let raw_output = std::fs::read_to_string(&output)?;
+        let json = extract_scan_json(&raw_output).ok_or_else(|| {
+            anyhow!(
                 "LanguageTool WASI scan returned an empty result.\n{}",
                 read_stderr(&stderr)
-            );
-        }
+            )
+        })?;
         parse_scan_result(&json)
     }
+}
+
+fn hash_file(path: &Path) -> Result<(String, u64)> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buffer[..n]);
+    }
+    Ok((format!("{:x}", hasher.finalize()), total))
+}
+
+fn verify_file_hash_and_size(path: &Path, entry: &PackEntry) -> Result<()> {
+    let (actual_sha, actual_size) = hash_file(path)?;
+    if let Some(expected_size) = entry.size {
+        if actual_size != expected_size {
+            bail!(
+                "expected {expected_size} bytes but found {actual_size} bytes for {}",
+                path.display()
+            );
+        }
+    }
+    if !actual_sha.eq_ignore_ascii_case(entry.sha256.trim()) {
+        bail!(
+            "sha256 mismatch for {} (expected {}, got {})",
+            path.display(),
+            entry.sha256.trim(),
+            actual_sha
+        );
+    }
+    Ok(())
+}
+
+fn download_pack(entry: &PackEntry, dest: &Path) -> Result<()> {
+    let url = entry.url.trim();
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        bail!("Language pack URL must use https: {url}");
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    let response = agent.get(url).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => anyhow!("HTTP {code} fetching {url}"),
+        ureq::Error::Transport(t) => anyhow!("fetching {url}: {t}"),
+    })?;
+    let mut reader = response.into_reader();
+    let mut file = std::fs::File::create(dest)
+        .with_context(|| format!("Creating {}", dest.display()))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if let Some(expected_size) = entry.size {
+            if total > expected_size {
+                bail!("download exceeded expected size of {expected_size} bytes");
+            }
+        }
+        hasher.update(&buffer[..n]);
+        file.write_all(&buffer[..n])?;
+    }
+    file.flush()?;
+    drop(file);
+    if let Some(expected_size) = entry.size {
+        if total != expected_size {
+            bail!("download was {total} bytes, expected {expected_size} bytes");
+        }
+    }
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if !actual_sha.eq_ignore_ascii_case(entry.sha256.trim()) {
+        bail!("sha256 mismatch (expected {}, got {})", entry.sha256.trim(), actual_sha);
+    }
+    Ok(())
 }
 
 fn read_exact_or_eof(reader: &mut impl std::io::Read, buf: &mut [u8]) -> Result<usize> {
@@ -322,6 +493,20 @@ fn read_stderr(path: &Path) -> String {
     }
 }
 
+fn extract_scan_json(output: &str) -> Option<String> {
+    // The scanner emits its JSON result on a line of its own; on failure it may
+    // follow that line with a Java stack trace on stdout.
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with('{') && line.contains("\"lints\""))
+        .map(str::to_string)
+        .or_else(|| {
+            let trimmed = output.trim();
+            (!trimmed.is_empty() && trimmed.starts_with('{')).then(|| trimmed.to_string())
+        })
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct ScanLint {
     #[serde(default)]
@@ -373,5 +558,31 @@ pub fn grammar_to_harper_dialect(language: &str) -> &'static str {
         "en-ca" | "canadian" => "canadian",
         "en-in" | "indian" => "indian",
         _ => "american",
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_language_aliases_and_variants() {
+        assert_eq!(normalize_language("English"), "en");
+        assert_eq!(normalize_language("de_DE"), "de");
+        assert_eq!(normalize_language("de-DE-x-simple-language"), "de-DE-x-simple-language");
+        assert_eq!(normalize_language("simple german"), "de-DE-x-simple-language");
+        assert_eq!(normalize_language("Français"), "fr");
+        assert_eq!(normalize_language("pt-BR"), "pt");
+        assert_eq!(normalize_language("zh-CN"), "zh");
+        assert_eq!(normalize_language(" unknown "), "unknown");
+    }
+
+    #[test]
+    fn extracts_scan_json_before_java_stack_trace() {
+        let out = "{\"status\":\"failed\",\"error\":\"boom\",\"lints\":[],\"count\":0}\njava.lang.RuntimeException: boom\n\tat foo\n";
+        let json = extract_scan_json(out).expect("json line");
+        assert!(json.starts_with("{\"status\":\"failed\""));
+        assert!(!json.contains("RuntimeException"));
     }
 }

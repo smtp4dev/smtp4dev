@@ -59,7 +59,7 @@ impl SettingsField {
 const TLS_MODES: &[&str] = &["None", "StartTls", "ImplicitTls"];
 const RELAY_TLS_MODES: &[&str] = &["Auto", "None", "SslOnConnect", "StartTls", "StartTlsWhenAvailable"];
 const GRAMMAR_ENGINES: &[&str] = &["Harper", "LanguageTool"];
-const GRAMMAR_LANGUAGES: &[&str] = &["en", "de", "es"];
+const GRAMMAR_LANGUAGES: &[&str] = &["ast", "be", "br", "ca", "da", "de", "de-DE-x-simple-language", "el", "en", "eo", "es", "fa", "fr", "gl", "is", "it", "ja", "km", "lt", "ml", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sr", "sv", "ta", "tl", "uk", "zh"];
 
 pub(crate) const FIELDS: &[SettingsField] = &[
     // General (matches the reference SettingsDialog order/labels)
@@ -246,7 +246,7 @@ fn field_description(key: &str) -> &'static str {
         "spamScoringEnabled" => "Score received and imported messages locally using the bundled Rspamd scanner.",
         "spamScoringConfigPath" => "Optional custom Rspamd configuration file or directory of overrides. Requires restart.",
         "grammarChecker" => "Choose Harper (native harper-core, English dialects) or LanguageTool (bundled multilingual WASI grammar engine).",
-        "grammarLanguage" => "Language used by the grammar checker. Harper supports English dialects (en, en-GB, en-AU, en-CA, en-IN); LanguageTool supports en, de and es.",
+        "grammarLanguage" => "Language used by the grammar checker. Harper supports English dialects (en, en-GB, en-AU, en-CA, en-IN); LanguageTool supports 33 languages and downloads non-English language data on first use.",
         "port" => "SMTP port for applications sending mail. Use 0 to choose an available port automatically.",
         "tlsMode" => "SMTP transport security: None, StartTls or ImplicitTls. Uses the configured certificate or an auto-generated self-signed certificate.",
         "tlsCertificateStoreThumbprint" => "Thumbprint of an X509 certificate with private key in the local machine store. Leave blank to use the certificate files.",
@@ -1057,9 +1057,39 @@ fn select_option_label(value: &str) -> String {
         "StartTlsWhenAvailable" => "STARTTLS when available".into(),
         "Harper" => "Harper (English, native)".into(),
         "LanguageTool" => "LanguageTool (multilingual, WASI)".into(),
-        "en" => "English (en)".into(),
+        "ast" => "Asturian (ast)".into(),
+        "be" => "Belarusian (be)".into(),
+        "br" => "Breton (br)".into(),
+        "ca" => "Catalan (ca)".into(),
+        "da" => "Danish (da)".into(),
         "de" => "German (de)".into(),
+        "de-DE-x-simple-language" => "Simple German (de-DE-x-simple-language)".into(),
+        "el" => "Greek (el)".into(),
+        "en" => "English (en)".into(),
+        "eo" => "Esperanto (eo)".into(),
         "es" => "Spanish (es)".into(),
+        "fa" => "Persian (fa)".into(),
+        "fr" => "French (fr)".into(),
+        "gl" => "Galician (gl)".into(),
+        "is" => "Icelandic (is)".into(),
+        "it" => "Italian (it)".into(),
+        "ja" => "Japanese (ja)".into(),
+        "km" => "Khmer (km)".into(),
+        "lt" => "Lithuanian (lt)".into(),
+        "ml" => "Malayalam (ml)".into(),
+        "nl" => "Dutch (nl)".into(),
+        "pl" => "Polish (pl)".into(),
+        "pt" => "Portuguese (pt)".into(),
+        "ro" => "Romanian (ro)".into(),
+        "ru" => "Russian (ru)".into(),
+        "sk" => "Slovak (sk)".into(),
+        "sl" => "Slovenian (sl)".into(),
+        "sr" => "Serbian (sr)".into(),
+        "sv" => "Swedish (sv)".into(),
+        "ta" => "Tamil (ta)".into(),
+        "tl" => "Tagalog (tl)".into(),
+        "uk" => "Ukrainian (uk)".into(),
+        "zh" => "Chinese (zh)".into(),
         _ => value.to_string(),
     }
 }
@@ -1087,6 +1117,25 @@ fn render_choice_control(
 ) -> AnyElement {
     let key = def.key;
     let selected = sstr(&app.settings, key);
+    if key == "grammarLanguage" {
+        let state = app.grammar_language_select.clone();
+        let selected_value = SharedString::from(selected);
+        let choices: Vec<ListboxOption> = options
+            .iter()
+            .map(|option| ListboxOption::new((*option).to_string(), select_option_label(option)))
+            .collect();
+        return Select::new("grammar-language-select", &state)
+            .w(px(360.))
+            .accessibility_label(field_title(key))
+            .options(choices)
+            .selected_value(selected_value)
+            .disabled(locked)
+            .on_change(cx.listener(|this, value: &SharedString, _, cx| {
+                set_select(this, "grammarLanguage", value.to_string());
+                cx.notify();
+            }))
+            .into_any_element();
+    }
     let selected_index = options.iter().position(|option| option.eq_ignore_ascii_case(&selected));
     let radios: Vec<Radio> = options.iter().enumerate().map(|(index, option)| {
         let mut radio = Radio::new(format!("radio-{key}-{index}"))
