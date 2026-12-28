@@ -195,7 +195,7 @@ namespace Rnwood.Smtp4dev.Tests.Controllers
                 Substitute.For<IMessagesRepository>(),
                 server,
                 new MimeProcessingService(),
-                serverOptions)
+                serverOptions: serverOptions)
             {
                 ControllerContext = new ControllerContext
                 {
