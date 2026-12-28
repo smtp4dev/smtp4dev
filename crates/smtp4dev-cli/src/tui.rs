@@ -3116,7 +3116,7 @@ fn tui_settings_value(server: &ServerOptions, relay: &RelayOptions) -> serde_jso
     if server.imap_tls_mode != TlsMode::None {
         s["ImapTlsMode"] = serde_json::json!(smtp_tls_number(server.imap_tls_mode));
     }
-    if !server.grammar_checker.eq_ignore_ascii_case("Harper") {
+    if !server.grammar_checker.eq_ignore_ascii_case("LanguageTool") {
         s["GrammarChecker"] = serde_json::json!(server.grammar_checker);
     }
     if !server.grammar_language.eq_ignore_ascii_case("en") {

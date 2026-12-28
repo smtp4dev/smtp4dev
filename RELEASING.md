@@ -60,14 +60,18 @@ settings files or database files.
 ## Version/tag rules
 
 - Stable tags: `X.Y.Z` (or `vX.Y.Z`; package versions strip the leading `v`).
-- Pushes to `rust-port` (and manual `workflow_dispatch` on that branch) publish
-  Rust `4.0.0-ciYYYYMMDDNNN` pre-releases derived from the workspace
-  `Cargo.toml` version. They upload assets to `-ci` GitHub pre-releases, push
-  NuGet pre-release packages, and move the isolated Docker `v4-prerelease` tag,
-  but never move `latest`/`v4`/`v4.0` or trigger WinGet.
-- `main`/`master` remain the old .NET 3.x line until cutover, so the default
-  branch and old workflows continue servicing existing stable users. Do not
-  push a Rust stable tag until the stable release cutover is intentional.
+- `V3` is the stable .NET 3.x line for now until we receive feedback on v4. It
+  remains the stable release line while v4 is being validated.
+- `main` is the v4 Rust implementation. Pushes to `main` or `rust-port` (and
+  manual `workflow_dispatch`) publish Rust `4.0.0-ciYYYYMMDDNNN` pre-releases
+  derived from the workspace `Cargo.toml` version. They upload assets to `-ci`
+  GitHub pre-releases, push NuGet pre-release packages, and move the isolated
+  Docker `v4-prerelease` tag, but never move `latest`/`v4`/`v4.0` or trigger
+  WinGet. Do not push a Rust stable tag until intentional v4 cutover after
+  feedback.
+- For now every feature and bug fix must consider both implementations: update
+  and test both `V3` (.NET) and `main` (v4 Rust), or link the companion change
+  on the other branch when a platform-specific difference applies.
 - WinGet publication from the Rust workflow is disabled for now. `winget-stable.yml` ignores automatic release events for `4.x`/`v4.x` tags; dispatch `winget-stable` manually (with the intended version) only when WinGet publication for Rust stable releases is ready.
 - `cleanup-releases.yml` removes old `-ci` pre-releases keeping 20, matching the
   upstream cleanup policy.
@@ -94,16 +98,16 @@ NuGet push and WinGet publication steps cannot succeed.
   GitHub release, while the package identifiers stay `Rnwood.Smtp4dev` and
   `Rnwood.Smtp4dev.Desktop`, which is what makes upgrades continuous.
 
-## Publishing prereleases from `rust-port`
+## Publishing prereleases from `main` / `rust-port`
 
-Push a commit to `rust-port` (or run `workflow_dispatch` on that branch). The
+Push a commit to `main` or `rust-port` (or run `workflow_dispatch`). The
 workflow builds and publishes a `4.0.0-ciYYYYMMDDNNN` GitHub pre-release, NuGet
-pre-release package and Docker `v4-prerelease` image without merging into
-`main`, moving stable Docker tags or touching WinGet.
+pre-release package and Docker `v4-prerelease` image without moving stable
+Docker tags or touching WinGet.
 
 ## Creating a stable release (tag procedure)
 
-1. Ensure `master`/`main` is green and the version in `Cargo.toml` is the
+1. Ensure `main` is green and the version in `Cargo.toml` is the
    intended `4.x` version.
 2. Choose a SemVer tag strictly greater than upstream `3.21.0`, for example
    `4.0.0` (both `4.0.0` and `v4.0.0` are accepted; the leading `v` is stripped

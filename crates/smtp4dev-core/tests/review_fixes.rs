@@ -495,3 +495,19 @@ async fn wasi_languagetool_scanner_checks_bundled_english_and_lists_all_language
     assert!(unsupported.is_err(), "unsupported language should return an error");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn grammar_checker_defaults_to_languagetool_and_accepts_off() {
+    use smtp4dev_core::config::normalize_grammar_checker;
+    assert_eq!(normalize_grammar_checker(None).unwrap(), "LanguageTool");
+    assert_eq!(normalize_grammar_checker(Some("")).unwrap(), "LanguageTool");
+    assert_eq!(normalize_grammar_checker(Some("lt")).unwrap(), "LanguageTool");
+    assert_eq!(normalize_grammar_checker(Some("Harper")).unwrap(), "Harper");
+    assert_eq!(normalize_grammar_checker(Some("off")).unwrap(), "Off");
+    assert_eq!(normalize_grammar_checker(Some("disabled")).unwrap(), "Off");
+    assert!(normalize_grammar_checker(Some("bogus")).is_err());
+    assert!(smtp4dev_core::analysis::is_grammar_off("Off"));
+    assert!(!smtp4dev_core::analysis::is_grammar_off("LanguageTool"));
+    assert!(!smtp4dev_core::analysis::is_grammar_off("Harper"));
+}

@@ -191,7 +191,7 @@ def test_api_contract_and_persistence(sqlite_free=True):
                 check(f"LanguageTool WASI grammar endpoint works for {lang}",
                       st == 200 and grammar.get("status") == "complete" and isinstance(grammar.get("lints"), list) and isinstance(grammar.get("count"), int),
                       f"status={st} body={grammar_body[:200]!r}")
-            st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language=fr")
+            st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language=xx")
             grammar = json.loads(grammar_body) if grammar_body else {}
             check("unsupported LanguageTool language reports unavailable",
                   st == 200 and grammar.get("status") == "unavailable" and "not available" in (grammar.get("error") or ""),

@@ -451,7 +451,7 @@ fn default_tls_mode() -> String {
     "None".to_string()
 }
 
-fn default_grammar_checker() -> String { "Harper".to_string() }
+fn default_grammar_checker() -> String { "LanguageTool".to_string() }
 fn default_grammar_language() -> String { "en".to_string() }
 
 /// ApiModel.Server returned by GET/POST /api/Server.

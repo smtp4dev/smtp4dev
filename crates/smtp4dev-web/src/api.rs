@@ -718,7 +718,7 @@ pub async fn message_part_raw(State(state): State<Arc<AppState>>, Path((id, part
     operation_id = "Messages_GetMessageGrammar",
     params(
         ("id" = Uuid, Path, description = "Message UUID"),
-        ("engine" = Option<String>, Query, description = "Grammar checker override: Harper or LanguageTool (default: server setting)"),
+        ("engine" = Option<String>, Query, description = "Grammar checker override: LanguageTool, Harper, or Off (default: server setting)"),
         ("language" = Option<String>, Query, description = "Language code override (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: ast, be, br, ca, da, de, de-DE-x-simple-language, el, en, eo, es, fa, fr, gl, is, it, ja, km, lt, ml, nl, pl, pt, ro, ru, sk, sl, sr, sv, ta, tl, uk, zh)"),
     ),
     responses(
@@ -735,6 +735,14 @@ pub async fn message_grammar(State(state): State<Arc<AppState>>, Path(id): Path<
     let opts = state.server_options().await;
     let engine = qget(&q, "engine", &opts.grammar_checker).to_string();
     let language = qget(&q, "language", &opts.grammar_language).to_string();
+    if analysis::is_grammar_off(&engine) {
+        return cache_no_store(json_resp(&HarperScanResult {
+            status: "disabled".into(),
+            error: Some("Grammar checking is disabled.".into()),
+            lints: Vec::new(),
+            count: 0,
+        }));
+    }
     let lt_engine = analysis::is_languagetool_engine(&engine);
     let available = if lt_engine {
         state.languagetool.as_ref().map(|s| s.is_available && s.supports_language(&language)).unwrap_or(false)

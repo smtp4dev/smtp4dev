@@ -58,7 +58,7 @@ impl SettingsField {
 
 const TLS_MODES: &[&str] = &["None", "StartTls", "ImplicitTls"];
 const RELAY_TLS_MODES: &[&str] = &["Auto", "None", "SslOnConnect", "StartTls", "StartTlsWhenAvailable"];
-const GRAMMAR_ENGINES: &[&str] = &["Harper", "LanguageTool"];
+const GRAMMAR_ENGINES: &[&str] = &["LanguageTool", "Harper", "Off"];
 const GRAMMAR_LANGUAGES: &[&str] = &["ast", "be", "br", "ca", "da", "de", "de-DE-x-simple-language", "el", "en", "eo", "es", "fa", "fr", "gl", "is", "it", "ja", "km", "lt", "ml", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sr", "sv", "ta", "tl", "uk", "zh"];
 
 pub(crate) const FIELDS: &[SettingsField] = &[
@@ -245,7 +245,7 @@ fn field_description(key: &str) -> &'static str {
         "disableHtmlCompatibilityCheck" => "Skip email-client HTML compatibility checks in the message Analysis tab.",
         "spamScoringEnabled" => "Score received and imported messages locally using the bundled Rspamd scanner.",
         "spamScoringConfigPath" => "Optional custom Rspamd configuration file or directory of overrides. Requires restart.",
-        "grammarChecker" => "Choose Harper (native harper-core, English dialects) or LanguageTool (bundled multilingual WASI grammar engine).",
+        "grammarChecker" => "Choose LanguageTool (default, bundled multilingual WASI grammar engine), Harper (native harper-core, English dialects), or Off to disable grammar checking.",
         "grammarLanguage" => "Language used by the grammar checker. Harper supports English dialects (en, en-GB, en-AU, en-CA, en-IN); LanguageTool supports 33 languages and downloads non-English language data on first use.",
         "port" => "SMTP port for applications sending mail. Use 0 to choose an available port automatically.",
         "tlsMode" => "SMTP transport security: None, StartTls or ImplicitTls. Uses the configured certificate or an auto-generated self-signed certificate.",
@@ -1057,6 +1057,7 @@ fn select_option_label(value: &str) -> String {
         "StartTlsWhenAvailable" => "STARTTLS when available".into(),
         "Harper" => "Harper (English, native)".into(),
         "LanguageTool" => "LanguageTool (multilingual, WASI)".into(),
+        "Off" => "Off".into(),
         "ast" => "Asturian (ast)".into(),
         "be" => "Belarusian (be)".into(),
         "br" => "Breton (br)".into(),

@@ -2410,10 +2410,10 @@ fn render_analysis(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) -> AnyEle
     let terminal = matches!(status.as_str(), "complete" | "partial" | "failed" | "notAnalyzed")
         || completed + skipped + failed == categories.len();
     let summary_text = analysis_summary_text(&status, completed, skipped, failed, categories.len(), terminal);
-    let mut summary_row = h_flex().px_4().py_2().gap_2().flex_wrap().items_center()
+    let summary_row = h_flex().px_4().py_2().gap_2().flex_wrap().items_center()
         .border_b_1().border_color(colors.neutral_stroke_2)
         .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(colors.neutral_foreground_2).child(summary_text));
-    for (label, key, count) in categories {
+    let category_badge = |label: &str, key: &str, count: i64| -> AnyElement {
         let cat_status = category_status(key);
         let text = if cat_status == "complete" {
             if count > 0 {
@@ -2433,18 +2433,30 @@ fn render_analysis(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) -> AnyEle
         } else {
             BadgeColor::Subtle
         };
-        summary_row = summary_row.child(Badge::new(format!("analysis-cat-status-{key}")).label(text).with_color(color).small());
-    }
+        Badge::new(format!("analysis-cat-status-{key}")).label(text).with_color(color).small().into_any_element()
+    };
     let content: AnyElement = match current.as_ref() {
-        "grammar" => render_grammar(checks.get("grammar").cloned().unwrap_or(Value::Null), status.as_str(), colors),
-        "compat" => render_compat(checks.get("htmlCompatibility").cloned().unwrap_or(Value::Null), status.as_str(), colors),
-        "validation" => render_validation(checks.get("htmlValidation").cloned().unwrap_or(Value::Null), status.as_str(), colors),
-        _ => render_spam(checks.get("spam").cloned().unwrap_or(Value::Null), status.as_str(), colors),
+        "grammar" => v_flex().gap_3()
+            .child(category_badge("Grammar", "grammar", grammar_count))
+            .child(render_grammar(checks.get("grammar").cloned().unwrap_or(Value::Null), status.as_str(), colors))
+            .into_any_element(),
+        "compat" => v_flex().gap_3()
+            .child(category_badge("HTML Compatibility", "htmlCompatibility", compat_count))
+            .child(render_compat(checks.get("htmlCompatibility").cloned().unwrap_or(Value::Null), status.as_str(), colors))
+            .into_any_element(),
+        "validation" => v_flex().gap_3()
+            .child(category_badge("HTML Validation", "htmlValidation", valid_count))
+            .child(render_validation(checks.get("htmlValidation").cloned().unwrap_or(Value::Null), status.as_str(), colors))
+            .into_any_element(),
+        _ => v_flex().gap_3()
+            .child(category_badge("Spam", "spam", spam_count))
+            .child(render_spam(checks.get("spam").cloned().unwrap_or(Value::Null), status.as_str(), colors))
+            .into_any_element(),
     };
 
     v_flex().gap_0()
-        .child(div().px_4().py_2().border_b_1().border_color(colors.neutral_stroke_2).child(tabs))
         .child(summary_row)
+        .child(div().px_4().py_2().border_b_1().border_color(colors.neutral_stroke_2).child(tabs))
         .child(div().p_4().child(content))
         .into_any_element()
 }

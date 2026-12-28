@@ -107,7 +107,7 @@ pub struct ServerOptions {
     pub disable_html_compatibility_check: bool,
     pub spam_scoring_enabled: bool,
     pub spam_scoring_config_path: String,
-    /// Grammar checker backend: "Harper" (default, English dialects) or "LanguageTool" (WASI, multilingual).
+    /// Grammar checker backend: "LanguageTool" (default, WASI multilingual), "Harper" (English dialects), or "Off".
     pub grammar_checker: String,
     /// Language code for grammar checking (Harper: en/en-GB/en-AU/en-CA/en-IN; LanguageTool: 33 language codes, English bundled and others downloaded on first use).
     pub grammar_language: String,
@@ -166,7 +166,7 @@ impl Default for ServerOptions {
             disable_html_compatibility_check: false,
             spam_scoring_enabled: true,
             spam_scoring_config_path: String::new(),
-            grammar_checker: "Harper".into(),
+            grammar_checker: "LanguageTool".into(),
             grammar_language: "en".into(),
             max_message_size: None,
             validate_bare_line_feed: false,
@@ -569,7 +569,7 @@ pub fn help_text(is_desktop: bool) -> String {
         ("--oauth2issuer=", "OAuth2/XOAUTH2 expected issuer value for token validation (optional, defaults to authority's issuer)"),
         ("--spamscoringenabled", "Enables bundled spam scoring for received and imported messages"),
         ("--spamscoringconfigpath=", "Optional path to a custom Rspamd config file or directory of config overrides"),
-        ("--grammarchecker=", "Grammar checker backend: Harper (default, English) or LanguageTool (WASI, 33 languages)"),
+        ("--grammarchecker=", "Grammar checker backend: LanguageTool (default, WASI, 33 languages), Harper (English), or Off"),
         ("--grammarlanguage=", "Grammar check language (Harper: en, en-GB, en-AU, en-CA, en-IN; LanguageTool: ast, be, br, ca, da, de, de-DE-x-simple-language, el, en, eo, es, fa, fr, gl, is, it, ja, km, lt, ml, nl, pl, pt, ro, ru, sk, sl, sr, sv, ta, tl, uk, zh)"),
     ];
     if !is_desktop {
@@ -885,13 +885,25 @@ pub fn reload_settings_from_raw(old: &Settings) -> Result<Settings> {
 
 pub fn normalize_grammar_checker(raw: Option<&str>) -> Result<String> {
     let value = raw.unwrap_or("").trim();
-    if value.is_empty() || value.eq_ignore_ascii_case("harper") {
-        return Ok("Harper".into());
-    }
-    if value.eq_ignore_ascii_case("languagetool") || value.eq_ignore_ascii_case("language-tool") || value.eq_ignore_ascii_case("lt") {
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("languagetool")
+        || value.eq_ignore_ascii_case("language-tool")
+        || value.eq_ignore_ascii_case("lt")
+    {
         return Ok("LanguageTool".into());
     }
-    bail!("Invalid GrammarChecker '{value}'. Expected 'Harper' or 'LanguageTool'.");
+    if value.eq_ignore_ascii_case("harper") {
+        return Ok("Harper".into());
+    }
+    if value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("none")
+        || value.eq_ignore_ascii_case("disabled")
+        || value.eq_ignore_ascii_case("no")
+        || value.eq_ignore_ascii_case("false")
+    {
+        return Ok("Off".into());
+    }
+    bail!("Invalid GrammarChecker '{value}'. Expected 'LanguageTool', 'Harper', or 'Off'.");
 }
 
 pub fn normalize_grammar_language(raw: Option<&str>) -> String {
