@@ -16,9 +16,16 @@ I have read the CLA Document and I hereby sign the CLA
 
 This is a one-time requirement for new contributors.
 
+## Branches and maintenance policy (important)
+
+- **`V3`** is the stable .NET implementation and remains the stable line for now until we receive feedback on v4.
+- **`master`** is the v4 Rust implementation.
+- **For now, every feature and bug fix must consider both implementations:** the .NET version on `V3` and the Rust version on `master`. Make the corresponding change on both branches (or link companion PRs/commits) unless the change is strictly specific to one implementation. PR descriptions should state which branch(es) were updated and how the other implementation was handled.
+- Create feature branches from the branch you are targeting (`master` for v4 Rust, `V3` for v3 .NET). When changing shared behaviour, keep both branches in sync and run their respective build/test suites.
+
 ## How to Contribute
 
-1. **Fork the repository** and create your feature branch from `master`
+1. **Fork the repository** and create your feature branch from `master` (v4 Rust) or `V3` (stable v3 .NET) as appropriate
 2. **Make your changes** following the existing code style
 3. **Test your changes** - ensure all existing tests pass and add new tests if needed
 4. **Open a pull request** with a clear description of your changes and a conventional commit title
@@ -67,7 +74,7 @@ type(optional-scope): description
 
 ## Development Setup
 
-Please refer to the [Development Guide](docs/dev/development-guide.md) for architecture, build, run and test instructions, and to [docs/dev/README.md](docs/dev/README.md) for maintainer/release documentation. AI coding agents should follow [AGENTS.md](AGENTS.md).
+See the [Rust port README](README.md) for architecture, build, run and parity/upgrade test instructions.
 
 ## Questions?
 

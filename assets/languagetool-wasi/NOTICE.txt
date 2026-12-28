@@ -1,0 +1,15 @@
+LanguageTool WASI grammar engine for smtp4dev
+
+The bundled `languagetool-wasi-scan.wasm` is smtp4dev's own WebAssembly build of
+actual LanguageTool 4.5 Java source, compiled to wasm32-wasi with TeaVM 0.17.1's
+C backend and wasi-sdk/LLVM. The patched LanguageTool source, TeaVM compatibility patches and build inputs
+live at https://github.com/smtp4dev/languagetool-wasi.
+
+LanguageTool is Copyright Daniel Naber and contributors and is licensed under
+LGPL-2.1-or-later. Rule XML, dictionaries and other language data in
+`languagetool-data-en.pack.gz` and the lazily downloaded language packs described
+by `packs.json` are from LanguageTool 4.5 and retain their licenses
+(LGPL-2.1-or-later and the included dictionary/third-party licenses).
+
+Supported languages: 33 LanguageTool languages. English data is bundled; all
+other language packs are downloaded on first use and cached by content hash.

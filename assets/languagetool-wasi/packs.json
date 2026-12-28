@@ -1,0 +1,205 @@
+{
+  "schema": 1,
+  "version": "1",
+  "release": "data-v1",
+  "languages": {
+    "ast": {
+      "file": "languagetool-data-ast.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-ast.pack.gz",
+      "sha256": "ee1c245607accc6ef9fec4d6199173c47b15ffd66b1999222a8ec7ec40dbdb37",
+      "size": 628519
+    },
+    "be": {
+      "file": "languagetool-data-be.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-be.pack.gz",
+      "sha256": "a71a68d3efd5553793ce82bc42c93583d43696f2b4a424af4872aef46e314e63",
+      "size": 784256
+    },
+    "br": {
+      "file": "languagetool-data-br.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-br.pack.gz",
+      "sha256": "a75c24218aea6c79f061f6446dc30b623fc379bcee539c1516e7d4a2bcb9f737",
+      "size": 1888690
+    },
+    "ca": {
+      "file": "languagetool-data-ca.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-ca.pack.gz",
+      "sha256": "4a9785ecbcabe9caec81d44bace809f470a17b5c3f6543192191dff56e8e05dc",
+      "size": 3926962
+    },
+    "da": {
+      "file": "languagetool-data-da.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-da.pack.gz",
+      "sha256": "915d157f3e86bd713b33e54852246b4d7f618e1b8596f0a895aa1c5e6b8da080",
+      "size": 666727
+    },
+    "de": {
+      "file": "languagetool-data-de.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-de.pack.gz",
+      "sha256": "00ebbdc8e1a3d4cdca4a34fb28aac7841ed2c2af9cbea52113589af2d7fc631f",
+      "size": 14057890
+    },
+    "de-DE-x-simple-language": {
+      "file": "languagetool-data-de-DE-x-simple-language.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-de-DE-x-simple-language.pack.gz",
+      "sha256": "2c08724b80aa4b02e1bda45dedbc97d91448c326b3fc85f2f57d3f3f2eaa2fa2",
+      "size": 14068953
+    },
+    "el": {
+      "file": "languagetool-data-el.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-el.pack.gz",
+      "sha256": "66d686d3e702c33600fa393fd655f73c6f7d652b6081779e5db71a7eb3079c96",
+      "size": 712738
+    },
+    "en": {
+      "file": "languagetool-data-en.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-en.pack.gz",
+      "sha256": "35586d2b4a623fd703af25606a6149f60a21a97c2cba5c077846faa44a2b13ad",
+      "size": 4987090
+    },
+    "eo": {
+      "file": "languagetool-data-eo.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-eo.pack.gz",
+      "sha256": "2e35cec2b5f7946120d314d8811b34190b10468afdd197ea6de2417be92eacd0",
+      "size": 331916
+    },
+    "es": {
+      "file": "languagetool-data-es.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-es.pack.gz",
+      "sha256": "11005507fd4f0219590f3b7beb23944a08bc110901c586cfdb463298affd57ed",
+      "size": 1760453
+    },
+    "fa": {
+      "file": "languagetool-data-fa.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-fa.pack.gz",
+      "sha256": "77acf1756fcac6da1692c641af0b1f0bf3a4540aa518165f550e8c7c4e62ff5d",
+      "size": 240057
+    },
+    "fr": {
+      "file": "languagetool-data-fr.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-fr.pack.gz",
+      "sha256": "e0e9f352fd8de8a925ad07dd939dfc01b6d321355f52dccf083b49f454338443",
+      "size": 2187094
+    },
+    "gl": {
+      "file": "languagetool-data-gl.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-gl.pack.gz",
+      "sha256": "5368013804a4597c6c289600d870021985b0c6d7de518a65ae342345f9bbc876",
+      "size": 4143323
+    },
+    "is": {
+      "file": "languagetool-data-is.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-is.pack.gz",
+      "sha256": "5de77a6e1b3f7077ed3232d3e8aaac069551b9b943fda3ef7e8bfff906649aca",
+      "size": 221566
+    },
+    "it": {
+      "file": "languagetool-data-it.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-it.pack.gz",
+      "sha256": "f110256d7f277f53de791ed12c567df8989702e0d92d0722e4158e841bd163c5",
+      "size": 866991
+    },
+    "ja": {
+      "file": "languagetool-data-ja.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-ja.pack.gz",
+      "sha256": "29209caa7c5981b0330911498799295d28176df6fde376db7ba483367c23cbc4",
+      "size": 249066
+    },
+    "km": {
+      "file": "languagetool-data-km.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-km.pack.gz",
+      "sha256": "4cb9716b1e1b4a8abbacee480cf8088f9844ccd7dbc7fa01823ac36b374f5502",
+      "size": 371784
+    },
+    "lt": {
+      "file": "languagetool-data-lt.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-lt.pack.gz",
+      "sha256": "07466a8660d45bdd9e4a7c022e4acee4f48f40265adea1bdaa8f03063a0c8d96",
+      "size": 212526
+    },
+    "ml": {
+      "file": "languagetool-data-ml.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-ml.pack.gz",
+      "sha256": "d2f96e84b029dfe2a114295de29b90c8bfaa0ec0b34226137f4e7092eb753a1c",
+      "size": 899303
+    },
+    "nl": {
+      "file": "languagetool-data-nl.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-nl.pack.gz",
+      "sha256": "59cc6e6f88c4ca651b7219b737b930fcaaf3d8eb489a9e404fdfeacf53501840",
+      "size": 35313083
+    },
+    "pl": {
+      "file": "languagetool-data-pl.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-pl.pack.gz",
+      "sha256": "29a457766454613bb0e289ee28e1100a03fbdd6882a7c2d6930b555f2c6bfb3b",
+      "size": 5406340
+    },
+    "pt": {
+      "file": "languagetool-data-pt.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-pt.pack.gz",
+      "sha256": "0616dfe9aa248356dcb45cd211e01a37d6bf334d074aff852feb31e6c7bf0cbc",
+      "size": 2196666
+    },
+    "ro": {
+      "file": "languagetool-data-ro.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-ro.pack.gz",
+      "sha256": "afd0250e2fdab1307223d0ee4d959b550e348efd94078718266c2fc194a6fba7",
+      "size": 1631291
+    },
+    "ru": {
+      "file": "languagetool-data-ru.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-ru.pack.gz",
+      "sha256": "2dcbb6f027aebce73c0f6dc853d043a8b2b48600394825e6c2c76c15263437c2",
+      "size": 3621119
+    },
+    "sk": {
+      "file": "languagetool-data-sk.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-sk.pack.gz",
+      "sha256": "c9c3d50f34b37c99a24854c65eb16108680863cf1dd313ee06dbc4b4131b6106",
+      "size": 2792531
+    },
+    "sl": {
+      "file": "languagetool-data-sl.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-sl.pack.gz",
+      "sha256": "b470e04e89a5b109f9e60910026581221c6ce68bd5136cabd6dab9a9a2449b42",
+      "size": 468530
+    },
+    "sr": {
+      "file": "languagetool-data-sr.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-sr.pack.gz",
+      "sha256": "8a0cb404965467b55916af700e92775740b353b5561295581fd3d4f73ab8703a",
+      "size": 14573517
+    },
+    "sv": {
+      "file": "languagetool-data-sv.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-sv.pack.gz",
+      "sha256": "d1a14c655e9bc544cd72607031da2c084ed920e3cb7cc94d3d8e15ddce6c75ce",
+      "size": 545808
+    },
+    "ta": {
+      "file": "languagetool-data-ta.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-ta.pack.gz",
+      "sha256": "aa7248e66d97b8050bcde0784e0da40f27156e00009a4472d8c849ebcb3c24cc",
+      "size": 256528
+    },
+    "tl": {
+      "file": "languagetool-data-tl.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-tl.pack.gz",
+      "sha256": "a43b4577a955489ff39689e761644572609f91ffed8cdc380fa09120c626c877",
+      "size": 340339
+    },
+    "uk": {
+      "file": "languagetool-data-uk.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-uk.pack.gz",
+      "sha256": "8ba89abd691c3cd278494e06b4549455dde3da0864008ec423410ad87963ee98",
+      "size": 6993476
+    },
+    "zh": {
+      "file": "languagetool-data-zh.pack.gz",
+      "url": "https://github.com/smtp4dev/languagetool-wasi/releases/download/data-v1/languagetool-data-zh.pack.gz",
+      "sha256": "0425394b88da9d156e16663c8b12c4ad5d04c29686e557e3622a99165e1aa757",
+      "size": 3791127
+    }
+  }
+}
