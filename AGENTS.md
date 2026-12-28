@@ -4,6 +4,15 @@
 
 smtp4dev is a fake SMTP email server for development and testing, built as a .NET 10.0 web application with a Vue.js 3 frontend. It provides SMTP, IMAP, and web interfaces for testing email functionality during development.
 
+
+## Branch and dual-implementation policy (mandatory)
+
+- This `V3` branch is the stable .NET implementation and remains the stable line for now until we receive feedback on v4.
+- `main` is the v4 Rust implementation.
+- **For now, every feature and bug fix must consider both implementations.** Implement or mirror the change on both `V3` (.NET) and `main` (v4 Rust) unless the change is genuinely specific to one implementation. PRs must state which branches were updated and link the companion PR/commit when applicable.
+- Do not merge a behaviour change without checking the impact on the other branch and running the relevant tests for both.
+- `V3` should remain serviceable for existing stable users while `main` (v4 Rust) is validated; release cutover to v4 happens only after feedback.
+
 ## Working Effectively
 
 ### Prerequisites and Dependencies

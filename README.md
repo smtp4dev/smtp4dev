@@ -5,6 +5,8 @@
 
 A dummy SMTP server for Windows, Linux, macOS (and other platforms where .NET 10 is available). Lets you test your application without spamming your real customers.
 
+> **Branch policy:** `V3` is the stable .NET line for now until we receive feedback on v4. The v4 Rust rewrite lives on `main`. For now every feature and bug fix must consider both implementations (`V3` .NET and `main` v4 Rust); see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 smtp4dev support many advanced features:
 - OpenAPI/Swagger API
 - IMAP and POP3 access to retrieve and delete messages

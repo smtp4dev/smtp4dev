@@ -16,9 +16,16 @@ I have read the CLA Document and I hereby sign the CLA
 
 This is a one-time requirement for new contributors.
 
+## Branches and maintenance policy (important)
+
+- **`V3`** (this branch) is the stable .NET implementation and remains the stable line for now until we receive feedback on v4.
+- **`main`** is the v4 Rust implementation.
+- **For now, every feature and bug fix must consider both implementations:** the .NET version on `V3` and the Rust version on `main`. Make the corresponding change on both branches (or link companion PRs/commits) unless the change is strictly specific to one implementation. PR descriptions should state which branch(es) were updated and how the other implementation was handled.
+- Create feature branches from the branch you are targeting (`V3` for stable v3 .NET, `main` for v4 Rust). When changing shared behaviour, keep both branches in sync and run their respective build/test suites.
+
 ## How to Contribute
 
-1. **Fork the repository** and create your feature branch from `master`
+1. **Fork the repository** and create your feature branch from `V3` (stable v3 .NET) or `main` (v4 Rust) as appropriate
 2. **Make your changes** following the existing code style
 3. **Test your changes** - ensure all existing tests pass and add new tests if needed
 4. **Open a pull request** with a clear description of your changes and a conventional commit title
