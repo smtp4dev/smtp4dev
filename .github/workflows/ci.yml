@@ -33,6 +33,7 @@ jobs:
       is_release_build: ${{ steps.version.outputs.is_release_build }}
       is_ci_build: ${{ steps.version.outputs.is_ci_build }}
       is_pr_build: ${{ steps.version.outputs.is_pr_build }}
+      is_latest: ${{ steps.version.outputs.is_latest }}
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
     env:
@@ -54,13 +55,13 @@ jobs:
               "$Name=$Value" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
 
-          # Derive the pre-release version prefix automatically from the latest full release tag.
+          # Derive the pre-release version prefix from the latest full 3.x release tag (4.x is released from main).
           $latestRelease = $null
           $latestReleaseText = $null
           foreach ($tagName in (git tag --list)) {
               if ($tagName -match '^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$') {
                   $candidate = [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
-                  if ($null -eq $latestRelease -or $candidate -gt $latestRelease) {
+                  if ($candidate.Major -eq 3 -and ($null -eq $latestRelease -or $candidate -gt $latestRelease)) {
                       $latestRelease = $candidate
                       $latestReleaseText = $tagName
                   }
@@ -88,7 +89,7 @@ jobs:
           $isRelease = $false
           $isPr = $false
 
-          if ($ref -eq 'refs/heads/master') {
+          if ($ref -eq 'refs/heads/master' -or $ref -ceq 'refs/heads/V3') {
               $isCi = $true
               $tag = $buildVersion
               $version = $buildVersion
@@ -113,6 +114,15 @@ jobs:
               $tag = "${buildVersion}_${branch}"
               $version = "${buildVersion}+${branch}"
           }
+
+          # A release only takes over "latest" if no newer full release already exists.
+          $isLatest = $false
+          if ($isRelease -and $tag -match '^v?(\d+\.\d+\.\d+)') {
+              $thisVersion = [version]$Matches[1]
+              $newer = @(git tag --list | Where-Object { $_ -match '^v?(\d+\.\d+\.\d+)$' -and [version]$Matches[1] -gt $thisVersion })
+              $isLatest = $newer.Count -eq 0
+          }
+          Set-GitHubOutput 'is_latest' $isLatest.ToString().ToLowerInvariant()
 
           $isCiValue = $isCi.ToString().ToLowerInvariant()
           $isReleaseValue = $isRelease.ToString().ToLowerInvariant()
@@ -1372,6 +1382,7 @@ jobs:
       VERSION: ${{ needs.init.outputs.version }}
       IS_RELEASE_BUILD: ${{ needs.init.outputs.is_release_build }}
       IS_CI_BUILD: ${{ needs.init.outputs.is_ci_build }}
+      IS_LATEST: ${{ needs.init.outputs.is_latest }}
     steps:
       - name: Download pipeline artifacts
         uses: actions/download-artifact@v4
@@ -1427,7 +1438,7 @@ jobs:
               Write-Warning "Could not load previous releases for changelog generation: $_"
           }
           $previousRelease = $releases |
-              Where-Object { -not $_.draft -and $_.tag_name -ne $tag -and ($isPreRelease -or -not $_.prerelease) } |
+              Where-Object { -not $_.draft -and $_.tag_name -ne $tag -and $_.tag_name -match '^v?3\.' -and ($isPreRelease -or -not $_.prerelease) } |
               Sort-Object { [DateTimeOffset]::Parse($_.created_at) } -Descending |
               Select-Object -First 1
 
@@ -1469,6 +1480,7 @@ jobs:
               if ($isPreRelease) {
                   $createArgs += '--prerelease'
               }
+              $createArgs += "--latest=$($env:IS_LATEST)"
               $createArgs += $assets
               & gh @createArgs
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1544,6 +1556,7 @@ jobs:
           IS_CI_BUILD: ${{ needs.init.outputs.is_ci_build }}
           VERSION: ${{ needs.init.outputs.version }}
           TAG: ${{ needs.init.outputs.tag }}
+          IS_LATEST: ${{ needs.init.outputs.is_latest }}
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = $env:DOCKER_REPO
@@ -1551,9 +1564,10 @@ jobs:
 
           if ([bool]::Parse($env:IS_RELEASE_BUILD)) {
               $version = [version] "$env:VERSION"
-              $dockertags = "latest v$($version.Major) v$($version.Major).$($version.Minor)"
+              $dockertags = "v$($version.Major) v$($version.Major).$($version.Minor)"
+              if ([bool]::Parse($env:IS_LATEST)) { $dockertags = "latest $dockertags" }
           } elseif ([bool]::Parse($env:IS_CI_BUILD)) {
-              $dockertags = "prerelease"
+              $dockertags = "v3-prerelease"
           } else {
               $dockertags = ""
           }
@@ -1602,6 +1616,7 @@ jobs:
           IS_RELEASE_BUILD: ${{ needs.init.outputs.is_release_build }}
           VERSION: ${{ needs.init.outputs.version }}
           TAG: ${{ needs.init.outputs.tag }}
+          IS_LATEST: ${{ needs.init.outputs.is_latest }}
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = $env:DOCKER_REPO
@@ -1609,9 +1624,10 @@ jobs:
 
           if ([bool]::Parse($env:IS_RELEASE_BUILD)) {
               $version = [version] "$env:VERSION"
-              $dockertags = "latest v$($version.Major) v$($version.Major).$($version.Minor)"
+              $dockertags = "v$($version.Major) v$($version.Major).$($version.Minor)"
+              if ([bool]::Parse($env:IS_LATEST)) { $dockertags = "latest $dockertags" }
           } else {
-              $dockertags = "prerelease"
+              $dockertags = "v3-prerelease"
           }
           Write-Host "Docker tags: $dockertags"
 
