@@ -56,13 +56,13 @@ def clean_env(appdata):
     return env
 
 
-def request(base, path, method="GET", data=None, headers=None, follow=True):
+def request(base, path, method="GET", data=None, headers=None, follow=True, timeout=15):
     req = urllib.request.Request(base + path, method=method, data=data, headers=headers or {})
     try:
         if follow:
-            with urllib.request.urlopen(req, timeout=15) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
-        with opener_no_redirect.open(req, timeout=15) as response:
+        with opener_no_redirect.open(req, timeout=timeout) as response:
             return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
     except urllib.error.HTTPError as error:
         return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
@@ -371,8 +371,10 @@ def test_api_contract_and_persistence(sqlite_free=True):
                 st, _, payload = request(base, "/" + attachment["url"])
                 check("lowercase attachment URL resolves with exact bytes", st == 200 and payload == b"\x00\x01\x02\x03\x04", f"status={st} bytes={payload!r}")
 
+            # The first check after startup also prepares the scanner (compile,
+            # plus a language pack download), which takes a while in debug builds.
             for lang in ("en", "de", "es"):
-                st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language={lang}")
+                st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language={lang}", timeout=120)
                 grammar = json.loads(grammar_body) if grammar_body else {}
                 check(f"LanguageTool WASI grammar endpoint works for {lang}",
                       st == 200 and grammar.get("status") == "complete" and isinstance(grammar.get("lints"), list) and isinstance(grammar.get("count"), int),
