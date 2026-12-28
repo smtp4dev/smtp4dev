@@ -68,16 +68,17 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
         .merge(hub_router);
 
     let base_trim = base_path.trim_end_matches('/');
+    let csrf_state = state.clone();
     let app = if !base_path.is_empty() && base_trim != "" {
         let routed: Router<Arc<AppState>> = Router::new().without_v07_checks()
             .nest(base_trim, inner)
             .fallback(base_redirect)
-            .layer(middleware::from_fn(csrf_middleware))
+            .layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
             .layer(middleware::from_fn(security_headers_middleware));
         routed.with_state(state)
     } else {
         inner
-            .layer(middleware::from_fn(csrf_middleware))
+            .layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
             .layer(middleware::from_fn(security_headers_middleware))
             .with_state(state)
     };
@@ -264,45 +265,113 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
-fn authority_of_url(value: &str) -> Option<&str> {
-    let (_, rest) = value.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    Some(authority)
+fn parse_origin_url(value: &str) -> Option<url::Url> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(url)
+}
+
+fn parse_public_origin(value: &str) -> Option<url::Url> {
+    let url = parse_origin_url(value)?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn same_origin_url(candidate: &url::Url, expected: &url::Url) -> bool {
+    candidate.scheme().eq_ignore_ascii_case(expected.scheme())
+        && candidate
+            .host_str()
+            .zip(expected.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && candidate.port_or_known_default() == expected.port_or_known_default()
+}
+
+fn expected_origin(scheme: &str, host: &str, public_origin: Option<&str>) -> Option<url::Url> {
+    if let Some(public) = public_origin.map(str::trim).filter(|value| !value.is_empty()) {
+        return parse_public_origin(public);
+    }
+    if host.trim().is_empty() {
+        return None;
+    }
+    let url = url::Url::parse(&format!("{scheme}://{host}")).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(url)
+}
+
+fn browser_request_same_origin(origin_header: &str, referer_header: &str, expected: &url::Url) -> bool {
+    let candidate = if !origin_header.is_empty() { origin_header } else { referer_header };
+    if candidate.is_empty() {
+        return true;
+    }
+    let Some(candidate_url) = parse_origin_url(candidate) else {
+        return false;
+    };
+    if !same_origin_url(&candidate_url, expected) {
+        return false;
+    }
+    if !origin_header.is_empty() && !referer_header.is_empty() {
+        let Some(referer_url) = parse_origin_url(referer_header) else {
+            return false;
+        };
+        return same_origin_url(&referer_url, expected);
+    }
+    true
 }
 
 /// Rejects browser-initiated cross-site state changes. Requests without
 /// Origin/Sec-Fetch-Site (CLI, SDK, same-host tools) remain allowed.
-async fn csrf_middleware(req: Request, next: Next) -> Response {
+async fn csrf_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     use axum::http::Method;
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
     }
-    let headers = req.headers();
     let forbidden = || {
         let mut resp = Response::new(Body::from("Cross-site request forbidden"));
         *resp.status_mut() = StatusCode::FORBIDDEN;
         resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
         resp
     };
-    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or("");
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) {
-        if !origin.eq_ignore_ascii_case("null") && !host.is_empty() {
-            if !authority_of_url(origin).is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
-                return forbidden();
-            }
-        } else if origin.eq_ignore_ascii_case("null") {
-            return forbidden();
-        }
-    } else if headers
-        .get(header::HeaderName::from_static("sec-fetch-site"))
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
-    {
+    let public_origin = {
+        state.settings.read().await.server.public_origin.clone()
+    };
+    let (host, scheme, origin_header, referer_header, sec_fetch_site) = {
+        let headers = req.headers();
+        let host = headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
+        let scheme = req.uri().scheme_str().unwrap_or("http").to_string();
+        let origin = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
+        let referer = headers.get(header::REFERER).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
+        let sec_fetch_site = headers
+            .get(header::HeaderName::from_static("sec-fetch-site"))
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        (host, scheme, origin, referer, sec_fetch_site)
+    };
+    if sec_fetch_site.eq_ignore_ascii_case("cross-site") {
         return forbidden();
-    } else if let Some(referer) = headers.get(header::REFERER).and_then(|value| value.to_str().ok()) {
-        if !host.is_empty() && !authority_of_url(referer).is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
-            return forbidden();
+    }
+    if origin_header.is_empty() && referer_header.is_empty() {
+        return next.run(req).await;
+    }
+    let Some(expected) = expected_origin(&scheme, &host, public_origin.as_deref()) else {
+        if public_origin.as_deref().is_some_and(|value| !value.trim().is_empty()) {
+            tracing::error!("ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
         }
+        return forbidden();
+    };
+    if !browser_request_same_origin(&origin_header, &referer_header, &expected) {
+        return forbidden();
     }
     next.run(req).await
 }
@@ -599,5 +668,50 @@ mod path_normalization_tests {
             "/smtp4dev/api/Messages/part/content"
         );
         assert_eq!(normalize_request_path("/smtp4dev/api/", "/smtp4dev"), "/smtp4dev/api");
+    }
+}
+
+#[cfg(test)]
+mod csrf_tests {
+    use super::{browser_request_same_origin, expected_origin, parse_public_origin};
+
+    #[test]
+    fn direct_request_origin_must_match_scheme_host_and_port() {
+        let expected = expected_origin("http", "127.0.0.1:5000", None).unwrap();
+        assert!(browser_request_same_origin("http://127.0.0.1:5000", "", &expected));
+        assert!(browser_request_same_origin("", "http://127.0.0.1:5000/page", &expected));
+        assert!(!browser_request_same_origin("http://127.0.0.1:5001", "", &expected));
+        assert!(!browser_request_same_origin("https://127.0.0.1:5000", "", &expected));
+        assert!(!browser_request_same_origin("http://evil.example", "", &expected));
+        assert!(!browser_request_same_origin("null", "", &expected));
+    }
+
+    #[test]
+    fn origin_and_referer_must_both_match_when_present() {
+        let expected = expected_origin("http", "127.0.0.1:5000", None).unwrap();
+        assert!(browser_request_same_origin(
+            "http://127.0.0.1:5000",
+            "http://127.0.0.1:5000/messages",
+            &expected
+        ));
+        assert!(!browser_request_same_origin(
+            "http://127.0.0.1:5000",
+            "http://evil.example/messages",
+            &expected
+        ));
+    }
+
+    #[test]
+    fn configured_public_origin_allows_reverse_proxy_requests() {
+        assert!(parse_public_origin("https://smtp4dev.example").is_some());
+        assert!(parse_public_origin("https://smtp4dev.example/").is_some());
+        assert!(parse_public_origin("https://smtp4dev.example/path").is_none());
+        assert!(parse_public_origin("https://smtp4dev.example?query").is_none());
+        assert!(parse_public_origin("https://user:pass@smtp4dev.example").is_none());
+
+        let expected = expected_origin("http", "127.0.0.1:5000", Some("https://smtp4dev.example")).unwrap();
+        assert!(browser_request_same_origin("https://smtp4dev.example", "", &expected));
+        assert!(!browser_request_same_origin("https://evil.example", "", &expected));
+        assert!(expected_origin("http", "127.0.0.1:5000", Some("https://smtp4dev.example/path")).is_none());
     }
 }

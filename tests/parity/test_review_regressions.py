@@ -468,6 +468,12 @@ def test_auth_basepath_and_ipv6():
             same_origin = dict(lowercase_scheme, Origin=f"http://127.0.0.1:{web_port}")
             check("same-origin unsafe request is allowed",
                   request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=same_origin)[0] == 200)
+            same_origin_referer = dict(same_origin, Referer=f"http://127.0.0.1:{web_port}/messages")
+            check("matching Origin and Referer unsafe request is allowed",
+                  request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=same_origin_referer)[0] == 200)
+            conflicting_referer = dict(same_origin, Referer="http://evil.example/messages")
+            check("conflicting Origin and Referer unsafe request is rejected",
+                  request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=conflicting_referer)[0] == 403)
 
             st, _, _ = request(base, "/smtp4dev/hubs/notifications/negotiate", method="POST")
             check("hub negotiate requires authentication", st == 401, f"status={st}")

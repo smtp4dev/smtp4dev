@@ -28,7 +28,7 @@ pub fn locked_key_from_cli_path(path: &str) -> Option<String> {
 }
 
 const SERVER_ENV_PROPS: &[&str] = &[
-    "Urls", "Port", "AllowRemoteConnections", "BindAddress", "Database", "NumberOfMessagesToKeep",
+    "Urls", "PublicOrigin", "Port", "AllowRemoteConnections", "BindAddress", "Database", "NumberOfMessagesToKeep",
     "NumberOfSessionsToKeep", "BasePath", "TlsMode", "ImapTlsMode", "Pop3TlsMode", "SslProtocols", "TlsCipherSuites",
     "TlsCertificateStoreThumbprint", "TlsCertificate", "TlsCertificatePrivateKey", "TlsCertificatePassword",
     "HostName", "ImapPort", "Pop3Port", "Pop3SecureConnectionRequired", "RecreateDb", "LockSettings", "DisableMessageSanitisation",
