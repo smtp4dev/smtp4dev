@@ -238,6 +238,12 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
             Assert.Equal(new[] { "mail of boss" }, await Subjects(boss));
             Assert.True((await GetJson(boss, "/api/Messages?mailboxName=Shop2")).GetProperty("results")[0].GetProperty("isUnread").GetBoolean());
 
+            // Importing is for admins only, whichever mailbox and folder are named.
+            foreach (string query in new[] { "?mailboxName=Shop2&folderName=Sent", "?mailboxName=Default&folderName=INBOX", "?folderName=Sent" })
+            {
+                Assert.Equal(HttpStatusCode.Forbidden, await Call(shop1, "PUT", "/api/Messages", query));
+            }
+
             // Own message
             foreach (string part in new[] { "", "/source", "/raw", "/html", "/download" })
             {

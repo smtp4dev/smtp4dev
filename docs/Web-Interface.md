@@ -29,7 +29,7 @@ smtp4dev's web interface runs at the URL printed on startup (default <http://loc
 - **Sort** by clicking column headers (Received, From, To, Subject).
 - **Page size** and page navigation controls; the page size preference is stored per browser.
 - **Compose** opens the compose dialog. It is enabled only when an outbound relay SMTP server is configured.
-- **Import EML** imports one or more `.eml` files into the selected mailbox via `PUT /api/Messages`; progress and completion are shown as notifications.
+- **Import EML** imports one or more `.eml` files into the folder you are viewing via `PUT /api/Messages`; progress and completion are shown as notifications.
 - **Delete**, **Mark all as read**, **Refresh** and **Clear** (delete all messages in the selected mailbox, with confirmation).
 
 Rows show unread status (bold), relay status, attachment counts and a unified **Warnings** column. The column shows the rolled-up warning count across MIME, Spam, Grammar, HTML Compatibility and HTML Validation; hover the count for grouped details. New messages appear immediately with a loading indicator while background analysis runs, then update live when results are ready. Click a message to open it; mailbox, folder, message and session URLs are bookmarkable routes.
