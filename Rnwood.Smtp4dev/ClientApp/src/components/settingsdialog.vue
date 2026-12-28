@@ -407,8 +407,8 @@
                                     <el-input v-model="user.username" :disabled="server.lockedSettings.users">
                                     </el-input>
                                 </el-form-item>
-                                <el-form-item label="Password" :prop="'server.users[' + index + '].password'" :rules="{required: true, message: 'Required'}">
-                                    <el-input v-model="user.password" show-password :disabled="server.lockedSettings.users">
+                                <el-form-item label="Password" :prop="'server.users[' + index + '].password'" :rules="{required: !server.lockedSettings.users, message: 'Required'}">
+                                    <el-input v-model="user.password" show-password :disabled="server.lockedSettings.users" :placeholder="server.lockedSettings.users ? '********' : ''">
 
                                     </el-input>
                                 </el-form-item>

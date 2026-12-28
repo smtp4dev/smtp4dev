@@ -185,6 +185,7 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
             JsonElement bossServer = await GetJson(boss, "/api/Server");
             Assert.True(bossServer.GetProperty("currentUserIsAdmin").GetBoolean());
             Assert.Equal(3, bossServer.GetProperty("users").GetArrayLength());
+            Assert.DoesNotContain("secret-", bossServer.GetRawText());
 
             // Every action of the API, as listed by the server itself
             JsonElement paths = (await GetJson(shop1, "/api/v1/swagger.json")).GetProperty("paths");
