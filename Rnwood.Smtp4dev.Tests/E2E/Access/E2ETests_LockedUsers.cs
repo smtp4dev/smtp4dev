@@ -32,7 +32,8 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
         [InlineData(LockedBy.AllSettingsLocked)]
         public void LockedUsers_PasswordsAreNotReturned(LockedBy lockedBy)
         {
-            var options = new E2ETestOptions();
+            using var dataDir = new TempDirectory();
+            var options = new E2ETestOptions { BaseAppDataPath = dataDir.Path };
             options.EnvironmentVariables["ServerOptions__WebAuthenticationRequired"] = "true";
 
             if (lockedBy == LockedBy.CommandLine)
@@ -53,7 +54,6 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
             RunE2ETest(context => Check(context, lockedBy).GetAwaiter().GetResult(), options);
         }
 
-        // Nothing here may get a save accepted: it would be written to the real user settings file.
         // Saving is covered by ServerControllerTests and E2ETests_WebUI_LockedUsers.
         private static async Task Check(E2ETestContext context, LockedBy lockedBy)
         {

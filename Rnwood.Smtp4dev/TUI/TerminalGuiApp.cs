@@ -140,6 +140,12 @@ namespace Rnwood.Smtp4dev.TUI
 
         private void ShowSettings()
         {
+            if (host.Services.GetRequiredService<CommandLineOptions>().NoUserSettings)
+            {
+                MessageBox.ErrorQuery("Settings", "Settings cannot be saved because smtp4dev was started with --nousersettings.", "OK");
+                return;
+            }
+
             var settingsDialog = new SettingsDialog(host, dataDir);
             Application.Run(settingsDialog);
         }

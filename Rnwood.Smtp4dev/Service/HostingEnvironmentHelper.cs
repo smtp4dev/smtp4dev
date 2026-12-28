@@ -22,10 +22,10 @@ namespace Rnwood.Smtp4dev.Service
     public class HostingEnvironmentHelper : IHostingEnvironmentHelper
     {
         private readonly IHostEnvironment hostEnvironment;
-        private readonly IOptionsMonitor<CommandLineOptions> commandLineOptions;
+        private readonly CommandLineOptions commandLineOptions;
         private readonly IOptionsMonitor<ServerOptions> serverOptions;
 
-        public HostingEnvironmentHelper(IHostEnvironment hostEnvironment, IOptionsMonitor<ServerOptions> serverOptions, IOptionsMonitor<CommandLineOptions> commandLineOptions)
+        public HostingEnvironmentHelper(IHostEnvironment hostEnvironment, IOptionsMonitor<ServerOptions> serverOptions, CommandLineOptions commandLineOptions)
         {
             this.hostEnvironment = hostEnvironment;
             this.commandLineOptions = commandLineOptions;
@@ -125,19 +125,21 @@ namespace Rnwood.Smtp4dev.Service
         /// Get path to appsettings.json to which settings changed at runtime should be saved.
         /// For IIS this is inside the runtime directory.
         /// </summary>
-        /// <returns>appsettings.json filePath</returns>
+        /// <returns>appsettings.json filePath, or null when user settings are disabled</returns>
         public string GetEditableSettingsFilePath()
         {
             string dataDir;
 
-            if (!string.IsNullOrEmpty(commandLineOptions.CurrentValue.BaseAppDataPath))
+            if (commandLineOptions.NoUserSettings)
             {
-                // Explicit path always takes precedence
-                dataDir = commandLineOptions.CurrentValue.BaseAppDataPath;
-            }
-            else if (commandLineOptions.CurrentValue.NoUserSettings)
-            {
+                // The user settings file is not loaded either, even with --baseappdatapath
                 return null;
+            }
+
+            if (!string.IsNullOrEmpty(commandLineOptions.BaseAppDataPath))
+            {
+                // Explicit path takes precedence over the default locations
+                dataDir = commandLineOptions.BaseAppDataPath;
             }
             else if (IsRunningInProcessIIS())
             {

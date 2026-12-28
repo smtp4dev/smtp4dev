@@ -18,11 +18,13 @@ namespace Rnwood.Smtp4dev.TUI
         private readonly string settingsPath;
         private readonly IOptionsMonitor<ServerOptions> serverOptionsMonitor;
         private readonly IOptionsMonitor<RelayOptions> relayOptionsMonitor;
+        private readonly bool noUserSettings;
 
         public SettingsManager(IHost host, string dataDir)
         {
             this.serverOptionsMonitor = host.Services.GetRequiredService<IOptionsMonitor<ServerOptions>>();
             this.relayOptionsMonitor = host.Services.GetRequiredService<IOptionsMonitor<RelayOptions>>();
+            this.noUserSettings = host.Services.GetRequiredService<CommandLineOptions>().NoUserSettings;
             
             this.settingsPath = Path.Combine(dataDir, "appsettings.json");
         }
@@ -32,6 +34,11 @@ namespace Rnwood.Smtp4dev.TUI
 
         public async Task SaveSettings(ServerOptions serverOptions, RelayOptions relayOptions)
         {
+            if (noUserSettings)
+            {
+                throw new InvalidOperationException("Settings cannot be saved because smtp4dev was started with --nousersettings.");
+            }
+
             var settings = new
             {
                 ServerOptions = serverOptions,

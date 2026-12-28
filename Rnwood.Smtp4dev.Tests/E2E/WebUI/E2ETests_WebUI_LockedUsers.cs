@@ -17,13 +17,14 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
         [Fact]
         public void SettingsWithLockedUsers_CanBeSaved()
         {
-            var options = new UITestOptions();
+            using var dataDir = new TempDirectory();
+            var options = new UITestOptions { BaseAppDataPath = dataDir.Path };
             options.EnvironmentVariables["ServerOptions__Users__0__Username"] = "boss";
             options.EnvironmentVariables["ServerOptions__Users__0__Password"] = "secret-boss";
 
             RunUITestAsync(nameof(SettingsWithLockedUsers_CanBeSaved), async (page, baseUrl, _) =>
             {
-                // Answer the save here, so it is not written to the real user settings file.
+                // Answer the save here to inspect what the page posts.
                 // ServerControllerTests covers that the server accepts users without passwords.
                 string posted = null;
                 await page.RouteAsync("**/api/Server", async route =>
