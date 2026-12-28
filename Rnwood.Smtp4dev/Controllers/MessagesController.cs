@@ -56,6 +56,19 @@ namespace Rnwood.Smtp4dev.Controllers
 
         private bool IsSameOriginRequest()
         {
+            bool isSameOrigin = HasExpectedOrigin();
+            if (!isSameOrigin)
+            {
+                log.Warning("Rejected cross-origin request. Origin: {origin}, Referer: {referer}, Host: {host}, Scheme: {scheme}. " +
+                    "If smtp4dev is accessed through a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
+                    Request.Headers["Origin"].ToString(), Request.Headers["Referer"].ToString(), Request.Host.Value, Request.Scheme);
+            }
+
+            return isSameOrigin;
+        }
+
+        private bool HasExpectedOrigin()
+        {
             string originHeader = Request.Headers["Origin"].ToString();
             string refererHeader = Request.Headers["Referer"].ToString();
             string origin = originHeader;

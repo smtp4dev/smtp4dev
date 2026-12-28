@@ -219,6 +219,59 @@ namespace Rnwood.Smtp4dev.Tests.Controllers
             Assert.Single(server.ReceivedCalls());
         }
 
+        [Theory]
+        // TLS terminated at a reverse proxy: rejected until PublicOrigin is configured
+        [InlineData(null, "https://smtp4dev.example", false)]
+        [InlineData("https://smtp4dev.example", "https://smtp4dev.example", true)]
+        // PublicOrigin replaces the request's own origin
+        [InlineData("https://smtp4dev.example", "http://smtp4dev.example", false)]
+        [InlineData("https://smtp4dev.example/path", "https://smtp4dev.example", false)]
+        // Opaque origins and port mismatches
+        [InlineData(null, "null", false)]
+        [InlineData(null, "http://smtp4dev.example:8080", false)]
+        [InlineData(null, "http://smtp4dev.example:80", true)]
+        public async Task Send_OriginIsComparedWithExpectedOrigin(string publicOrigin, string origin, bool allowed)
+        {
+            var server = Substitute.For<ISmtp4devServer>();
+            var serverOptions = Substitute.For<IOptionsMonitor<AppServerOptions>>();
+            serverOptions.CurrentValue.Returns(new AppServerOptions { PublicOrigin = publicOrigin });
+            var controller = new MessagesController(
+                Substitute.For<IMessagesRepository>(),
+                server,
+                new MimeProcessingService(),
+                serverOptions: serverOptions)
+            {
+                ControllerContext = new ControllerContext
+                {
+                    HttpContext = new DefaultHttpContext()
+                }
+            };
+            controller.Request.Scheme = "http";
+            controller.Request.Host = new HostString("smtp4dev.example");
+            controller.Request.Headers["Origin"] = origin;
+
+            var result = await controller.Send(
+                "recipient@example.test",
+                null,
+                null,
+                "sender@example.test",
+                false,
+                "subject",
+                "message");
+
+            if (allowed)
+            {
+                Assert.IsType<OkResult>(result);
+                Assert.Single(server.ReceivedCalls());
+            }
+            else
+            {
+                var statusResult = Assert.IsType<StatusCodeResult>(result);
+                Assert.Equal(StatusCodes.Status403Forbidden, statusResult.StatusCode);
+                Assert.Empty(server.ReceivedCalls());
+            }
+        }
+
         [Fact]
         public async Task Reply_CrossOriginRequest_IsRejected()
         {
