@@ -281,12 +281,21 @@ jobs:
             'test_gpui_webgl2_fallback_e2e.py',
             'test_gpui_basepath_e2e.py'
           )
+          # Run every suite so that one run reports all failures, then fail if any did.
+          $failed = @()
           foreach ($suite in $suites) {
             Write-Host "::group::Parity suite $suite"
             python "tests/parity/$suite"
             $code = $LASTEXITCODE
             Write-Host "::endgroup::"
-            if ($code -ne 0) { exit $code }
+            if ($code -ne 0) {
+              Write-Host "::error::Parity suite $suite failed with exit code $code"
+              $failed += $suite
+            }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "Failed suites: $($failed -join ', ')"
+            exit 1
           }
 
   build_server:
