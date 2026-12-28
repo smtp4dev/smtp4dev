@@ -2,6 +2,7 @@
 using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace Rnwood.Smtp4dev.Server.Settings
 {
@@ -9,6 +10,7 @@ namespace Rnwood.Smtp4dev.Server.Settings
     public record UserOptions
     {
         public string Username { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string Password { get; set; }
 
         public string DefaultMailbox { get; set; } = "Default";

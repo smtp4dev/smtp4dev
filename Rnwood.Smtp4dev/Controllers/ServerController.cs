@@ -123,7 +123,9 @@ namespace Rnwood.Smtp4dev.Controllers
                 WebAuthenticationRequired = serverOptionsCurrentValue.WebAuthenticationRequired,
                 RestrictUsersToOwnMailbox = serverOptionsCurrentValue.RestrictUsersToOwnMailbox,
                 DeliverMessagesToUsersDefaultMailbox = serverOptionsCurrentValue.GetDeliverMessagesToUsersDefaultMailbox(),
-                Users = serverOptionsCurrentValue.Users,
+                Users = lockedSettings.ContainsKey(ConvertPropertyNameToJsonCasing(nameof(ApiModel.Server.Users)))
+                    ? WithoutPasswords(serverOptionsCurrentValue.Users)
+                    : serverOptionsCurrentValue.Users,
                 Mailboxes = serverOptionsCurrentValue.Mailboxes,
                 DesktopMinimiseToTrayIcon = desktopOptions.CurrentValue.MinimiseToTrayIcon,
                 IsDesktopApp = cmdLineOptions.IsDesktopApp,
@@ -172,6 +174,27 @@ namespace Rnwood.Smtp4dev.Controllers
                 CurrentUserDefaultMailboxName = mailboxName,
                 CurrentUserIsAdmin = false
             };
+        }
+
+        private static UserOptions[] WithoutPasswords(UserOptions[] users)
+        {
+            return users?.Select(u => u with { Password = null }).ToArray();
+        }
+
+        /// <summary>
+        /// Locked users are sent to the client without passwords, so a missing password means "unchanged".
+        /// </summary>
+        private static bool IsSameAsLockedUsers(UserOptions[] lockedUsers, UserOptions[] update)
+        {
+            if (lockedUsers == null || update == null)
+            {
+                return lockedUsers == update;
+            }
+
+            return lockedUsers.Length == update.Length && lockedUsers.Zip(update).All(pair =>
+                pair.Second != null &&
+                pair.First with { Password = null } == pair.Second with { Password = null } &&
+                (string.IsNullOrEmpty(pair.Second.Password) || pair.Second.Password == pair.First.Password));
         }
 
         internal static void UpdateRelayPasswordSetting(
@@ -303,7 +326,11 @@ namespace Rnwood.Smtp4dev.Controllers
                     var oldValue = currentSettings.TryGetPropertyValue<object>(lockedSetting.Key);
                     var newValue = serverUpdate.TryGetPropertyValue<object>(lockedSetting.Key);
 
-                    if (!oldValue.IsDeepEqual(newValue))
+                    bool unchanged = lockedSetting.Key == nameof(ApiModel.Server.Users)
+                        ? IsSameAsLockedUsers(serverOptions.CurrentValue.Users, serverUpdate.Users)
+                        : oldValue.IsDeepEqual(newValue);
+
+                    if (!unchanged)
                     {
                         return Unauthorized($"The property '{ConvertPropertyNameToJsonCasing(lockedSetting.Key)}' is locked because '{lockedSetting.Value}'");
 
@@ -346,7 +373,11 @@ namespace Rnwood.Smtp4dev.Controllers
             newSettings.CommandValidationExpression = serverUpdate.CommandValidationExpression != defaultSettingsFile.ServerOptions.CommandValidationExpression ? serverUpdate.CommandValidationExpression : null;
             newSettings.MessageValidationExpression = serverUpdate.MessageValidationExpression != defaultSettingsFile.ServerOptions.MessageValidationExpression ? serverUpdate.MessageValidationExpression : null;
             newSettings.DisableIPv6 = serverUpdate.DisableIPv6 != defaultSettingsFile.ServerOptions.DisableIPv6 ? serverUpdate.DisableIPv6 : null;
-            newSettings.Users = serverUpdate.Users != defaultSettingsFile.ServerOptions.Users ? serverUpdate.Users : null;
+            // Locked users come back from the client without passwords, so leave the saved ones alone
+            if (!lockedSettings.ContainsKey(nameof(ApiModel.Server.Users)))
+            {
+                newSettings.Users = serverUpdate.Users != defaultSettingsFile.ServerOptions.Users ? serverUpdate.Users : null;
+            }
             newSettings.Mailboxes = serverUpdate.Mailboxes != defaultSettingsFile.ServerOptions.Mailboxes ? serverUpdate.Mailboxes : null;
             newSettings.WebAuthenticationRequired = serverUpdate.WebAuthenticationRequired != defaultSettingsFile.ServerOptions.WebAuthenticationRequired ? serverUpdate.WebAuthenticationRequired : null;
             newSettings.RestrictUsersToOwnMailbox = serverUpdate.RestrictUsersToOwnMailbox != defaultSettingsFile.ServerOptions.RestrictUsersToOwnMailbox ? serverUpdate.RestrictUsersToOwnMailbox : null;

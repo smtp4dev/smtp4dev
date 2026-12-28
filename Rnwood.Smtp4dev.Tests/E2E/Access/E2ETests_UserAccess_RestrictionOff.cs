@@ -124,7 +124,9 @@ namespace Rnwood.Smtp4dev.Tests.E2E.Access
             JsonElement server = await GetJson(shop1, "/api/Server");
             Assert.False(server.GetProperty("restrictUsersToOwnMailbox").GetBoolean());
             Assert.True(server.GetProperty("currentUserIsAdmin").GetBoolean());
-            Assert.Contains("secret-boss", server.GetRawText());
+            // The users come from environment variables, so are locked and have no passwords even for admins
+            Assert.Equal(2, server.GetProperty("users").GetArrayLength());
+            Assert.DoesNotContain("secret-", server.GetRawText());
 
             string sessionId = (await WaitForFirst(shop1, "/api/Sessions")).GetProperty("id").GetString();
             foreach (string url in new[] { $"/api/Sessions/{sessionId}/log", "/api/ServerLog", "/api/ServerLog/entries" })
