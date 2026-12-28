@@ -87,8 +87,8 @@ Use `--pop3tlsmode=ImplicitTls` (or configuration) for implicit TLS. Example cli
 | Server/host | `localhost` or smtp4dev machine hostname/IP |
 | Port | `110` plain/STARTTLS, or implicit TLS port (commonly `995`) |
 | Encryption | `None`, `STARTTLS`/`STLS` when `Pop3TlsMode=StartTls`, or `SSL/TLS` when `Pop3TlsMode=ImplicitTls` |
-| Username | Any non-empty value; when `AuthenticationRequired=true`, a configured username selects that user's `DefaultMailbox` |
-| Password | Any non-empty value (POP3 `PASS` currently does not validate passwords) |
+| Username | When `AuthenticationRequired=true`, a configured username selects that user's `DefaultMailbox`; otherwise any non-empty value uses the `Default` mailbox |
+| Password | When `AuthenticationRequired=true`, must match the configured user's password; otherwise any non-empty value is accepted |
 
 ### Supported POP3 operations and behaviour
 
@@ -96,7 +96,7 @@ Supported commands: `USER`, `PASS`, `STAT`, `LIST`, `RETR`, `DELE`, `RSET`, `NOO
 
 - `DELE` deletes the message immediately from the repository; `RSET` is accepted but does not restore already-deleted messages.
 - `UIDL` returns a stable unique identifier for each message.
-- With `AuthenticationRequired=false`, POP3 accesses the `Default` mailbox. With `AuthenticationRequired=true`, the username is matched to a configured user's `DefaultMailbox`; the password is not currently verified by the POP3 server.
+- With `AuthenticationRequired=false`, POP3 accesses the `Default` mailbox. With `AuthenticationRequired=true`, the username/password must match an entry in `Users` and the user's `DefaultMailbox` is selected.
 
 ## Related pages
 

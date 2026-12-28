@@ -22,6 +22,8 @@ namespace Rnwood.Smtp4dev.Server
 
         public WasmHarperScanner(string wasmPath, int maxConcurrency = -1)
         {
+            WasmtimeNativeLibrary.EnsureInitialized();
+
             if (!File.Exists(wasmPath))
                 throw new FileNotFoundException("Harper WASI module not found", wasmPath);
 

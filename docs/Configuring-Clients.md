@@ -30,7 +30,7 @@ Configure your application or email client to send mail through smtp4dev, or to 
 | POP3 hostname | `localhost` or the smtp4dev machine's hostname/IP. |
 | POP3 port | Default `110`, or `Pop3Port`. Use an empty value (`--pop3port=""`) to disable POP3. |
 | Encryption | Set `Pop3TlsMode` to `StartTls` (STLS on port 110) or `ImplicitTls` (typically port 995). `None` disables TLS. `Pop3SecureConnectionRequired` is exposed but currently not enforced by the server; use `ImplicitTls` or network controls if encryption is required. |
-| Authentication | Send any non-empty username/password. When `AuthenticationRequired=true`, the username selects a configured user's `DefaultMailbox`; the POP3 implementation currently does not verify the password. Restrict network access accordingly. |
+| Authentication | When `AuthenticationRequired=true`, use a configured username/password; the user's `DefaultMailbox` is shown. When false, any non-empty username/password is accepted and the `Default` mailbox is used. |
 
 ## Docker networking
 
