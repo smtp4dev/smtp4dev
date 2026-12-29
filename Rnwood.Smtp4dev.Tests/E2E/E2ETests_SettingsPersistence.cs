@@ -45,7 +45,8 @@ namespace Rnwood.Smtp4dev.Tests.E2E
             }, new E2ETestOptions { BaseAppDataPath = argument });
         }
 
-        [Fact]
+        // The server is given a folder on this machine, which a container does not have
+        [SkipInDockerFact]
         public void NoUserSettings_SettingsCannotBeSaved()
         {
             using var dataDir = new TempDirectory();
