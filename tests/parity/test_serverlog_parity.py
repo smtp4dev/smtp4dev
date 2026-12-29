@@ -114,6 +114,11 @@ def normalize_text(text, endpoint, label):
         flags=re.M,
     )
     text = re.sub(r"ServerOptions?.*", lambda m: m.group(0), text)
+    # Rust applies the message list index migration that 3.21.0 does not have yet
+    # (smtp4dev/smtp4dev#2179).
+    if label == "rust":
+        text = text.replace("20261210072101_AddMessageListIndexes, ", "")
+        text = text.replace("MigrationCount: 27,", "MigrationCount: 26,")
     text = UUID_RE.sub("<UUID>", text)
     text = DURATION_RE.sub("Duration: <ms>", text)
     text = re.sub(PREFIX_RE.pattern, "<PREFIX> ", text, flags=re.M)
