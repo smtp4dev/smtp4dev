@@ -229,6 +229,9 @@ pub struct SessionDb {
     pub has_bare_line_feed: bool,
 }
 
+/// Folders a newly created mailbox gets.
+const NEW_MAILBOX_FOLDERS: &[&str] = &["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"];
+
 #[derive(Debug, Clone)]
 pub struct MessageQuery {
     pub mailbox_name: String,
@@ -546,7 +549,7 @@ impl Database {
         // Existing/upgraded mailboxes keep their exact folder set (the 3.x
         // database has INBOX and Sent only), so upgrades preserve folders.
         let default_folders: &[&str] = if is_new {
-            &["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"]
+            NEW_MAILBOX_FOLDERS
         } else {
             &["INBOX", "Sent"]
         };
@@ -658,6 +661,24 @@ impl Database {
             params![guid_to_db(id), folder_name, guid_to_db(mb.id)],
         )?;
         Ok(MailboxFolderRecord { id, name: Some(folder_name.to_string()), mailbox_id: mb.id })
+    }
+
+    /// The folder an EML import goes into, or `None` if the mailbox has no such
+    /// folder, in which case nothing is created. INBOX and Sent belong to every
+    /// mailbox, and an unknown mailbox is created with the usual folders.
+    pub fn import_folder(&self, mailbox_name: &str, folder_name: &str) -> Result<Option<MailboxFolderRecord>> {
+        let exists = match self.mailbox(mailbox_name)? {
+            Some(mb) => ["INBOX", "Sent"].contains(&folder_name) || mb.folders.iter().any(|f| f.name.as_deref() == Some(folder_name)),
+            None => NEW_MAILBOX_FOLDERS.contains(&folder_name),
+        };
+        if !exists {
+            return Ok(None);
+        }
+        let folders = self.ensure_mailbox_and_folders(mailbox_name)?.folders;
+        let exact = folders.iter().find(|f| f.name.as_deref() == Some(folder_name));
+        Ok(exact
+            .or_else(|| folders.iter().find(|f| f.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(folder_name))))
+            .cloned())
     }
 
     pub fn next_imap_uid_preview(&self) -> Result<i64> {

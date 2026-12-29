@@ -932,7 +932,8 @@ impl DesktopApp {
                 cx.notify();
             }
             Msg::ImportFiles(files) => {
-                let mailbox = self.selected_mailbox.clone();
+                // Into the mailbox and folder being viewed when the files were chosen.
+                let url = import_url(&self.selected_mailbox, &self.selected_folder);
                 let api = self.api.clone();
                 let tx = self.tx.clone();
                 let tx2 = tx.clone();
@@ -941,7 +942,7 @@ impl DesktopApp {
                     let mut errors = Vec::new();
                     for (name, bytes) in files {
                         match api.put_bytes(
-                            &format!("/api/Messages?mailboxName={}", encode(&mailbox)),
+                            &url,
                             "message/rfc822",
                             &bytes,
                         ).await {
@@ -3721,6 +3722,23 @@ fn build_compose_multipart(body_html: &str, attachments: &[ComposeAttachment]) -
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     Some((format!("multipart/form-data; boundary={boundary}"), body))
+}
+
+/// The messages list always shows one folder, so an import goes into that one.
+fn import_url(mailbox: &str, folder: &str) -> String {
+    let folder = if folder.is_empty() { "INBOX" } else { folder };
+    format!("/api/Messages?mailboxName={}&folderName={}", encode(mailbox), encode(folder))
+}
+
+#[cfg(test)]
+mod import_url_tests {
+    use super::import_url;
+
+    #[test]
+    fn imports_into_the_viewed_folder() {
+        assert_eq!(import_url("Shop", "Projects/2026 & more"), "/api/Messages?mailboxName=Shop&folderName=Projects%2F2026+%26+more");
+        assert_eq!(import_url("Default", ""), "/api/Messages?mailboxName=Default&folderName=INBOX");
+    }
 }
 
 #[cfg(test)]

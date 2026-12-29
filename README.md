@@ -106,6 +106,7 @@ smtp4dev supports many advanced features:
 ### REST API and scripting
 
 - All `/api/*` endpoints remain compatible; invalid `/api/Messages` `sortColumn` values now return `400 Bad Request` with the accepted column list instead of the old `500`. `/api/Server` additionally exposes the new IMAP TLS mode (`imapTlsMode`), `maxMessageSize`, and the shared TLS certificate/protocol/cipher settings (`tlsCertificateStoreThumbprint`, `tlsCertificate`, `tlsCertificatePrivateKey`, `tlsCertificatePassword`, `sslProtocols`, `tlsCipherSuites`) so they are editable from the shared Settings UI and persist to `appsettings.json`.
+- `PUT /api/Messages` (EML import) takes an optional `folderName` query parameter (default `INBOX`), and the web and desktop UIs import into the folder being viewed. A folder the mailbox does not have returns `404` and nothing is created or stored; `INBOX` and `Sent` belong to every mailbox. An unknown mailbox is still created.
 - Session/flag/port/Docker behavior is exposed through the existing REST DTOs; new IMAP TLS setting is exposed as `imapTlsMode` in `/api/Server` and persists in `appsettings.json` as `ImapTlsMode`.
 
 ## Configuration additions
