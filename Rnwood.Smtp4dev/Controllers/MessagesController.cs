@@ -540,7 +540,7 @@ namespace Rnwood.Smtp4dev.Controllers
                 ? mimeProcessingService.ExtractBodyText(apiMessage.MimeMessage)
                 : Encoding.UTF8.GetString(dbMessage.Data ?? Array.Empty<byte>());
 
-            return Ok(await harperService.CheckAsync(text));
+            return Ok(await harperService.CheckAsync(text, cancellationToken: HttpContext?.RequestAborted ?? default));
         }
 
         /// <summary>

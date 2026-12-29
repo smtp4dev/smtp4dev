@@ -36,43 +36,60 @@ namespace Rnwood.Smtp4dev.Server
         public const string WasmFileName = "harper-wasi-scan.wasm";
 
         private readonly ILogger<HarperService> logger;
-        private readonly WasmHarperScanner scanner;
-        private bool disposed;
+        // Null if there is no runtime to load
+        private readonly BackgroundLoaded<IHarperScanner> scanner;
 
         public HarperService(ILogger<HarperService> logger)
+            : this(logger, FindScanner(logger))
+        {
+        }
+
+        internal HarperService(ILogger<HarperService> logger, Func<IHarperScanner> createScanner)
         {
             this.logger = logger;
 
+            if (createScanner != null)
+            {
+                scanner = new BackgroundLoaded<IHarperScanner>(createScanner,
+                    ex => logger.LogWarning(ex, "Failed to initialise bundled Harper WASI runtime; grammar checking will be skipped"));
+            }
+        }
+
+        private static Func<IHarperScanner> FindScanner(ILogger<HarperService> logger)
+        {
             try
             {
                 string wasmPath = FindBundledRuntime();
                 if (wasmPath != null)
                 {
-                    scanner = new WasmHarperScanner(wasmPath);
-                    IsAvailable = true;
+                    return () => new WasmHarperScanner(wasmPath);
                 }
-                else
-                {
-                    logger.LogInformation("Bundled Harper WASI runtime not found; grammar checking will be skipped");
-                }
+
+                logger.LogInformation("Bundled Harper WASI runtime not found; grammar checking will be skipped");
             }
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Failed to initialise bundled Harper WASI runtime; grammar checking will be skipped");
             }
+
+            return null;
         }
 
-        public bool IsAvailable { get; private set; }
+        /// <summary>
+        /// Whether messages can be checked. This is also true while the checker is still loading.
+        /// </summary>
+        public bool IsAvailable => scanner != null && !scanner.Failed;
+
+        /// <summary>
+        /// Starts loading the checker, if there is one and that has not happened yet.
+        /// </summary>
+        public Task LoadAsync() => scanner?.LoadAsync() ?? Task.CompletedTask;
 
         public async Task<HarperScanResult> CheckAsync(string text, string dialect = "american", CancellationToken cancellationToken = default)
         {
-            if (scanner == null)
+            if (!IsAvailable)
             {
-                return new HarperScanResult
-                {
-                    Status = "unavailable",
-                    Error = "The bundled Harper WASI grammar runtime is not available."
-                };
+                return Unavailable();
             }
 
             if (string.IsNullOrWhiteSpace(text))
@@ -80,9 +97,15 @@ namespace Rnwood.Smtp4dev.Server
                 return new HarperScanResult { Status = "complete" };
             }
 
+            IHarperScanner loaded = await scanner.LoadAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (loaded == null)
+            {
+                return Unavailable();
+            }
+
             try
             {
-                string json = await scanner.ScanAsync(text, dialect, cancellationToken).ConfigureAwait(false);
+                string json = await loaded.ScanAsync(text, dialect, cancellationToken).ConfigureAwait(false);
                 return ParseResponse(json);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -99,6 +122,12 @@ namespace Rnwood.Smtp4dev.Server
                 };
             }
         }
+
+        private static HarperScanResult Unavailable() => new HarperScanResult
+        {
+            Status = "unavailable",
+            Error = "The bundled Harper WASI grammar runtime is not available."
+        };
 
         internal static HarperScanResult ParseResponse(string json)
         {
@@ -187,9 +216,6 @@ namespace Rnwood.Smtp4dev.Server
 
         public void Dispose()
         {
-            if (disposed)
-                return;
-            disposed = true;
             scanner?.Dispose();
         }
     }

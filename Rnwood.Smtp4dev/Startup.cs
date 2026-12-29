@@ -268,6 +268,7 @@ namespace Rnwood.Smtp4dev
             services.AddScoped<MessageAnalysisRunner>();
             services.AddScoped<MessageAnalysisService>();
             services.AddHostedService<MessageAnalysisWorker>();
+            services.AddHostedService<ScannerLoadingService>();
             services.AddSingleton(Program.ServerLogService);
 
             services.AddSingleton<Func<RelayOptions, SmtpClient>>(relayOptions =>

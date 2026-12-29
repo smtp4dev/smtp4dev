@@ -41,15 +41,35 @@ namespace Rnwood.Smtp4dev.Server
 
         private readonly IOptionsMonitor<ServerOptions> optionsMonitor;
         private readonly ILogger<RspamdService> logger;
-        private readonly WasmRspamdScanner scanner;
-        private readonly string preparedRuntimeDirectory;
+        // Null if there is no runtime to load
+        private readonly BackgroundLoaded<IRspamdScanner> scanner;
+        private string preparedRuntimeDirectory;
         private bool disposed;
 
         public RspamdService(IOptionsMonitor<ServerOptions> optionsMonitor, ILogger<RspamdService> logger)
+            : this(optionsMonitor, logger, null)
+        {
+        }
+
+        internal RspamdService(IOptionsMonitor<ServerOptions> optionsMonitor, ILogger<RspamdService> logger,
+            Func<IRspamdScanner> createScanner)
         {
             this.optionsMonitor = optionsMonitor;
             this.logger = logger;
 
+            createScanner ??= FindScanner();
+            if (createScanner != null)
+            {
+                scanner = new BackgroundLoaded<IRspamdScanner>(createScanner, ex =>
+                {
+                    DeletePreparedRuntime();
+                    logger.LogWarning(ex, "Failed to initialise bundled Rspamd WASI runtime; spam scoring will be skipped");
+                });
+            }
+        }
+
+        private Func<IRspamdScanner> FindScanner()
+        {
             try
             {
                 var (wasmPath, runtimeDirectory) = FindBundledRuntime();
@@ -60,23 +80,35 @@ namespace Rnwood.Smtp4dev.Server
                         optionsMonitor.CurrentValue.SpamScoringConfigPath,
                         logger);
                     preparedRuntimeDirectory = prepared.tempDirectory;
-                    scanner = new WasmRspamdScanner(wasmPath, prepared.runtimeDirectory, prepared.configPath);
-                    IsAvailable = true;
+                    return () => new WasmRspamdScanner(wasmPath, prepared.runtimeDirectory, prepared.configPath);
                 }
-                else
-                {
-                    logger.LogInformation("Bundled Rspamd WASI runtime not found; spam scoring will be skipped");
-                }
+
+                logger.LogInformation("Bundled Rspamd WASI runtime not found; spam scoring will be skipped");
             }
             catch (Exception ex)
             {
-                TryDeleteDirectory(preparedRuntimeDirectory);
-                preparedRuntimeDirectory = null;
+                DeletePreparedRuntime();
                 logger.LogWarning(ex, "Failed to initialise bundled Rspamd WASI runtime; spam scoring will be skipped");
             }
+
+            return null;
         }
 
-        public bool IsAvailable { get; private set; }
+        private void DeletePreparedRuntime()
+        {
+            TryDeleteDirectory(preparedRuntimeDirectory);
+            preparedRuntimeDirectory = null;
+        }
+
+        /// <summary>
+        /// Whether messages can be scored. This is also true while the scanner is still loading.
+        /// </summary>
+        public bool IsAvailable => scanner != null && !scanner.Failed;
+
+        /// <summary>
+        /// Starts loading the scanner, if there is one and that has not happened yet.
+        /// </summary>
+        public Task LoadAsync() => scanner?.LoadAsync() ?? Task.CompletedTask;
 
         /// <summary>
         /// Scores and populates the spam fields on the message. Never throws: if scoring is disabled
@@ -85,7 +117,7 @@ namespace Rnwood.Smtp4dev.Server
         public async Task ScoreMessageAsync(DbModel.Message message, CancellationToken cancellationToken = default)
         {
             var options = optionsMonitor.CurrentValue;
-            if (!options.SpamScoringEnabled || scanner == null || message?.Data == null || message.Data.Length == 0)
+            if (!options.SpamScoringEnabled || !IsAvailable || message?.Data == null || message.Data.Length == 0)
             {
                 return;
             }
@@ -121,7 +153,13 @@ namespace Rnwood.Smtp4dev.Server
 
         internal async Task<RspamdScanResult> CheckAsync(byte[] messageData, CancellationToken cancellationToken = default)
         {
-            if (scanner == null)
+            if (!IsAvailable)
+            {
+                return null;
+            }
+
+            IRspamdScanner loaded = await scanner.LoadAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (loaded == null)
             {
                 return null;
             }
@@ -133,7 +171,7 @@ namespace Rnwood.Smtp4dev.Server
                 Rcpt = "",
                 Ip = "127.0.0.1",
             };
-            string json = await scanner.ScanAsync(request, cancellationToken).ConfigureAwait(false);
+            string json = await loaded.ScanAsync(request, cancellationToken).ConfigureAwait(false);
             return ParseResponse(json);
         }
 
@@ -395,7 +433,7 @@ namespace Rnwood.Smtp4dev.Server
                 return;
             disposed = true;
             scanner?.Dispose();
-            TryDeleteDirectory(preparedRuntimeDirectory);
+            DeletePreparedRuntime();
         }
     }
 }
