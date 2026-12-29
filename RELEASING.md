@@ -141,6 +141,14 @@ files are compact non-default overlays.
 
 ## CI validation gates
 
+Nothing is published unless the parity and browser E2E job succeeds. This
+covers `-ci` pre-release builds and stable tag builds alike: every job that
+pushes to Docker Hub (per-architecture images, manifests and moving tags),
+GitHub Releases or NuGet needs that job. Pull request builds publish nothing and
+still build and verify the Docker images when parity fails. If parity fails on a
+tag build, fix the cause (or re-run the failed jobs if the failure was
+transient) and publish from a passing run.
+
 `ci.yml` runs `cargo test --workspace --locked` and a Windows parity/browser
 E2E job (all parity suites: review regressions, settings/BasePath/API operations/API parity, protocol success+failure, scripting, server log, WebSocket notifications, CLI, HTTPS/OAuth2/TLS, database upgrade, TUI and GPUI browser regressions; the macOS desktop build also verifies the native Metal/tray startup or browser-fallback path)
 attachment and BasePath flows) before building release artifacts. Packaging jobs

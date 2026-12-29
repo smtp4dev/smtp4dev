@@ -99,6 +99,8 @@ pub struct ServerOptions {
     pub disable_ipv6: bool,
     pub users: Vec<UserOptions>,
     pub web_authentication_required: bool,
+    /// With web authentication required, users who are not admins reach only their own mailbox.
+    pub restrict_users_to_own_mailbox: bool,
     pub deliver_messages_to_users_default_mailbox: bool,
     pub smtp_enabled_auth_types_when_not_secure_connection: String,
     pub smtp_enabled_auth_types_when_secure_connection: String,
@@ -120,6 +122,21 @@ pub struct ServerOptions {
     pub oauth2_authority: Option<String>,
     pub oauth2_audience: Option<String>,
     pub oauth2_issuer: Option<String>,
+}
+
+impl ServerOptions {
+    /// The users whose password may log `username` in over IMAP or POP3. The session's mailbox
+    /// comes from the first entry with the name, so when users are restricted to their own
+    /// mailbox only that entry's password counts.
+    pub fn login_candidates(&self, username: &str) -> &[crate::model::UserOptions] {
+        if !self.restrict_users_to_own_mailbox {
+            return &self.users;
+        }
+        match self.users.iter().position(|u| u.username.eq_ignore_ascii_case(username)) {
+            Some(i) => std::slice::from_ref(&self.users[i]),
+            None => &[],
+        }
+    }
 }
 
 impl Default for ServerOptions {
@@ -159,6 +176,7 @@ impl Default for ServerOptions {
             disable_ipv6: false,
             users: Vec::new(),
             web_authentication_required: false,
+            restrict_users_to_own_mailbox: false,
             deliver_messages_to_users_default_mailbox: true,
             smtp_enabled_auth_types_when_not_secure_connection: "PLAIN,LOGIN,CRAM-MD5".into(),
             smtp_enabled_auth_types_when_secure_connection: "PLAIN,LOGIN,CRAM-MD5".into(),
@@ -342,6 +360,7 @@ const FLAG_OPTIONS: &[(&str, &str)] = &[
     ("secureconnectionrequired", "ServerOptions.SecureConnectionRequired"),
     ("smtpallowanycredentials", "ServerOptions.SmtpAllowAnyCredentials"),
     ("webauthenticationrequired", "ServerOptions.WebAuthenticationRequired"),
+    ("restrictuserstoownmailbox", "ServerOptions.RestrictUsersToOwnMailbox"),
     ("delivermessagestousersdefaultmailbox", "ServerOptions.DeliverMessagesToUsersDefaultMailbox"),
     ("tui", "tui"),
     ("spamscoringenabled", "ServerOptions.SpamScoringEnabled"),
@@ -500,7 +519,7 @@ fn take_value(args: &[String], i: &mut usize, inline: Option<String>, error: &mu
 
 pub fn parse_user(s: &str) -> Result<UserOptions> {
     let (u, p) = s.split_once('=').ok_or_else(|| anyhow!("User must be in format \"Username=Password\""))?;
-    Ok(UserOptions { username: u.into(), password: p.into(), default_mailbox: "Default".into() })
+    Ok(UserOptions { username: u.into(), password: p.into(), default_mailbox: "Default".into(), is_admin: false })
 }
 
 pub fn parse_mailbox(s: &str) -> Result<MailboxOptions> {
@@ -554,6 +573,7 @@ pub fn help_text(is_desktop: bool) -> String {
         ("--secureconnectionrequired", "Requires that SMTP clients use SSL/TLS"),
         ("--smtpallowanycredentials", "True if the SMTP server will allow any credentials to be used without checking them again the 'Users'"),
         ("--webauthenticationrequired", "Require authentication for web interface"),
+        ("--restrictuserstoownmailbox", "Restrict web users who are not admins (IsAdmin) to their own mailbox"),
         ("--delivermessagestousersdefaultmailbox", "True if the mailbox recipient filter should be ignored for authenticated smtp sessions and messages should be delivered to the user's default mailbox instead"),
         ("--user=", "Adds a user and password combination for web, SMTP and IMAP. Use format username=password. This option can be repeated to add multiple users."),
         ("--SmtpAuthTypesNotSecure=", "SMTP auth type enabled when not using secure connection (choices: ANONYMOUS, PLAIN, LOGIN, CRAM-MD5, XOAUTH2, SCRAM-SHA-256, SCRAM-SHA-1). Separate values with comma."),
@@ -754,22 +774,6 @@ fn default_data_dir() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("smtp4dev")
 }
 
-/// Editable settings path used by the reference `HostingEnvironmentHelper`.
-/// On 3.21.0 this resolves to the user's appdata directory even when
-/// `--baseappdatapath` or `--nousersettings` is supplied; the base path is
-/// used for data/database loading, not for the runtime settings save target.
-pub fn get_editable_settings_path(no_user_settings: bool) -> Option<PathBuf> {
-    if is_hosted_by_iis() {
-        if no_user_settings {
-            return None;
-        }
-        if let Ok(root) = find_content_root() {
-            return Some(root.join("smtp4dev").join("appsettings.json"));
-        }
-    }
-    Some(default_data_dir().join("appsettings.json"))
-}
-
 pub fn find_content_root() -> Result<PathBuf> {
     let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
     let cwd = env::current_dir().context("Getting current dir")?;
@@ -836,16 +840,12 @@ pub fn load_settings(cli: &CliOptions, content_root_override: Option<&Path>, is_
     Ok(settings)
 }
 
-/// When an explicit --baseappdatapath is supplied (and user settings are
-/// enabled), persist to the same user-settings file that startup reads, so
-/// saved changes survive restart. `--nousersettings` keeps the reference
-/// behaviour of targeting the default APPDATA settings file.
+/// Runtime changes are saved to the user settings file that startup reads.
+/// With `--nousersettings` there is none, so settings cannot be saved. This
+/// intentionally differs from 3.21.0, which saved to the default user settings
+/// file in that case.
 fn resolve_editable_settings_path(cli: &CliOptions, data_dir: &Path) -> Option<PathBuf> {
-    if !cli.no_user_settings && cli.base_app_data_path.as_deref().filter(|s| !s.is_empty()).is_some() {
-        Some(data_dir.join("appsettings.json"))
-    } else {
-        get_editable_settings_path(cli.no_user_settings)
-    }
+    (!cli.no_user_settings).then(|| data_dir.join("appsettings.json"))
 }
 
 
@@ -964,6 +964,7 @@ fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cl
         disable_ipv6: opt_bool(&s, "DisableIPv6")?.unwrap_or(false),
         users: parse_users(&s)?,
         web_authentication_required: opt_bool(&s, "WebAuthenticationRequired")?.unwrap_or(false),
+        restrict_users_to_own_mailbox: opt_bool(&s, "RestrictUsersToOwnMailbox")?.unwrap_or(false),
         deliver_messages_to_users_default_mailbox: opt_bool(&s, "DeliverMessagesToUsersDefaultMailbox")?.unwrap_or(true),
         smtp_enabled_auth_types_when_not_secure_connection: opt_string(&s, "SmtpEnabledAuthTypesWhenNotSecureConnection").unwrap_or_else(|| def.smtp_enabled_auth_types_when_not_secure_connection.clone()),
         smtp_enabled_auth_types_when_secure_connection: opt_string(&s, "SmtpEnabledAuthTypesWhenSecureConnection").unwrap_or_else(|| def.smtp_enabled_auth_types_when_secure_connection.clone()),
@@ -1363,7 +1364,8 @@ fn parse_users(v: &Value) -> Result<Vec<UserOptions>> {
         let username = opt_string(item, "Username").unwrap_or_default();
         let password = opt_string(item, "Password").unwrap_or_default();
         let default_mailbox = opt_string(item, "DefaultMailbox").unwrap_or_else(default_mailbox);
-        users.push(UserOptions { username, password, default_mailbox });
+        let is_admin = opt_bool(item, "IsAdmin")?.unwrap_or(false);
+        users.push(UserOptions { username, password, default_mailbox, is_admin });
     }
     Ok(users)
 }
@@ -1513,6 +1515,9 @@ pub fn persist_settings(
     put("Users", serde_json::to_value(&server.users)?);
     put("Mailboxes", serde_json::to_value(&server.mailboxes)?);
     put("WebAuthenticationRequired", json!(server.web_authentication_required));
+    if let Some(restrict) = server.restrict_users_to_own_mailbox {
+        put("RestrictUsersToOwnMailbox", json!(restrict));
+    }
     put("DeliverMessagesToUsersDefaultMailbox", json!(server.deliver_messages_to_users_default_mailbox));
     put("SmtpAllowAnyCredentials", json!(server.smtp_allow_any_credentials));
     put("SmtpEnabledAuthTypesWhenSecureConnection", json!(server.smtp_enabled_auth_types_when_secure_connection.join(",")));
@@ -1567,7 +1572,6 @@ pub fn persist_settings(
     let file = settings
         .editable_settings_path
         .clone()
-        .or_else(|| get_editable_settings_path(settings.no_user_settings))
         .ok_or_else(|| anyhow!("Settings are not editable"))?;
     // Write only the non-default overlay so saving once does not freeze all
     // current defaults into the user file (matching the reference's compact
@@ -1629,9 +1633,12 @@ mod editable_settings_path_tests {
             no_user_settings: true,
             ..Default::default()
         };
-        let path = resolve_editable_settings_path(&cli_no_settings, data_dir);
-        assert_ne!(path, Some(expected));
-        assert!(path.is_some());
+        assert_eq!(resolve_editable_settings_path(&cli_no_settings, data_dir), None);
+        let cli_no_settings_default_path = CliOptions {
+            no_user_settings: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_editable_settings_path(&cli_no_settings_default_path, data_dir), None);
     }
 
     #[test]

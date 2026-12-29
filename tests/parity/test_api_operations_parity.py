@@ -305,6 +305,9 @@ class Pair:
         for d in (self.tmp_ref, self.tmp_rust):
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d)
+        # Compare like with like: the reference checks grammar with Harper, while
+        # Rust defaults to LanguageTool (covered by test_review_regressions.py).
+        (self.tmp_rust / "appsettings.json").write_text('{"ServerOptions": {"GrammarChecker": "Harper"}}', encoding="utf-8")
         for server in (self.ref_relay, self.rust_relay):
             th = threading.Thread(target=server.serve_forever, daemon=True)
             th.start()
@@ -368,6 +371,23 @@ def message_by_subject(base, subject):
     return None
 
 
+def wait_analysed(pair, subjects, timeout=120):
+    """Message summaries include analysis results, which both servers produce in
+    the background, so wait for them before comparing summaries."""
+    deadline = time.time() + timeout
+    while True:
+        states = {
+            (label, subject): (message_by_subject(base, subject) or {}).get("analysisStatus")
+            for label, base in (("ref", pair.ref_url), ("rust", pair.rust_url))
+            for subject in subjects
+        }
+        done = all(state == "complete" for state in states.values())
+        if done or time.time() >= deadline:
+            check(f"Analysis completes on both servers for {', '.join(subjects)}", done, repr(states))
+            return
+        time.sleep(0.25)
+
+
 def parse_mail(raw):
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     html_parts = []
@@ -409,7 +429,7 @@ def run_operations():
         seed_smtp(rust_ports["smtp"], MSG1_TEXT)
         seed_smtp(ref_ports["smtp"], MSG2_TEXT)
         seed_smtp(rust_ports["smtp"], MSG2_TEXT)
-        time.sleep(0.8)
+        wait_analysed(pair, ["API ops alpha", "API ops beta"])
 
         # /api/Messages/new with pagination/ETag/lastSeenMessageId.
         for params in (
@@ -564,6 +584,7 @@ def run_operations():
             and UUID_RE.fullmatch((json.loads(rb[2]) if rb[2] else "") or "") is not None,
             f"status {ra[0]}/{rb[0]} ct {ra[1].get('content-type')}/{rb[1].get('content-type')} bodies {ra[2]!r}/{rb[2]!r}",
         )
+        wait_analysed(pair, ["API ops imported"])
         ref_imported = message_by_subject(pair.ref_url, "API ops imported")
         rust_imported = message_by_subject(pair.rust_url, "API ops imported")
         check("Imported message appears in INBOX", ref_imported is not None and rust_imported is not None)
