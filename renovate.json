@@ -4,7 +4,39 @@
     "config:recommended"
   ],
 
-  "baseBranchPatterns": ["V3"],
+  "baseBranchPatterns": ["V3", "master"],
 
-  "schedule": ["* 0-3 * * *"]
+  "schedule": ["* 0-3 * * *"],
+
+  "packageRules": [
+    {
+      "description": "One PR for the compatible Rust updates, because each one changes Cargo.lock and would conflict with the others",
+      "matchBaseBranches": ["master"],
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "compatible Rust packages"
+    },
+    {
+      "description": "Minor updates are only compatible from 1.0; 0.x ones get their own PR",
+      "matchBaseBranches": ["master"],
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "!/^[~^=]?0/",
+      "groupName": "compatible Rust packages"
+    },
+    {
+      "description": "Update by hand: these must match the patched copies in vendor/",
+      "matchBaseBranches": ["master"],
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^boa_/", "/^gpui/"],
+      "enabled": false
+    },
+    {
+      "description": "Update by hand: must match the wasm-bindgen-cli version in ci.yml",
+      "matchBaseBranches": ["master"],
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["wasm-bindgen"],
+      "enabled": false
+    }
+  ]
 }
