@@ -7,6 +7,7 @@ save) and off, where every user must keep full web access.
 from __future__ import annotations
 
 import base64
+import http.client
 import imaplib
 import json
 import poplib
@@ -195,6 +196,47 @@ class Hub:
         self.socket.close()
 
 
+class EventStreamHub:
+    """The same conversation over Server-Sent Events."""
+
+    def __init__(self, server: Server, user: str):
+        status, body = server.call(user, "/hubs/notifications/negotiate", method="POST", data=b"")
+        assert status == 200, status
+        self.path = f"/hubs/notifications?id={json.loads(body)['connectionToken']}"
+        self.connection = http.client.HTTPConnection("127.0.0.1", server.web, timeout=10)
+        # Like a browser's EventSource: the ticket is the only credential.
+        self.connection.request("GET", self.path, headers={"Accept": "text/event-stream"})
+        sock = self.connection.sock
+        self.stream = self.connection.getresponse()
+        assert self.stream.status == 200, self.stream.status
+        self.socket = sock
+        status = request(server.base, self.path, method="POST", data=('{"protocol":"json","version":1}' + RS).encode())[0]
+        assert status == 200, status
+
+    def events(self, seconds: float = 3.0):
+        received, deadline, buffered = [], time.time() + seconds, b""
+        while (remaining := deadline - time.time()) > 0:
+            self.socket.settimeout(remaining)
+            try:
+                chunk = self.stream.read1(65536)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            *lines, buffered = (buffered + chunk).split(b"\n")
+            for line in lines:
+                if not line.startswith(b"data: "):
+                    continue
+                for frame in filter(None, line[6:].decode().rstrip("\r").split(RS)):
+                    value = json.loads(frame)
+                    if value.get("type") == 1:
+                        received.append((value["target"], value.get("arguments", [])))
+        return received
+
+    def close(self):
+        self.connection.close()
+
+
 def mailboxes_in(events):
     names = set()
     for target, args in events:
@@ -205,8 +247,8 @@ def mailboxes_in(events):
     return names
 
 
-def hub_events(server: Server):
-    shop, boss = Hub(server, "shop"), Hub(server, "boss")
+def hub_events(server: Server, transport=Hub):
+    shop, boss = transport(server, "shop"), transport(server, "boss")
     try:
         for recipient in ("b@default.test", "b@shop.test", "b@other.test"):
             server.send(recipient, "live")
@@ -359,6 +401,12 @@ def check_restricted(server: Server):
     check("hub: restricted user gets no session events", not any("session" in t for t, _ in shop_events), str(shop_events)[:300])
     check("hub: admin hears about every mailbox", mailboxes_in(boss_events) >= {"Default", "Shop", "Other"}, str(boss_events)[:300])
     check("hub: admin gets session events", any("session" in t for t, _ in boss_events))
+
+    shop_events, boss_events = hub_events(server, EventStreamHub)
+    check("event stream: restricted user hears only about their mailbox", mailboxes_in(shop_events) == {"Shop"}, str(shop_events)[:300])
+    check("event stream: restricted user gets no session events", not any("session" in t for t, _ in shop_events), str(shop_events)[:300])
+    check("event stream: admin hears about every mailbox", mailboxes_in(boss_events) >= {"Default", "Shop", "Other"}, str(boss_events)[:300])
+    check("event stream: admin gets session events", any("session" in t for t, _ in boss_events))
 
     check_mail_protocols(server, "restriction on")
     logins = mail_logins(server, "SHOP", "pw-duplicate")

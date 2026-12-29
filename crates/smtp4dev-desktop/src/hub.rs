@@ -71,16 +71,19 @@ pub(crate) fn hub_loop(url: String, tx: UnboundedSender<Msg>) {
     });
 }
 
+/// Connects over a WebSocket, falling back to Server-Sent Events if that fails.
+/// Every attempt starts from the bare hub URL with a ticket of its own.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn connect_web_hub(url: String, tx: UnboundedSender<Msg>) {
     wasm_bindgen_futures::spawn_local(async move {
-        let http_url = url.replacen("ws://", "http://", 1).replacen("wss://", "https://", 1);
-        let token = browser_hub_negotiate(&format!("{http_url}/negotiate")).await;
-        let connect_url = token
-            .map(|token| format!("{url}?id={token}"))
-            .unwrap_or_else(|| url.clone());
-        open_web_socket(connect_url, tx);
+        let token = browser_hub_negotiate(&format!("{}/negotiate", http_url(&url))).await;
+        open_web_socket(url, token, tx);
     });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn http_url(url: &str) -> String {
+    url.replacen("ws://", "http://", 1).replacen("wss://", "https://", 1)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -105,17 +108,20 @@ async fn browser_hub_negotiate(url: &str) -> Option<String> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn open_web_socket(url: String, tx: UnboundedSender<Msg>) {
+fn open_web_socket(url: String, token: Option<String>, tx: UnboundedSender<Msg>) {
     use wasm_bindgen::{JsCast as _, closure::Closure};
     use web_sys::{Event, MessageEvent, WebSocket};
     use std::{cell::Cell, rc::Rc};
 
-    let Ok(ws) = WebSocket::new(&url) else {
-        let _ = tx.send(Msg::HubConnected(false));
-        let reconnect_scheduled = Cell::new(false);
-        schedule_web_hub_reconnect(url, tx, &reconnect_scheduled);
+    let connect_url = match &token {
+        Some(token) => format!("{url}?id={token}"),
+        None => url.clone(),
+    };
+    let Ok(ws) = WebSocket::new(&connect_url) else {
+        connect_event_stream(url, tx);
         return;
     };
+    let connected = Rc::new(Cell::new(false));
     let reconnect_scheduled = Rc::new(Cell::new(false));
     let ping_interval = Rc::new(Cell::new(None));
 
@@ -138,12 +144,14 @@ fn open_web_socket(url: String, tx: UnboundedSender<Msg>) {
 
     let message_tx = tx.clone();
     let mut handshake_complete = false;
+    let message_connected = connected.clone();
     let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         const RS: char = '\u{1e}';
         let Some(text) = event.data().as_string() else { return };
         for frame in text.split(RS).filter(|frame| !frame.trim().is_empty()) {
             match process_signalr_json_frame(frame, &mut handshake_complete) {
                 SignalRFrameAction::HandshakeComplete => {
+                    message_connected.set(true);
                     let _ = message_tx.send(Msg::HubConnected(true));
                 }
                 SignalRFrameAction::HandshakeFailed => {
@@ -161,22 +169,25 @@ fn open_web_socket(url: String, tx: UnboundedSender<Msg>) {
     });
     ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
 
-    let close_tx = tx.clone();
-    let close_url = url.clone();
-    let close_interval = ping_interval.clone();
-    let close_reconnect = reconnect_scheduled.clone();
-    let onclose = Closure::<dyn FnMut(Event)>::new(move |_| {
-        web_hub_disconnected(&close_url, &close_tx, &close_interval, &close_reconnect);
+    // Runs once, on whichever of close and error comes first.
+    let lost_url = url;
+    let lost_interval = ping_interval.clone();
+    let lost = Rc::new(move || {
+        if connected.get() {
+            web_hub_disconnected(&lost_url, &tx, &lost_interval, &reconnect_scheduled);
+        } else if !reconnect_scheduled.replace(true) {
+            if let Some(interval) = lost_interval.take() {
+                if let Some(window) = web_sys::window() {
+                    window.clear_interval_with_handle(interval);
+                }
+            }
+            connect_event_stream(lost_url.clone(), tx.clone());
+        }
     });
+    let close_lost = lost.clone();
+    let onclose = Closure::<dyn FnMut(Event)>::new(move |_| close_lost());
     ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
-
-    let error_tx = tx;
-    let error_url = url;
-    let error_interval = ping_interval.clone();
-    let error_reconnect = reconnect_scheduled.clone();
-    let onerror = Closure::<dyn FnMut(Event)>::new(move |_| {
-        web_hub_disconnected(&error_url, &error_tx, &error_interval, &error_reconnect);
-    });
+    let onerror = Closure::<dyn FnMut(Event)>::new(move |_| lost());
     ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 
     // SignalR JSON protocol keepalive ping. Browser WebSocket handles control
@@ -203,6 +214,132 @@ fn open_web_socket(url: String, tx: UnboundedSender<Msg>) {
     let _ = onmessage.into_js_value();
     let _ = onclose.into_js_value();
     let _ = onerror.into_js_value();
+}
+
+/// The SignalR Server-Sent Events transport: the server's records arrive on an
+/// `EventSource`, and the client's are POSTed to the same URL.
+#[cfg(target_arch = "wasm32")]
+fn connect_event_stream(url: String, tx: UnboundedSender<Msg>) {
+    use std::{cell::Cell, rc::Rc};
+    use wasm_bindgen::{closure::Closure, JsCast as _};
+    use web_sys::{Event, EventSource, MessageEvent};
+
+    wasm_bindgen_futures::spawn_local(async move {
+        const RS: char = '\u{1e}';
+        let http = http_url(&url);
+        let token = browser_hub_negotiate(&format!("{http}/negotiate")).await;
+        let ping_interval = Rc::new(Cell::new(None));
+        let reconnect_scheduled = Rc::new(Cell::new(false));
+        let stream = token.and_then(|token| {
+            let connection = format!("{http}?id={token}");
+            EventSource::new(&connection).ok().map(|source| (source, connection))
+        });
+        let Some((source, connection)) = stream else {
+            web_hub_disconnected(&url, &tx, &ping_interval, &reconnect_scheduled);
+            return;
+        };
+
+        // Closing stops the EventSource retrying with the used ticket itself.
+        let lost_source = source.clone();
+        let lost_tx = tx.clone();
+        let lost_interval = ping_interval.clone();
+        let lost = Rc::new(move || {
+            lost_source.close();
+            if !reconnect_scheduled.get() {
+                web_hub_disconnected(&url, &lost_tx, &lost_interval, &reconnect_scheduled);
+            }
+        });
+
+        let open_connection = connection.clone();
+        let open_lost = lost.clone();
+        let open_interval = ping_interval.clone();
+        let onopen = Closure::<dyn FnMut(Event)>::new(move |_| {
+            post_hub_record(
+                open_connection.clone(),
+                format!("{{\"protocol\":\"json\",\"version\":1}}{RS}"),
+                open_lost.clone(),
+            );
+            let ping_connection = open_connection.clone();
+            let ping_lost = open_lost.clone();
+            let ping = Closure::<dyn FnMut()>::new(move || {
+                post_hub_record(ping_connection.clone(), format!("{{\"type\":6}}{RS}"), ping_lost.clone());
+            });
+            if let Some(window) = web_sys::window() {
+                if let Ok(interval) = window
+                    .set_interval_with_callback_and_timeout_and_arguments_0(ping.as_ref().unchecked_ref(), 15_000)
+                {
+                    open_interval.set(Some(interval));
+                    let _ = ping.into_js_value();
+                }
+            }
+        });
+        source.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+
+        let connected = Rc::new(Cell::new(false));
+        let message_connected = connected.clone();
+        let message_lost = lost.clone();
+        let message_tx = tx;
+        let mut handshake_complete = false;
+        let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+            let Some(text) = event.data().as_string() else { return };
+            for frame in text.split(RS).filter(|frame| !frame.trim().is_empty()) {
+                match process_signalr_json_frame(frame, &mut handshake_complete) {
+                    SignalRFrameAction::HandshakeComplete => {
+                        message_connected.set(true);
+                        let _ = message_tx.send(Msg::HubConnected(true));
+                    }
+                    SignalRFrameAction::HandshakeFailed => message_lost(),
+                    SignalRFrameAction::Event(target, args) => {
+                        let _ = message_tx.send(Msg::HubEvent { target, args });
+                    }
+                    SignalRFrameAction::Ignored => {}
+                }
+            }
+        });
+        source.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+
+        let error_lost = lost.clone();
+        let onerror = Closure::<dyn FnMut(Event)>::new(move |_| error_lost());
+        source.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+
+        // A proxy that buffers the stream would otherwise leave it silent for ever.
+        let give_up = Closure::once_into_js(move || {
+            if !connected.get() {
+                lost();
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(give_up.unchecked_ref(), 10_000);
+        }
+
+        let _ = onopen.into_js_value();
+        let _ = onmessage.into_js_value();
+        let _ = onerror.into_js_value();
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn post_hub_record(url: String, record: String, lost: std::rc::Rc<impl Fn() + 'static>) {
+    use wasm_bindgen::{JsCast as _, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{Request, RequestInit, Response};
+
+    wasm_bindgen_futures::spawn_local(async move {
+        let init = RequestInit::new();
+        init.set_method("POST");
+        init.set_body(&JsValue::from_str(&record));
+        let sent = match (web_sys::window(), Request::new_with_str_and_init(&url, &init)) {
+            (Some(window), Ok(request)) => JsFuture::from(window.fetch_with_request(&request))
+                .await
+                .ok()
+                .and_then(|response| response.dyn_into::<Response>().ok())
+                .is_some_and(|response| response.ok()),
+            _ => false,
+        };
+        if !sent {
+            lost();
+        }
+    });
 }
 
 #[cfg(target_arch = "wasm32")]

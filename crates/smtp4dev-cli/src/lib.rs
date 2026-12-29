@@ -675,6 +675,7 @@ pub async fn bind_web_url(url: &str) -> Result<(TcpListener, SocketAddr, String)
 
 pub async fn stop_app(mut app: RunningApp) {
     let _ = app.web_shutdown.send(true);
+    smtp4dev_web::hubs::close_event_streams();
     let _ = app.web_handle.await;
     app.state.stop_servers().await;
 }

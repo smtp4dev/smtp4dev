@@ -8,6 +8,7 @@ assets, Basic scheme case-insensitivity, IPv4/IPv6 localhost listeners, v3-shape
 persistence without --recreatedb, and lowercase attachment URLs.
 """
 import base64
+import http.client
 import json
 import os
 import shutil
@@ -292,6 +293,103 @@ def test_public_origin():
                 actual = websocket_status(web_port, "/hubs/notifications", {"Origin": origin}, host="smtp4dev:5000")
                 check(f"WebSocket with rewritten Host and PublicOrigin: {origin}", actual == status, repr(actual))
         finally:
+            stop(proc, log)
+
+
+def test_hub_event_stream():
+    """The Server-Sent Events transport has the WebSocket's authentication and origin rules."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        (data_dir / "appsettings.json").write_text(json.dumps({"ServerOptions": {
+            "WebAuthenticationRequired": True,
+            "Users": [{"Username": "alice", "Password": "secret"}],
+        }}), encoding="utf-8")
+        auth = {"Authorization": "Basic " + base64.b64encode(b"alice:secret").decode()}
+        proc, log, base, web_port = start_server(
+            RUST_CWD, data_dir, ["--baseappdatapath", str(data_dir)], clean_env(tmp), tmp / "sse.log",
+            headers=auth)
+        connections = []
+        evil = {"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}
+        hub = "/hubs/notifications"
+
+        def call(method, path, headers=None, data=None):
+            return request(base, path, method=method, data=data, headers=dict(auth, **(headers or {})))
+
+        def negotiate():
+            return json.loads(call("POST", hub + "/negotiate", data=b"")[2])
+
+        def open_stream(connection_id, headers):
+            connection = http.client.HTTPConnection("127.0.0.1", web_port, timeout=20)
+            connections.append(connection)
+            connection.request("GET", f"{hub}?id={connection_id}",
+                               headers=dict(headers, Accept="text/event-stream"))
+            return connection.getresponse()
+
+        def next_record(stream):
+            while True:
+                line = stream.readline()
+                if not line:
+                    return None
+                if line.startswith(b"data: "):
+                    return json.loads(line[6:].decode().rstrip("\r\n").rstrip("\x1e"))
+
+        try:
+            negotiated = negotiate()
+            offered = [t["transport"] for t in negotiated["availableTransports"]]
+            check("negotiate offers WebSockets first, then Server-Sent Events",
+                  offered == ["WebSockets", "ServerSentEvents"], repr(offered))
+            connection_id = negotiated["connectionToken"]
+
+            stream = open_stream(connection_id, dict(auth, **evil))
+            check("cross-site event stream is rejected", stream.status == 403, str(stream.status))
+            stream = open_stream(connection_id, {})
+            check("event stream with the ticket opens", stream.status == 200, str(stream.status))
+            headers = {k.lower(): v for k, v in stream.getheaders()}
+            check("event stream headers stop caching and proxy buffering",
+                  headers.get("content-type") == "text/event-stream"
+                  and "no-cache" in headers.get("cache-control", "")
+                  and headers.get("x-accel-buffering") == "no", repr(headers))
+            check("no other site may read the event stream", "access-control-allow-origin" not in headers, repr(headers))
+
+            post_path = f"{hub}?id={connection_id}"
+            status = request(base, post_path, method="POST", data=b"{}\x1e", headers=evil)[0]
+            check("cross-site event stream message is rejected", status == 403, str(status))
+            # The connection id alone authorizes the messages that go with the stream.
+            status = request(base, post_path, method="POST", data=b'{"protocol":"json","version":1}\x1e')[0]
+            check("event stream handshake is accepted", status == 200, str(status))
+            check("event stream handshake is answered", next_record(stream) == {})
+
+            eml = b"From: a@example.test\r\nTo: b@example.test\r\nSubject: sse\r\n\r\nbody\r\n"
+            call("PUT", "/api/Messages", {"Content-Type": "message/rfc822"}, eml)
+            event = next_record(stream)
+            check("new mail is pushed over the event stream",
+                  bool(event) and event.get("type") == 1 and bool(event.get("target")), repr(event))
+
+            status = open_stream(connection_id, auth).status
+            check("a used ticket cannot open a second stream", status == 404, str(status))
+            status = open_stream("not-a-ticket", auth).status
+            check("credentials without a ticket cannot open a stream", status == 404, str(status))
+            status = open_stream("not-a-ticket", {}).status
+            check("an anonymous event stream is rejected", status == 401, str(status))
+            status = request(base, hub + "?id=not-a-ticket", method="POST", data=b"x")[0]
+            check("a message for an unknown connection is rejected", status == 401, str(status))
+
+            connections[1].close()
+            stream.close()
+            status = 200
+            for _ in range(100):
+                status = request(base, post_path, method="POST", data=b'{"type":6}\x1e')[0]
+                if status != 200:
+                    break
+                # The server notices a closed stream when it next writes to it.
+                call("PUT", "/api/Messages", {"Content-Type": "message/rfc822"}, eml)
+                time.sleep(0.2)
+            check("the connection is removed once the client goes away", status == 401, str(status))
+        finally:
+            for connection in connections:
+                connection.close()
             stop(proc, log)
 
 
@@ -763,6 +861,7 @@ def main():
     test_https_origin_checks()
     test_csrf_every_endpoint()
     test_public_origin()
+    test_hub_event_stream()
     test_settings_save_keeps_listening()
     test_api_compatibility_edges()
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")

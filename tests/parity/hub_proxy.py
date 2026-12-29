@@ -11,6 +11,8 @@ class RewritingProxy:
     def __init__(self, upstream_port: int):
         self.upstream_port = upstream_port
         self.rewrite = True
+        self.block_events = False
+        self._live = set()  # client sockets of open WebSockets and event streams
         self.requests = []  # (method, target, status)
         self._lock = threading.Lock()
         self._listener = socket.socket()
@@ -22,6 +24,21 @@ class RewritingProxy:
 
     def close(self):
         self._listener.close()
+
+    def drop_live(self):
+        """Cuts every open WebSocket and event stream."""
+        with self._lock:
+            live, self._live = self._live, set()
+        for client in live:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def event_streams(self):
+        """Statuses of the requests that asked for an event stream."""
+        with self._lock:
+            return [status for method, target, status in self.requests if method == "EVENTS"]
 
     def seen(self, method: str, prefix: str):
         with self._lock:
@@ -48,6 +65,12 @@ class RewritingProxy:
             request_line, *headers = head.split(b"\r\n")
             method, target = request_line.decode("latin-1").split(" ")[:2]
             upgrade = any(h.lower().startswith(b"upgrade:") for h in headers)
+            events = any(h.lower().startswith(b"accept:") and b"text/event-stream" in h for h in headers)
+            if events and self.block_events:
+                with self._lock:
+                    self.requests.append(("EVENTS", target, 502))
+                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
             if self.rewrite:
                 headers = [f"Host: 127.0.0.1:{self.upstream_port}".encode() if h.lower().startswith(b"host:") else h
                            for h in headers]
@@ -59,8 +82,11 @@ class RewritingProxy:
             first = upstream.recv(65536)
             if not first:
                 return
+            status = int(first.split(b" ", 2)[1])
             with self._lock:
-                self.requests.append((method, target, int(first.split(b" ", 2)[1])))
+                self.requests.append(("EVENTS" if events else method, target, status))
+                if events or upgrade:
+                    self._live.add(client)
             client.sendall(first)
             self._pipe(upstream, client)
         except OSError:
