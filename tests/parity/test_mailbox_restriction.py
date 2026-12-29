@@ -87,6 +87,9 @@ class Server:
             "AuthenticationRequired": True,
             "SmtpAllowAnyCredentials": False,
             "DeliverMessagesToUsersDefaultMailbox": False,
+            # Grammar routes are only checked for access here. The default checker prepares
+            # its scanner on first use, which can outlast the request timeout.
+            "GrammarChecker": "Harper",
             "Users": USERS,
             "Mailboxes": [
                 {"Name": "Shop", "Recipients": "*@shop.test"},
