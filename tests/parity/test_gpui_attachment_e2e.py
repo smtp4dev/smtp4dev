@@ -126,14 +126,20 @@ def change_settings_elsewhere(url, page, settings=None):
     time.sleep(1)
 
 
-def actual_smtp_port(log_path):
-    """Configured port is 0 in /api/Server parity mode; read the bound port from the log."""
+def logged_smtp_ports(log_path):
+    """The port of every SMTP listener the server has started, oldest first."""
     import re
     text = Path(log_path).read_text(encoding="utf-8", errors="replace")
-    matches = re.findall(r"SMTP Server is listening on port (\d+)", text)
-    if not matches:
+    return [int(port) for port in re.findall(r"SMTP Server is listening on port (\d+)", text)]
+
+
+def actual_smtp_port(log_path):
+    """Configured port is 0 in /api/Server parity mode; read the bound port from the log."""
+    ports = logged_smtp_ports(log_path)
+    if not ports:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
         raise RuntimeError(f"Could not find bound SMTP port in {log_path}: {text[-1000:]}")
-    return int(matches[-1])
+    return ports[-1]
 
 
 def start_server(exe, cwd, label, temp, relay_port, web_port=None):
@@ -347,6 +353,7 @@ def main():
             wait_e2e(page, lambda s: s.get("nav") == "settings" and s.get("settingsFetching") is False and bool(s.get("hostNameValue")), timeout=20, description="settings loaded")
             e2e_command(page, {"cmd": "set_settings_field", "key": "hostName", "value": expected_host})
             wait_e2e(page, lambda s: s.get("hostNameValue") == expected_host and s.get("settingsDirty") is True, timeout=10, description="hostname edited")
+            listeners_before_save = len(logged_smtp_ports(rust_log_path))
             e2e_command(page, {"cmd": "save_settings"})
             deadline = time.time() + 15
             rust_updated = {}
@@ -374,6 +381,12 @@ def main():
                 "GPUI settings save writes the user settings path inside --baseappdatapath",
                 saved_settings_json.get("ServerOptions", {}).get("HostName") == expected_host,
                 f"{saved_settings}: {saved_settings_json.get('ServerOptions', {}).get('HostName')!r}",
+            )
+
+            # With --smtpport=0 the restarted listener has a new port: wait for it to be logged.
+            wait_until(
+                lambda: len(logged_smtp_ports(rust_log_path)) > listeners_before_save,
+                timeout=60, description="SMTP listener restarted after the settings save",
             )
 
             detail_subject = "GPUI browser detail E2E"
