@@ -7,12 +7,17 @@ using Wasmtime;
 
 namespace Rnwood.Smtp4dev.Server
 {
+    public interface IHarperScanner : IDisposable
+    {
+        Task<string> ScanAsync(string text, string dialect, CancellationToken cancellationToken = default);
+    }
+
     /// <summary>
     /// Runs the Harper grammar checker compiled to wasm32-wasip1 in-process with Wasmtime.
     /// One compiled Engine, Module and Linker are shared; each check gets a fresh WASI store
     /// and temporary stdio files.
     /// </summary>
-    public sealed class WasmHarperScanner : IDisposable
+    public sealed class WasmHarperScanner : IHarperScanner
     {
         private readonly Engine engine;
         private readonly Module module;

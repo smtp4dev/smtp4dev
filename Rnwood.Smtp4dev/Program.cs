@@ -56,6 +56,9 @@ namespace Rnwood.Smtp4dev
 
         public static async Task Main(string[] args)
         {
+            // Sets an environment variable for the compiler of the scanners, so is done before other threads start
+            Server.WasmtimeNativeLibrary.EnsureInitialized();
+
             // Register encoding provider for legacy code pages (ISO-8859-8-i, ISO-8859-1, cp1252, etc.)
             // This must be done before any encoding operations occur
             System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);

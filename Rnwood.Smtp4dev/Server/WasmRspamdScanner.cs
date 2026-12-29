@@ -19,11 +19,16 @@ namespace Rnwood.Smtp4dev.Server
         public string QueueId { get; init; } = "";
     }
 
+    public interface IRspamdScanner : IDisposable
+    {
+        Task<string> ScanAsync(RspamdWasmScanRequest request, CancellationToken cancellationToken = default);
+    }
+
     /// <summary>
     /// Runs the Rspamd wasm32-wasip1 scanner in-process with Wasmtime. One compiled Engine,
     /// Module and Linker are shared; each scan gets a fresh WASI store and temporary stdio files.
     /// </summary>
-    public sealed class WasmRspamdScanner : IDisposable
+    public sealed class WasmRspamdScanner : IRspamdScanner
     {
         private readonly Engine engine;
         private readonly Module module;
