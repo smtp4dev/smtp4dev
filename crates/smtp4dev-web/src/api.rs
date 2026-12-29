@@ -1107,13 +1107,15 @@ pub async fn messages_folders(State(state): State<Arc<AppState>>, Query(q): Quer
     tag = "Messages",
     operation_id = "Messages_ImportMessage",
     params(
-        ("mailboxName" = Option<String>, Query, description = "Target mailbox (default: Default)"),
+        ("mailboxName" = Option<String>, Query, description = "Target mailbox (default: Default). Created if it does not exist"),
+        ("folderName" = Option<String>, Query, description = "Existing folder of the mailbox to import into (default: INBOX)"),
     ),
     request_body(content = String, description = "Raw RFC 822 EML message", content_type = "message/rfc822"),
     responses(
         (status = 200, description = "Imported message UUID", body = Uuid, content_type = "application/json"),
         (status = 400, description = "Invalid or empty EML", body = String, content_type = "text/plain"),
         (status = 401, description = "Authentication required when WebAuthenticationRequired is enabled"),
+        (status = 404, description = "The folder does not exist in the mailbox", body = String, content_type = "text/plain"),
         (status = 415, description = "Content-Type must be message/rfc822"),
         (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
     ),
@@ -1130,13 +1132,20 @@ pub async fn messages_import(State(state): State<Arc<AppState>>, Query(q): Query
     };
     if body.is_empty() { return status_text(StatusCode::BAD_REQUEST, "EML content is empty"); }
     let mailbox_name = qget(&q, "mailboxName", "Default").to_string();
-    match import_eml(&state, &body, &mailbox_name).await {
-        Ok(id) => json_resp(&id),
+    let folder_name = match qget(&q, "folderName", "") {
+        "" => "INBOX",
+        name if name.eq_ignore_ascii_case("INBOX") => "INBOX",
+        name => name,
+    };
+    match import_eml(&state, &body, &mailbox_name, folder_name).await {
+        Ok(Some(id)) => json_resp(&id),
+        Ok(None) => status_text(StatusCode::NOT_FOUND, format!("Folder '{folder_name}' does not exist in mailbox '{mailbox_name}'")),
         Err(e) => status_text(StatusCode::BAD_REQUEST, format!("Failed to import EML: {e}")),
     }
 }
 
-async fn import_eml(state: &Arc<AppState>, raw: &[u8], mailbox_name: &str) -> Result<Uuid> {
+/// Returns `None`, having stored nothing, if the mailbox has no such folder.
+async fn import_eml(state: &Arc<AppState>, raw: &[u8], mailbox_name: &str, folder_name: &str) -> Result<Option<Uuid>> {
     let parsed = mailparse::parse_mail(raw).map_err(|e| anyhow!("{e}"))?;
     let mut recipients: Vec<String> = Vec::new();
     for key in ["To", "Cc", "Bcc"] {
@@ -1158,14 +1167,12 @@ async fn import_eml(state: &Arc<AppState>, raw: &[u8], mailbox_name: &str) -> Re
         }
         "imported@localhost".to_string()
     }).unwrap_or_else(|| "imported@localhost".into());
-    let mailbox_owned = mailbox_name.to_string();
-    let mb_name = mailbox_owned.clone();
-    let mb = state.db.run(move |db| db.ensure_mailbox_and_folders(&mb_name)).await?;
-    let inbox_name = mailbox_owned.clone();
-    let inbox = state.db.run(move |db| db.ensure_folder(&inbox_name, "INBOX")).await?;
+    let mb_name = mailbox_name.to_string();
+    let wanted = folder_name.to_string();
+    let Some(folder) = state.db.run(move |db| db.import_folder(&mb_name, &wanted)).await? else { return Ok(None) };
     let mut msg = mime::convert_message(raw, Some(&from), &recipients, &recipients, false, true, false, chrono::Utc::now())?;
-    msg.mailbox_id = mb.id;
-    msg.mailbox_folder_id = Some(inbox.id);
+    msg.mailbox_id = folder.mailbox_id;
+    msg.mailbox_folder_id = Some(folder.id);
     msg.is_unread = true;
     msg.analysis_status = Some("pending".into());
     let keep = state.server_options().await.number_of_messages_to_keep;
@@ -1173,7 +1180,7 @@ async fn import_eml(state: &Arc<AppState>, raw: &[u8], mailbox_name: &str) -> Re
     state.notify("messageschanged", vec![json!(mailbox_name)]);
     state.notify("folderschanged", vec![json!(mailbox_name)]);
     state.analysis_queue.enqueue(inserted.id, false);
-    Ok(inserted.id)
+    Ok(Some(inserted.id))
 }
 
 struct SendInput {
@@ -1840,6 +1847,52 @@ fn apply_reference_schema_names(value: &mut Value) {
         }
     }
     rewrite_refs(value);
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use smtp4dev_core::config::{load_settings, parse_cli};
+
+    async fn import(state: &Arc<AppState>, query: &[(&str, &str)]) -> StatusCode {
+        let query = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let request = Request::builder()
+            .header(header::CONTENT_TYPE, "message/rfc822")
+            .body(axum::body::Body::from("From: a@example.com\r\nTo: b@example.com\r\nSubject: s\r\n\r\nbody\r\n"))
+            .unwrap();
+        messages_import(State(state.clone()), Query(query), request).await.status()
+    }
+
+    fn unread(state: &AppState, mailbox: &str) -> Vec<(String, i32)> {
+        let mut counts = state.db.unread_counts(Some(mailbox)).unwrap();
+        counts.remove(mailbox).unwrap_or_default().into_iter().collect()
+    }
+
+    #[tokio::test]
+    async fn imports_into_the_requested_folder_only_if_it_exists() {
+        let data_dir = std::env::temp_dir().join(format!("smtp4dev-import-{}", Uuid::new_v4()));
+        let args = [format!("--baseappdatapath={}", data_dir.display()), "--db=".to_string(), "--nousersettings".to_string()];
+        let settings = load_settings(&parse_cli(&args, false), None, false).unwrap();
+        let state = AppState::new(settings, false, Default::default(), false, false).await.unwrap();
+        state.db.create_folder("Default", "Projects/2026").unwrap();
+
+        for query in [&[][..], &[("folderName", "")], &[("folderName", "inbox")], &[("folderName", "Sent")], &[("folderName", "Projects/2026")]] {
+            assert_eq!(import(&state, query).await, StatusCode::OK, "{query:?}");
+        }
+        let expected = vec![("INBOX".to_string(), 3), ("Projects/2026".to_string(), 1), ("Sent".to_string(), 1)];
+        assert_eq!(unread(&state, "Default"), expected);
+
+        assert_eq!(import(&state, &[("folderName", "Missing")]).await, StatusCode::NOT_FOUND);
+        assert_eq!(import(&state, &[("folderName", "sent")]).await, StatusCode::NOT_FOUND);
+        assert_eq!(import(&state, &[("mailboxName", "New"), ("folderName", "Missing")]).await, StatusCode::NOT_FOUND);
+        assert_eq!(unread(&state, "Default"), expected);
+        assert!(state.db.folders("Default").unwrap().iter().all(|f| f.name.as_deref() != Some("Missing")));
+        assert!(state.db.mailbox("New").unwrap().is_none());
+
+        assert_eq!(import(&state, &[("mailboxName", "New"), ("folderName", "Archive")]).await, StatusCode::OK);
+        assert_eq!(unread(&state, "New"), vec![("Archive".to_string(), 1)]);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
 }
 
 #[cfg(test)]

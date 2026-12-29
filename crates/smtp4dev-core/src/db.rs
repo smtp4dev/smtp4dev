@@ -3,7 +3,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +38,8 @@ pub const MIGRATIONS: &[&str] = &[
     "20250910000000_AddMailboxFolders",
     "20250912000000_AddMimeMetadataAndBodyText",
     "20261103111652_EnforceUniqueMailboxFolderNames",
+    // Must stay in step with the 3.x migration in smtp4dev/smtp4dev#2179.
+    "20261210072101_AddMessageListIndexes",
     "20261224093654_AddRspamdSpamScoring",
     "20261224175326_AddSpamScoringDetails",
     "20261224182406_AddSpamThresholds",
@@ -125,9 +127,14 @@ CREATE TABLE IF NOT EXISTS "__EFMigrationsLock" (
     "Timestamp" TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS "IX_MessageRelays_MessageId" ON "MessageRelays" ("MessageId");
-CREATE INDEX IF NOT EXISTS "IX_Messages_MailboxFolderId" ON "Messages" ("MailboxFolderId");
-CREATE INDEX IF NOT EXISTS "IX_Messages_MailboxId" ON "Messages" ("MailboxId");
 CREATE INDEX IF NOT EXISTS "IX_Messages_SessionId" ON "Messages" ("SessionId");
+"#;
+
+const MESSAGE_LIST_INDEXES_SQL: &str = r#"
+DROP INDEX IF EXISTS "IX_Messages_MailboxFolderId";
+DROP INDEX IF EXISTS "IX_Messages_MailboxId";
+CREATE INDEX IF NOT EXISTS "IX_Messages_MailboxFolderId_ReceivedDate" ON "Messages" ("MailboxFolderId", "ReceivedDate");
+CREATE INDEX IF NOT EXISTS "IX_Messages_MailboxId_ReceivedDate" ON "Messages" ("MailboxId", "ReceivedDate");
 "#;
 
 #[derive(Debug, Clone, Default)]
@@ -221,6 +228,9 @@ pub struct SessionDb {
     pub session_error_type: Option<i32>,
     pub has_bare_line_feed: bool,
 }
+
+/// Folders a newly created mailbox gets.
+const NEW_MAILBOX_FOLDERS: &[&str] = &["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"];
 
 #[derive(Debug, Clone)]
 pub struct MessageQuery {
@@ -394,6 +404,9 @@ impl Database {
             tx.execute_batch(
                 "DROP INDEX IF EXISTS \"IX_MailboxFolders_MailboxId\";\nCREATE UNIQUE INDEX IF NOT EXISTS \"IX_MailboxFolders_MailboxId_Name\" ON \"MailboxFolders\" (\"MailboxId\", \"Name\");",
             )?;
+            // Final state after AddMessageListIndexes. Runs after ensure_columns
+            // so that the indexed columns exist in very old databases.
+            tx.execute_batch(MESSAGE_LIST_INDEXES_SQL)?;
             for m in MIGRATIONS {
                 if !existing.contains(*m) {
                     tx.execute(
@@ -536,7 +549,7 @@ impl Database {
         // Existing/upgraded mailboxes keep their exact folder set (the 3.x
         // database has INBOX and Sent only), so upgrades preserve folders.
         let default_folders: &[&str] = if is_new {
-            &["INBOX", "Sent", "Drafts", "Trash", "Junk", "Archive"]
+            NEW_MAILBOX_FOLDERS
         } else {
             &["INBOX", "Sent"]
         };
@@ -650,6 +663,24 @@ impl Database {
         Ok(MailboxFolderRecord { id, name: Some(folder_name.to_string()), mailbox_id: mb.id })
     }
 
+    /// The folder an EML import goes into, or `None` if the mailbox has no such
+    /// folder, in which case nothing is created. INBOX and Sent belong to every
+    /// mailbox, and an unknown mailbox is created with the usual folders.
+    pub fn import_folder(&self, mailbox_name: &str, folder_name: &str) -> Result<Option<MailboxFolderRecord>> {
+        let exists = match self.mailbox(mailbox_name)? {
+            Some(mb) => ["INBOX", "Sent"].contains(&folder_name) || mb.folders.iter().any(|f| f.name.as_deref() == Some(folder_name)),
+            None => NEW_MAILBOX_FOLDERS.contains(&folder_name),
+        };
+        if !exists {
+            return Ok(None);
+        }
+        let folders = self.ensure_mailbox_and_folders(mailbox_name)?.folders;
+        let exact = folders.iter().find(|f| f.name.as_deref() == Some(folder_name));
+        Ok(exact
+            .or_else(|| folders.iter().find(|f| f.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(folder_name))))
+            .cloned())
+    }
+
     pub fn next_imap_uid_preview(&self) -> Result<i64> {
         let conn = self.read_conn();
         let last: i64 = conn.query_row("SELECT \"LastUid\" FROM \"ImapState\" LIMIT 1", [], |r| r.get(0)).optional()?.unwrap_or(1);
@@ -735,43 +766,33 @@ impl Database {
         let search_term = q.search_terms.clone().unwrap_or_default();
         // Reference GetSummaries searches Subject/From/To/MimeMetadata/BodyText
         // using case-insensitive literal Contains (not DeliveredTo or raw Data).
-        let search_sql = if has_search {
-            " AND (instr(lower(coalesce(m.\"Subject\",'')), lower(?3)) > 0 OR instr(lower(coalesce(m.\"From\",'')), lower(?3)) > 0 OR instr(lower(coalesce(m.\"To\",'')), lower(?3)) > 0 OR instr(lower(coalesce(m.\"MimeMetadata\",'')), lower(?3)) > 0 OR instr(lower(coalesce(m.\"BodyText\",'')), lower(?3)) > 0)"
-        } else {
-            ""
-        };
-        let filter_sql = format!("WHERE mb.\"Name\" = ?1 AND mf.\"Name\" = ?2{search_sql}");
-        let from_sql = "FROM \"Messages\" m JOIN \"Mailboxes\" mb ON mb.\"Id\" = m.\"MailboxId\" JOIN \"MailboxFolders\" mf ON mf.\"Id\" = m.\"MailboxFolderId\"";
-        let count: i32 = if has_search {
-            conn.query_row(&format!("SELECT COUNT(*) {from_sql} {filter_sql}"), params![q.mailbox_name, q.folder_name, search_term], |r| r.get(0))?
-        } else {
-            conn.query_row(&format!("SELECT COUNT(*) {from_sql} {filter_sql}"), params![q.mailbox_name, q.folder_name], |r| r.get(0))?
-        };
+        let folder_ids = folder_ids(&conn, &q.mailbox_name, &q.folder_name)?;
+        if folder_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut values: Vec<Value> = Vec::new();
+        let mut filter_sql = format!("WHERE {}", folder_filter(&folder_ids, &mut values));
+        if has_search {
+            values.push(search_term.into());
+            let n = values.len();
+            filter_sql.push_str(&format!(" AND (instr(lower(coalesce(m.\"Subject\",'')), lower(?{n})) > 0 OR instr(lower(coalesce(m.\"From\",'')), lower(?{n})) > 0 OR instr(lower(coalesce(m.\"To\",'')), lower(?{n})) > 0 OR instr(lower(coalesce(m.\"MimeMetadata\",'')), lower(?{n})) > 0 OR instr(lower(coalesce(m.\"BodyText\",'')), lower(?{n})) > 0)"));
+        }
+        let count: i32 = conn.query_row(&format!("SELECT COUNT(*) FROM \"Messages\" m {filter_sql}"), params_from_iter(&values), |r| r.get(0))?;
         let page = q.page.max(1);
         let size = q.page_size.clamp(1, MAX_PAGE_SIZE);
         let offset = (i64::from(page) - 1).saturating_mul(i64::from(size));
-        let summary_select = message_summary_select();
-        let messages: Vec<MessageDb> = if has_search {
-            let sql = format!(
-                "{} {filter_sql} ORDER BY {sort_col} {dir}, m.\"ImapUid\" {dir} LIMIT ?4 OFFSET ?5",
-                summary_select
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![q.mailbox_name, q.folder_name, search_term, size, offset], map_message_row)?;
-            let mut out = Vec::new();
-            for r in rows { out.push(r??); }
-            out
-        } else {
-            let sql = format!(
-                "{} {filter_sql} ORDER BY {sort_col} {dir}, m.\"ImapUid\" {dir} LIMIT ?3 OFFSET ?4",
-                summary_select
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![q.mailbox_name, q.folder_name, size, offset], map_message_row)?;
-            let mut out = Vec::new();
-            for r in rows { out.push(r??); }
-            out
-        };
+        values.push(i64::from(size).into());
+        values.push(offset.into());
+        let sql = format!(
+            "{} {filter_sql} ORDER BY {sort_col} {dir}, m.\"ImapUid\" {dir} LIMIT ?{} OFFSET ?{}",
+            message_summary_select(),
+            values.len() - 1,
+            values.len(),
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(&values), map_message_row)?;
+        let mut messages = Vec::new();
+        for r in rows { messages.push(r??); }
         Ok((messages, count))
     }
 
@@ -780,7 +801,10 @@ impl Database {
         let limit = page_size.clamp(0, MAX_PAGE_SIZE) as i64;
         if limit == 0 { return Ok(Vec::new()); }
         let summary_select = message_summary_select();
-        let inbox_clause = "mb.\"Name\" = ?1 AND m.\"MailboxFolderId\" = (SELECT f.\"Id\" FROM \"MailboxFolders\" f JOIN \"Mailboxes\" x ON x.\"Id\"=f.\"MailboxId\" WHERE x.\"Name\"=?1 AND f.\"Name\"='INBOX')";
+        let folder_ids = folder_ids(&conn, mailbox, "INBOX")?;
+        if folder_ids.is_empty() { return Ok(Vec::new()); }
+        let mut values: Vec<Value> = Vec::new();
+        let inbox_clause = folder_filter(&folder_ids, &mut values);
         let cutoff: Option<(String, i64)> = if let Some(id) = last_seen {
             conn.query_row(
                 "SELECT \"ReceivedDate\", \"ImapUid\" FROM \"Messages\" WHERE \"Id\" = ?1",
@@ -794,24 +818,30 @@ impl Database {
         if let Some((cut_date, cut_uid)) = cutoff {
             // Fetch only rows at/after the last-seen position, newest first, and
             // stop at the last-seen row, matching the reference TakeWhile.
+            values.extend([cut_date.into(), cut_uid.into(), limit.into()]);
+            let n = values.len();
+            let (date, uid) = (n - 2, n - 1);
+            // The leading >= lets SQLite stop at the cutoff in the index.
             let sql = format!(
-                "{} WHERE {inbox_clause} AND (m.\"ReceivedDate\" > ?2 OR (m.\"ReceivedDate\" = ?2 AND m.\"ImapUid\" >= ?3)) ORDER BY m.\"ReceivedDate\" DESC, m.\"ImapUid\" DESC LIMIT ?4",
+                "{} WHERE {inbox_clause} AND m.\"ReceivedDate\" >= ?{date} AND (m.\"ReceivedDate\" > ?{date} OR m.\"ImapUid\" >= ?{uid}) ORDER BY m.\"ReceivedDate\" DESC, m.\"ImapUid\" DESC LIMIT ?{n}",
                 summary_select
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![mailbox, cut_date, cut_uid, limit], map_message_row)?;
+            let rows = stmt.query_map(params_from_iter(&values), map_message_row)?;
             for r in rows {
                 let m = r??;
                 if Some(m.id) == last_seen { break; }
                 out.push(m);
             }
         } else {
+            values.push(limit.into());
             let sql = format!(
-                "{} WHERE {inbox_clause} ORDER BY m.\"ReceivedDate\" DESC, m.\"ImapUid\" DESC LIMIT ?2",
-                summary_select
+                "{} WHERE {inbox_clause} ORDER BY m.\"ReceivedDate\" DESC, m.\"ImapUid\" DESC LIMIT ?{}",
+                summary_select,
+                values.len(),
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![mailbox, limit], map_message_row)?;
+            let rows = stmt.query_map(params_from_iter(&values), map_message_row)?;
             for r in rows { out.push(r??); }
         }
         Ok(out)
@@ -1374,6 +1404,30 @@ fn map_session_row(row: &Row<'_>) -> rusqlite::Result<Result<SessionDb>> {
         })
     })();
     Ok(result)
+}
+
+/// IDs of the folders with this name in mailboxes with this name. Filtering
+/// messages by folder ID, rather than joining on the names, lets SQLite read a
+/// page from the (MailboxFolderId, ReceivedDate) index instead of sorting every
+/// message row (and reading past every stored message body) first.
+/// Mailbox names are not unique in the schema, so there can be more than one.
+fn folder_ids(conn: &Connection, mailbox: &str, folder: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT f.\"Id\" FROM \"MailboxFolders\" f JOIN \"Mailboxes\" mb ON mb.\"Id\" = f.\"MailboxId\" WHERE mb.\"Name\" = ?1 AND f.\"Name\" = ?2")?;
+    let rows = stmt.query_map(params![mailbox, folder], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+}
+
+/// A WHERE condition on `m` for the given folders, appending its parameters.
+/// A single folder uses plain equality so that rows arrive in index order.
+fn folder_filter(folder_ids: &[String], values: &mut Vec<Value>) -> String {
+    let placeholders: Vec<String> = folder_ids.iter().map(|id| {
+        values.push(id.clone().into());
+        format!("?{}", values.len())
+    }).collect();
+    match placeholders.as_slice() {
+        [one] => format!("m.\"MailboxFolderId\" = {one}"),
+        many => format!("m.\"MailboxFolderId\" IN ({})", many.join(", ")),
+    }
 }
 
 fn applied_set(conn: &Connection) -> Result<std::collections::HashSet<String>> {
