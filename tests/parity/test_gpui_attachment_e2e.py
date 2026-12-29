@@ -109,6 +109,23 @@ def get_server_settings(url):
         return json.loads(response.read().decode("utf-8"))
 
 
+def change_settings_elsewhere(url, page, settings=None):
+    """Saves settings (by default the current ones) as another client would, and
+    returns once the UI has fetched them again."""
+    fetches = "performance.getEntriesByType('resource').filter(e=>e.name.endsWith('/api/Server')).length"
+    before = page.evaluate(fetches)
+    request = urllib.request.Request(
+        url + "/api/Server",
+        data=json.dumps(settings or get_server_settings(url)).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        response.read()
+    wait_until(lambda: page.evaluate(fetches) > before, timeout=30, description="UI refetching settings")
+    time.sleep(1)
+
+
 def actual_smtp_port(log_path):
     """Configured port is 0 in /api/Server parity mode; read the bound port from the log."""
     import re
@@ -341,6 +358,8 @@ def main():
                 except Exception:
                     pass
                 time.sleep(0.25)
+            # The save also restarts the listeners, after the new value is visible.
+            wait_e2e(page, lambda s: s.get("settingsSaving") is False, timeout=60, description="settings save finished")
             check(
                 "GPUI settings save persists the host name to the running server",
                 rust_updated.get("hostName") == expected_host,
@@ -595,6 +614,7 @@ def main():
                 except Exception:
                     pass
                 time.sleep(0.25)
+            wait_e2e(page, lambda s: s.get("settingsSaving") is False, timeout=60, description="users save finished")
             alice = next((u for u in saved_users if u.get("username") == "alice"), None)
             check(
                 "GPUI Users tab saves the structured user row",
@@ -647,6 +667,8 @@ def main():
             page.type_text("X-Support")
             page.click(900, 696)  # Header filter Pattern field
             page.type_text("*ticket*")
+            # What has been typed but not saved must survive this.
+            change_settings_elsewhere(rust_url, page)
             (Path(tempfile.gettempdir()) / "gpui-settings-mailboxes-e2e.png").write_bytes(
                 base64.b64decode(page.call("Page.captureScreenshot", {"format": "png"})["data"])
             )
@@ -669,6 +691,17 @@ def main():
                 and support.get("headerFilters") == [{"header": "X-Support", "pattern": "*ticket*"}],
                 repr(support),
             )
+
+            # A form with nothing unsaved still follows changes made elsewhere.
+            wait_e2e(page, lambda s: s.get("settingsSaving") is False, timeout=60, description="mailbox save finished")
+            changed = dict(get_server_settings(rust_url), numberOfMessagesToKeep=123)
+            change_settings_elsewhere(rust_url, page, changed)
+            try:
+                wait_e2e(page, lambda s: str(s.get("numberOfMessagesToKeepValue")) == "123", timeout=20, description="untouched form refreshed")
+                refreshed = True
+            except TimeoutError:
+                refreshed = False
+            check("GPUI settings form without edits follows a change made elsewhere", refreshed, repr(e2e_state(page).get("numberOfMessagesToKeepValue")))
 
             rust_web_port = urllib.parse.urlparse(rust_url).port
             rust_proc.terminate()

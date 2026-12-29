@@ -382,6 +382,8 @@ pub struct DesktopApp {
     pub settings_error: Option<String>,
     pub settings_dirty: bool,
     pub pending_settings: Option<Value>,
+    /// The settings form as it was last filled or submitted; see `settings_form`.
+    pub settings_baseline: Option<Value>,
     pub settings_scroll: ScrollHandle,
     pub settings_nav_scroll: ScrollHandle,
     pub nav_scroll: ScrollHandle,
@@ -666,6 +668,7 @@ impl DesktopApp {
             settings_error: None,
             settings_dirty: false,
             pending_settings: None,
+            settings_baseline: None,
             settings_scroll: ScrollHandle::new(),
             settings_nav_scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
@@ -873,7 +876,7 @@ impl DesktopApp {
                     let new_sanitize = !v.get("disableMessageSanitisation").and_then(Value::as_bool).unwrap_or(false);
                     let changed = new_sanitize != self.html_sanitize_enabled;
                     self.html_sanitize_enabled = new_sanitize;
-                    self.apply_server_dto(&v);
+                    self.apply_server_dto(&v, cx);
                     self.server = v;
                     self.enforce_mailbox_restriction(cx);
                     if changed && !self.html_body.is_empty() {
@@ -1181,7 +1184,7 @@ impl DesktopApp {
                 self.settings_saving = false;
                 match res {
                     Ok(v) => {
-                        self.apply_server_dto(&v);
+                        self.apply_server_dto(&v, cx);
                         self.server = v;
                         self.settings_error = None;
                         self.pending_toast = Some((true, "Settings saved".into(), "Server settings were updated.".into()));
@@ -1196,7 +1199,7 @@ impl DesktopApp {
             }
             Msg::ServerRunning(res) => match res {
                 Ok(v) => {
-                    self.apply_server_dto(&v);
+                    self.apply_server_dto(&v, cx);
                     self.server = v;
                 }
                 Err(e) => {
@@ -1377,19 +1380,36 @@ impl DesktopApp {
         self.settings_locked.values().any(|reason| reason.to_ascii_lowercase().contains("running in a container"))
     }
 
-    fn apply_server_dto(&mut self, v: &Value) {
+    fn apply_server_dto(&mut self, v: &Value, cx: &App) {
         self.settings_editable = sbool(v, "settingsAreEditable");
         self.settings_locked = v
             .get("lockedSettings")
             .and_then(Value::as_object)
             .map(|o| o.iter().map(|(k, val)| (k.clone(), val.as_str().unwrap_or("").to_string())).collect())
             .unwrap_or_default();
-        self.settings = v.clone();
-        self.pending_settings = Some(v.clone());
+        // The server sends settings again whenever they change, including
+        // while an earlier save is still finishing. Do not replace what the
+        // user has entered and not yet saved.
+        if self.has_unsaved_settings(cx) {
+            if let (Some(form), Some(running)) = (self.settings.as_object_mut(), v.get("isRunning")) {
+                form.insert("isRunning".into(), running.clone());
+            }
+        } else {
+            self.settings = v.clone();
+            self.pending_settings = Some(v.clone());
+        }
         #[cfg(any(windows, target_os = "macos"))]
         if v.get("desktopMinimiseToTrayIcon").is_some() {
             crate::tray::set_minimise_to_tray(sbool(v, "desktopMinimiseToTrayIcon"));
         }
+    }
+
+    fn has_unsaved_settings(&self, cx: &App) -> bool {
+        // A fill which has not happened yet leaves nothing to lose.
+        self.pending_settings.is_none()
+            && self.settings_baseline.as_ref().is_some_and(|baseline| {
+                self.settings_dirty || *baseline != settings::settings_form(self, cx)
+            })
     }
 
     pub(crate) fn effective_dark_mode(&self) -> bool {
@@ -2622,6 +2642,7 @@ impl DesktopApp {
                     self.settings_error = None;
                     self.settings_field_errors.clear();
                     self.settings_dirty = false;
+                    self.settings_baseline = None;
                     self.settings_fetching = true;
                     let api = self.api.clone();
                     let tx = self.tx.clone();
@@ -2706,6 +2727,7 @@ impl DesktopApp {
         state.insert("settingsTab".into(), json!(self.settings_tab.to_string()));
         state.insert("settingsDirty".into(), json!(self.settings_dirty));
         state.insert("settingsFetching".into(), json!(self.settings_fetching));
+        state.insert("settingsSaving".into(), json!(self.settings_saving));
         state.insert("settingsError".into(), json!(self.settings_error));
         state.insert("settingsFieldErrors".into(), json!(self.settings_field_errors));
         state.insert("focusedSettingsField".into(), json!(self.e2e_last_focused_settings_field));
