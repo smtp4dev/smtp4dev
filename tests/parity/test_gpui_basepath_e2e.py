@@ -4,6 +4,7 @@
 Verifies that the WASM launcher derives the API/WebSocket base correctly when
 the UI is loaded from `/smtp4dev/` and `/smtp4dev/index.html`.
 """
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -56,7 +57,9 @@ def main():
             page = open_edge_target(debug_port, url)
             pages.append(page)
             ws_url = wait_gpui(page, timeout=90)
-            check(f"GPUI {label} starts and connects to {expected_ws}", ws_url == expected_ws, f"ws={ws_url!r}")
+            # SignalR clients append the connection token returned by negotiate.
+            connected = re.fullmatch(re.escape(expected_ws) + r"\?id=[0-9a-f]{32}", ws_url or "")
+            check(f"GPUI {label} starts and connects to {expected_ws}", bool(connected), f"ws={ws_url!r}")
             if label.startswith("/smtp4dev"):
                 base_uri = page.evaluate("document.baseURI")
                 icon = page.evaluate("document.querySelector('link[rel=icon]')?.href || ''")
