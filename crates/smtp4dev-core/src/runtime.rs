@@ -76,6 +76,19 @@ pub use crate::config as config_types;
 /// future is cancelled by aborting its outer task during a settings restart.
 pub(crate) struct AbortOnDrop(pub(crate) Vec<JoinHandle<()>>);
 
+impl AbortOnDrop {
+    /// Aborts the tasks and waits for them to end. An abort only asks: until the
+    /// task has ended, whatever it owns, such as a listening socket, is still open.
+    pub(crate) async fn stop(mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+        for handle in self.0.drain(..) {
+            let _ = handle.await;
+        }
+    }
+}
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         for handle in self.0.drain(..) { handle.abort(); }
@@ -454,3 +467,20 @@ async fn analyze_and_save(state: &Arc<AppState>, id: Uuid) -> Option<AnalysisSum
     Some(outcome.summary)
 }
 
+
+#[cfg(test)]
+mod abort_on_drop_tests {
+    use super::AbortOnDrop;
+
+    #[tokio::test]
+    async fn stop_returns_only_once_the_tasks_have_released_what_they_own() {
+        let owned = std::sync::Arc::new(());
+        let held = owned.clone();
+        let task = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        AbortOnDrop(vec![task]).stop().await;
+        assert_eq!(std::sync::Arc::strong_count(&owned), 1);
+    }
+}
