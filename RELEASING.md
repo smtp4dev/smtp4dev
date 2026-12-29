@@ -24,15 +24,16 @@ settings files or database files.
    hard-code an exact `3.21.x` version check must be updated.
 2. **Data compatibility** - both implementations use the same
    `%APPDATA%\smtp4dev` / `$XDG_CONFIG_HOME/smtp4dev` directory, SQLite
-   `database.db` schema, 26 EF migration history rows and
+   `database.db` schema and EF migration history, and
    `%APPDATA%\smtp4dev\appsettings.json` settings overlay. Rust adds an
    internal nullable `Messages.ImapFlags` column for persistent IMAP flags
    (`\Seen`, `\Deleted`, `\Flagged`, `\Answered`, `\Draft`, keywords) without
    adding an EF migration row; legacy databases are upgraded automatically and
    existing rows fall back to their `IsUnread` seen state. The database upgrade
    test (`tests/parity/test_db_upgrade.py`) proves a 3.20.1 database migrates
-   through Rust and is opened again by official 3.21.0 with data intact; existing
-   3.21.0 databases need no migration change. When a shared database is modified
+   through Rust and is opened again by official 3.21.0 with data intact, after
+   removing the history row for the message list index migration described
+   below. When a shared database is modified
    by 3.x after Rust (which writes only `IsUnread`), Rust reconciles `\Seen`
    from `IsUnread` on read. Brand-new Rust mailboxes have the extra IMAP
    special-use folders (`Drafts`, `Trash`, `Junk`, `Archive`) that 3.x will see
@@ -42,7 +43,13 @@ settings files or database files.
    environment variables (`ServerOptions__*`, `RelayOptions__*`,
    `DesktopOptions__*`, single-underscore aliases) and all CLI options retain
    the reference names/parsing/locking rules.
-4. **Channel upgrade commands** — users run the existing commands:
+4. **Going back to 3.x** - Rust applies the
+   `20261210072101_AddMessageListIndexes` migration, which 3.21.0 does not have.
+   **Once this version has opened a database, 3.x releases without
+   [#2179](https://github.com/smtp4dev/smtp4dev/pull/2179) will refuse to open
+   it**, as will earlier 4.x builds. Back up the database before upgrading if you
+   may want to go back.
+5. **Channel upgrade commands** — users run the existing commands:
    `winget upgrade Rnwood.Smtp4dev`, `winget upgrade Rnwood.Smtp4dev.Desktop`,
    `dotnet tool update -g Rnwood.Smtp4dev`, `docker pull rnwood/smtp4dev:latest`
    (or change a pinned `:v3` compose file to `:v4` while keeping the same
@@ -130,12 +137,11 @@ Docker tags or touching WinGet.
    `-ci` pre-releases and the isolated `v4-prerelease` Docker tag; they never
    move `latest`/`v4`/`v4.0`.
 
-Before upgrading an existing 3.x installation, take the usual backup: stop
+Before upgrading an existing 3.x installation, take a backup: stop
 smtp4dev, copy `%APPDATA%\smtp4dev` (Windows), `$XDG_CONFIG_HOME/smtp4dev`
 (Linux/macOS, plus any custom `--baseappdatapath`), or snapshot the Docker
-`smtp4dev-data` volume. Restoring that directory/volume is the rollback path
-because Rust 4.x uses the same `database.db`, migration history and
-`appsettings.json` format as 3.21.0; note that saved Rust settings live in
+`smtp4dev-data` volume. Restoring that directory/volume is the rollback path:
+3.x releases without #2179 cannot open the upgraded `database.db`. Note that saved Rust settings live in
 `<baseappdatapath>/appsettings.json` when that option is used, and settings
 files are compact non-default overlays.
 

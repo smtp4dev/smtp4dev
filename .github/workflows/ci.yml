@@ -1049,7 +1049,7 @@ jobs:
           ## Checksums
           [SHA256SUMS.txt](../../releases/download/$(tag)/SHA256SUMS.txt) — SHA-256 checksums for all release archives.
 
-          **Seamless upgrade from 3.x (.NET):** keep `%APPDATA%\smtp4dev` (or `XDG_CONFIG_HOME/smtp4dev` / Docker volume) and use `winget upgrade`, `dotnet tool update -g Rnwood.Smtp4dev` or pull `rnwood/smtp4dev:latest` / `:v4`. The database schema (EF migration history) and appsettings files are shared and round-trip compatible with 3.21.0.
+          **Seamless upgrade from 3.x (.NET):** keep `%APPDATA%\smtp4dev` (or `XDG_CONFIG_HOME/smtp4dev` / Docker volume) and use `winget upgrade`, `dotnet tool update -g Rnwood.Smtp4dev` or pull `rnwood/smtp4dev:latest` / `:v4`. The database and appsettings files are shared with 3.x. Once this version has opened a database, 3.x releases without [#2179](https://github.com/smtp4dev/smtp4dev/pull/2179) will refuse to open it, so back up the database first if you may want to go back.
           '@
           $releaseNotes = $notesTemplate.Replace('$(tag)', $tag).Replace('$(version)', $env:VERSION)
 
