@@ -137,6 +137,17 @@ def main():
 
                     ref = get_server(ref_url)
                     rust = get_server(rust_url)
+                    if name == "nousersettings":
+                        # Intentional difference: 3.21.0 still saves to the default user
+                        # settings file, so compare with its --locksettings behaviour.
+                        check(
+                            f"[{name}] settings are not editable",
+                            rust.get("settingsAreEditable") is False,
+                            f"rust={rust.get('settingsAreEditable')}",
+                        )
+                        status, _ = post_server(rust_url, rust)
+                        check(f"[{name}] POST is rejected", status == 401, f"rust={status}")
+                        continue
                     check(
                         f"[{name}] settingsAreEditable matches 3.21.0",
                         ref.get("settingsAreEditable") == rust.get("settingsAreEditable"),
@@ -147,7 +158,7 @@ def main():
                     # Rust-only ServerDto extensions are locked along with all other
                     # settings when the reference is out of editable properties, but
                     # 3.21.0 does not expose them.
-                    rust_only_fields = {"imapTlsMode", "maxMessageSize", "sslProtocols", "tlsCertificate", "tlsCertificatePassword", "tlsCertificatePrivateKey", "tlsCertificateStoreThumbprint", "tlsCipherSuites", "grammarChecker", "grammarLanguage"}
+                    rust_only_fields = {"imapTlsMode", "maxMessageSize", "sslProtocols", "tlsCertificate", "tlsCertificatePassword", "tlsCertificatePrivateKey", "tlsCertificateStoreThumbprint", "tlsCipherSuites", "grammarChecker", "grammarLanguage", "restrictUsersToOwnMailbox"}
                     rust_locked_cmp = {k: v for k, v in rust_locked.items() if k not in rust_only_fields}
                     check(
                         f"[{name}] lockedSettings keys match 3.21.0",

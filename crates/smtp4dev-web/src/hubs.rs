@@ -3,10 +3,11 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderValue};
 use axum::response::Response;
+use crate::access::Access;
 use crate::api::AuthUser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use smtp4dev_core::runtime::AppState;
+use smtp4dev_core::runtime::{AppState, HubEvent};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -62,10 +63,10 @@ pub async fn negotiate(State(_state): State<Arc<AppState>>, Extension(auth): Ext
     resp
 }
 
-pub async fn websocket(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
+pub async fn websocket(State(state): State<Arc<AppState>>, Extension(auth): Extension<AuthUser>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| hub_socket(socket, state))
+        .on_upgrade(move |socket| hub_socket(socket, state, auth.0))
 }
 
 async fn send_with_timeout(
@@ -75,7 +76,25 @@ async fn send_with_timeout(
     tokio::time::timeout(Duration::from_secs(5), sender.send(message)).await.is_ok_and(|result| result.is_ok())
 }
 
-async fn hub_socket(socket: WebSocket, state: Arc<AppState>) {
+/// Whether a user may receive a notification. Unknown events are for admins only.
+fn can_receive(access: &Access, event: &HubEvent) -> bool {
+    let first = event.args.first();
+    match event.event {
+        _ if *access == Access::Full => true,
+        _ if *access == Access::Nothing => false,
+        "serverchanged" | "mailboxeschanged" => true,
+        "messageschanged" | "folderschanged" => {
+            first.and_then(Value::as_str).is_some_and(|mailbox| access.can_access_mailbox(mailbox))
+        }
+        "messageanalysischanged" => first
+            .and_then(|payload| payload.get("mailbox"))
+            .and_then(Value::as_str)
+            .is_some_and(|mailbox| access.can_access_mailbox(mailbox)),
+        _ => false,
+    }
+}
+
+async fn hub_socket(socket: WebSocket, state: Arc<AppState>, user: Option<String>) {
     let (mut sender, mut receiver) = socket.split();
     let mut events = state.subscribe();
     // SignalR JSON protocol handshake: client sends {"protocol":"json","version":1}\x1e; server responds {}.
@@ -135,6 +154,9 @@ async fn hub_socket(socket: WebSocket, state: Arc<AppState>) {
             ev = events.recv() => {
                 match ev {
                     Ok(ev) => {
+                        // Resolved per event: settings can change while connected.
+                        let access = Access::resolve(&state.settings.read().await.server, user.as_deref());
+                        if !can_receive(&access, &ev) { continue; }
                         let msg = json!({"type": 1, "target": ev.event, "arguments": ev.args});
                         let frame = format!("{}{}", serde_json::to_string(&msg).unwrap_or_default(), RS);
                         if !send_with_timeout(&mut sender, Message::Text(frame.into())).await { break; }
@@ -163,5 +185,38 @@ fn handle_client_frame(frame: &str) -> Option<String> {
         6 => None, // SignalR keepalive ping; the server does not echo it.
         7 => None, // close
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mailbox_user_receives_only_notifications_about_their_mailbox() {
+        let access = Access::Mailbox("Shop".into());
+        let event = |name: &'static str, args: Vec<Value>| HubEvent { event: name, args };
+        for allowed in [
+            event("messageschanged", vec![json!("Shop")]),
+            event("folderschanged", vec![json!("Shop")]),
+            event("messageanalysischanged", vec![json!({"mailbox": "Shop"})]),
+            event("serverchanged", vec![]),
+            event("mailboxeschanged", vec![]),
+        ] {
+            assert!(can_receive(&access, &allowed), "{}", allowed.event);
+        }
+        for refused in [
+            event("messageschanged", vec![json!("Default")]),
+            event("folderschanged", vec![]),
+            event("messageanalysischanged", vec![json!({"mailbox": null})]),
+            event("sessionschanged", vec![]),
+            event("sessionupdated", vec![json!("id")]),
+            event("serverlogreceived", vec![]),
+            event("somethingnew", vec![]),
+        ] {
+            assert!(!can_receive(&access, &refused), "{}", refused.event);
+            assert!(can_receive(&Access::Full, &refused), "{}", refused.event);
+            assert!(!can_receive(&Access::Nothing, &refused), "{}", refused.event);
+        }
     }
 }

@@ -1,4 +1,5 @@
 //! Axum REST API handlers matching smtp4dev's routes, DTOs, statuses and ETag behaviour.
+use crate::access::Access;
 use crate::server::{build_server_dto, apply_server_update};
 use anyhow::{anyhow, Context, Result};
 use axum::body::Body;
@@ -191,7 +192,7 @@ const MAX_FORM_FIELD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Sanitizes internal failures so SQLite/schema details never reach clients;
 /// the full error is logged for operators.
-fn internal_error(err: &dyn std::fmt::Display) -> Response {
+pub(crate) fn internal_error(err: &dyn std::fmt::Display) -> Response {
     tracing::error!(error = %err, "smtp4dev API internal error");
     status_text(StatusCode::INTERNAL_SERVER_ERROR, "An error occurred while processing your request.")
 }
@@ -1577,10 +1578,11 @@ pub async fn sessions_delete_all(State(state): State<Arc<AppState>>) -> Response
         (status = 500, description = "Internal server error", body = String, content_type = "text/plain"),
     ),
 )]
-pub async fn mailboxes_list(State(state): State<Arc<AppState>>) -> Response {
+pub async fn mailboxes_list(State(state): State<Arc<AppState>>, Extension(user): Extension<AuthUser>) -> Response {
+    let access = Access::resolve(&state.settings.read().await.server, user.0.as_deref());
     match state.db.run(|db| db.mailboxes()).await {
         Ok(list) => {
-            let dtos: Vec<MailboxDto> = list.into_iter().map(|m| MailboxDto { id: m.id, name: Some(m.name), mailbox_folders: Vec::new() }).collect();
+            let dtos: Vec<MailboxDto> = list.into_iter().filter(|m| access.can_access_mailbox(&m.name)).map(|m| MailboxDto { id: m.id, name: Some(m.name), mailbox_folders: Vec::new() }).collect();
             json_resp(&dtos)
         }
         Err(e) => internal_error(&e),

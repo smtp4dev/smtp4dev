@@ -2,7 +2,8 @@
 """CLI / environment / failure-path parity test against the .NET reference.
 
 Covers:
-  * help output (`--help`, `-h`, `-?`) matching Mono.Options wrapping apart from documented Rust additions (`--imaptlsmode` and added SMTP auth mechanisms)
+  * help output (`--help`, `-h`, `-?`) matching Mono.Options wrapping apart from documented Rust additions (`--imaptlsmode`, `--grammarchecker`, `--grammarlanguage`, `--restrictuserstoownmailbox` and added SMTP auth
+    mechanisms)
   * unknown arguments, positional arguments, missing option values and help+bad-arg
   * configuration conversion failures (invalid Int32/Int64/Boolean/enum values from
     CLI options and from environment variables), including the .NET exception text
@@ -99,6 +100,10 @@ def run_case(exe, cwd, args, env_extra=None, data_dir=None, timeout=30):
     return r.returncode, out, err
 
 
+# Options that v4 adds on top of 3.21.0. Any other extra option fails the help checks.
+RUST_ONLY_OPTIONS = {"--imaptlsmode=VALUE", "--grammarchecker=VALUE", "--grammarlanguage=VALUE", "--restrictuserstoownmailbox"}
+
+
 def compare_exact_case(name, args, env_extra=None, use_data=False, expect_rc=None):
     ref_dir = None
     rust_dir = None
@@ -132,7 +137,7 @@ def compare_exact_case(name, args, env_extra=None, use_data=False, expect_rc=Non
             return out
         auth_names = {"--SmtpAuthTypesNotSecure=VALUE", "--SmtpAuthTypesSecure=VALUE"}
         n_ref = strip_help_blocks(n_ref, auth_names)
-        n_rust = strip_help_blocks(n_rust, auth_names | {"--imaptlsmode=VALUE"})
+        n_rust = strip_help_blocks(n_rust, auth_names | RUST_ONLY_OPTIONS)
         n_err_ref = normalize_output(err_ref, ref_dir)
         n_err_rust = normalize_output(err_rust, rust_dir)
         # Paths inside DataDir lines should compare structurally (<DATA> replaced above).
@@ -253,6 +258,10 @@ def run_env_case():
         rust_ext = {k: rust_server.pop(k, None) for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "grammarChecker", "grammarLanguage")}
         check("Environment-bound /api/Server exposes Rust config extensions", rust_ext.get("imapTlsMode") == "None" and rust_ext.get("maxMessageSize") is None and rust_ext.get("tlsCipherSuites") == "",
               repr(rust_ext))
+        # Mailbox restriction fields, which are off unless configured.
+        restriction = (rust_server.pop("restrictUsersToOwnMailbox", None), rust_server.pop("currentUserIsAdmin", None),
+                       [user.pop("isAdmin", None) for user in rust_server.get("users", [])])
+        check("Environment-bound /api/Server leaves the mailbox restriction off", restriction == (False, True, [False]), repr(restriction))
         # Environment variables lock the users, so Rust does not return their passwords (the 3.21.0 reference does).
         check("Environment-locked users have no passwords", all(u.get("password") == "" for u in rust_server.get("users", [])), repr(rust_server.get("users")))
         for user in ref["server"].get("users", []):
@@ -301,7 +310,7 @@ def main():
     print(f"rust: {RUST_EXE}", flush=True)
 
     # Help output: Mono.Options wrapping/line count and body equality, apart from
-    # documented Rust additions (--imaptlsmode and the added SMTP auth mechanisms).
+    # documented Rust additions (RUST_ONLY_OPTIONS and the added SMTP auth mechanisms).
     def help_blocks(body):
         blocks = {}
         current = None
@@ -333,7 +342,7 @@ def main():
         changed = sorted(k for k in (set(blocks_ref) & set(blocks_rust)) if k not in intentional_help and blocks_ref[k] != blocks_rust[k])
         check(f"CLI help {label} exit status", rc_ref == rc_rust == 0, f"ref={rc_ref} rust={rc_rust}")
         check(f"CLI help {label} preserves all reference options", not missing, f"missing={missing}")
-        check(f"CLI help {label} only adds documented options", extra == ["--imaptlsmode=VALUE"], f"extra={extra}")
+        check(f"CLI help {label} only adds documented options", extra == sorted(RUST_ONLY_OPTIONS), f"extra={extra}")
         check(f"CLI help {label} unchanged option descriptions match reference", not changed and non_option_ref == non_option_rust, f"changed={changed} non_option={non_option_ref} vs {non_option_rust}")
         auth_ok = all(k in blocks_rust and all(m in " ".join(blocks_rust[k]) for m in ("ANONYMOUS", "PLAIN", "LOGIN", "CRAM-MD5", "XOAUTH2", "SCRAM-SHA-256", "SCRAM-SHA-1")) for k in intentional_help)
         check(f"CLI help {label} documents added SMTP auth mechanisms", auth_ok, f"{[blocks_rust.get(k) for k in sorted(intentional_help)]}")

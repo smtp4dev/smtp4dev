@@ -478,7 +478,7 @@ async fn native_harper_grammar_checker_finds_known_lints_without_wasm_assets() {
 async fn wasi_languagetool_scanner_checks_bundled_english_and_lists_all_languages() {
     let dir = std::env::temp_dir().join(format!("smtp4dev-lt-test-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
-    let service = smtp4dev_core::languagetool::LanguageToolService::new(&dir)
+    let service = smtp4dev_core::languagetool::LanguageToolService::new(&dir, &Default::default())
         .expect("bundled LanguageTool WASI scanner, manifest and English pack must be available");
     assert_eq!(service.languages.len(), 33);
     for lang in smtp4dev_core::languagetool::SUPPORTED_LANGUAGES {
@@ -488,8 +488,10 @@ async fn wasi_languagetool_scanner_checks_bundled_english_and_lists_all_language
     assert!(service.supports_language("fr"));
     assert!(service.supports_language("de-DE"));
     assert!(!service.supports_language("xx"));
+    assert!(!service.is_loaded(), "creating the service must not compile the scanner");
     let english = service.check("She was not been here since Monday.", "en").await.unwrap();
     assert_eq!(english.status, "complete");
+    assert!(service.is_loaded(), "the first check compiles the scanner");
     assert!(!english.lints.is_empty(), "expected an English grammar diagnostic: {english:?}");
     let unsupported = service.check("Bonjour", "xx").await;
     assert!(unsupported.is_err(), "unsupported language should return an error");
@@ -510,4 +512,26 @@ fn grammar_checker_defaults_to_languagetool_and_accepts_off() {
     assert!(smtp4dev_core::analysis::is_grammar_off("Off"));
     assert!(!smtp4dev_core::analysis::is_grammar_off("LanguageTool"));
     assert!(!smtp4dev_core::analysis::is_grammar_off("Harper"));
+}
+
+/// Compiling the bundled WASI scanners takes tens of seconds (minutes in debug
+/// builds), so it must not happen before the protocol and web listeners start.
+#[tokio::test]
+async fn startup_does_not_compile_the_wasi_scanners() {
+    let dir = std::env::temp_dir().join(format!("smtp4dev-startup-test-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let args = vec!["--nousersettings".to_string(), format!("--baseappdatapath={}", dir.display()), "--db=".to_string()];
+    let cli = smtp4dev_core::config::parse_cli(&args, false);
+    let settings = smtp4dev_core::config::load_settings(&cli, None, false).unwrap();
+    let state = smtp4dev_core::runtime::AppState::new(settings, false, Default::default(), false, false).await.unwrap();
+
+    let rspamd = state.rspamd.clone().expect("bundled Rspamd WASI runtime must be available");
+    let languagetool = state.languagetool.clone().expect("bundled LanguageTool WASI scanner must be available");
+    assert!(!rspamd.is_loaded(), "startup compiled the Rspamd scanner");
+    assert!(!languagetool.is_loaded(), "startup compiled the LanguageTool scanner");
+
+    let message = b"From: a@example.test\r\nTo: b@example.test\r\nSubject: Hello\r\n\r\nHello there.\r\n";
+    assert!(rspamd.check(message).await.unwrap().is_some());
+    assert!(rspamd.is_loaded(), "the first scan compiles the scanner");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -11,6 +11,7 @@ pub(crate) struct UserRow {
     pub password: Entity<InputState>,
     pub default_mailbox: Entity<DropdownState>,
     pub default_mailbox_value: SharedString,
+    pub is_admin: bool,
 }
 
 pub(crate) struct HeaderFilterRow {
@@ -71,6 +72,7 @@ pub(crate) const FIELDS: &[SettingsField] = &[
     SettingsField { key: "numberOfMessagesToKeep", label: "# of Messages to Keep", kind: FieldKind::Number, category: "general" },
     SettingsField { key: "numberOfSessionsToKeep", label: "# of Sessions to Keep", kind: FieldKind::Number, category: "general" },
     SettingsField { key: "webAuthenticationRequired", label: "Require Authentication (web, API)", kind: FieldKind::Bool, category: "general" },
+    SettingsField { key: "restrictUsersToOwnMailbox", label: "Restrict users to their own mailbox", kind: FieldKind::Bool, category: "general" },
     SettingsField { key: "disableMessageSanitisation", label: "Disable HTML message sanitisation on display (DANGER!)", kind: FieldKind::Bool, category: "general" },
     SettingsField { key: "disableHtmlValidation", label: "Disable HTML validation in Analysis tab", kind: FieldKind::Bool, category: "general" },
     SettingsField { key: "disableHtmlCompatibilityCheck", label: "Disable HTML compatibility checks in Analysis tab", kind: FieldKind::Bool, category: "general" },
@@ -185,6 +187,7 @@ fn field_title(key: &str) -> &'static str {
         "numberOfMessagesToKeep" => "Messages to keep",
         "numberOfSessionsToKeep" => "Sessions to keep",
         "webAuthenticationRequired" => "Require web/API authentication",
+        "restrictUsersToOwnMailbox" => "Restrict users to their own mailbox",
         "disableMessageSanitisation" => "Disable HTML sanitisation",
         "disableHtmlValidation" => "Disable HTML validation",
         "disableHtmlCompatibilityCheck" => "Disable HTML compatibility check",
@@ -240,6 +243,7 @@ fn field_description(key: &str) -> &'static str {
         "numberOfMessagesToKeep" => "Maximum number of messages retained per mailbox.",
         "numberOfSessionsToKeep" => "Maximum number of SMTP, IMAP and POP3 sessions kept in history.",
         "webAuthenticationRequired" => "Require a configured user to open the web interface, REST API and live updates.",
+        "restrictUsersToOwnMailbox" => "With web/API authentication, users not marked Admin only see their default mailbox.",
         "disableMessageSanitisation" => "DANGER: render raw message HTML without sanitising. Only enable for messages you trust.",
         "disableHtmlValidation" => "Skip HTML validation checks in the message Analysis tab.",
         "disableHtmlCompatibilityCheck" => "Skip email-client HTML compatibility checks in the message Analysis tab.",
@@ -315,6 +319,7 @@ pub(crate) fn new_user_row(window: &mut Window, cx: &mut Context<DesktopApp>) ->
         password: make_input("", "Password", true, false, window, cx),
         default_mailbox: make_dropdown(window, cx),
         default_mailbox_value: "Default".into(),
+        is_admin: false,
     }
 }
 
@@ -402,6 +407,7 @@ pub(crate) fn fill_settings_inputs(app: &mut DesktopApp, v: &Value, window: &mut
                 password: make_input(&password, if users_locked { "********" } else { "Password" }, true, users_locked, window, cx),
                 default_mailbox: make_dropdown(window, cx),
                 default_mailbox_value: if default_mailbox.is_empty() { "Default".into() } else { default_mailbox.into() },
+                is_admin: sbool(item, "isAdmin"),
             });
             let _ = default_locked;
         }
@@ -699,12 +705,20 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, Setting
             "username": username,
             "password": password,
             "defaultMailbox": default_mailbox,
+            "isAdmin": row.is_admin,
         }));
     }
     if web_auth_enabled && users.is_empty() {
         return Err(SettingsValidationError::field(
             "users",
             "You must add at least one user under 'Users' to enable this setting.",
+        ));
+    }
+    let restrict = obj.get("restrictUsersToOwnMailbox").and_then(Value::as_bool).unwrap_or(false);
+    if restrict && web_auth_enabled && !users.iter().any(|u| u["isAdmin"] == true) {
+        return Err(SettingsValidationError::field(
+            "users",
+            "Mark at least one user as Admin to restrict users to their own mailbox.",
         ));
     }
     obj.insert("users".into(), Value::Array(users));
@@ -942,7 +956,7 @@ pub(crate) fn save_settings(app: &mut DesktopApp, window: &mut Window, cx: &mut 
         return;
     }
     // User Settings are stored locally like the reference ClientSettingsManager.
-    if app.settings_tab.as_ref() == "user" {
+    if app.settings_tab.as_ref() == "user" || app.mailbox_restricted() {
         app.pending_toast = Some((true, "Settings saved".into(), "User settings were updated.".into()));
         cx.notify();
         return;
@@ -1706,6 +1720,19 @@ fn render_user_card(
                                 .child(default_select)
                                 .children(inline_field_error(mailbox_error, colors)),
                         ),
+                )
+                .child(
+                    Checkbox::new(format!("user-admin-{i}"))
+                        .label("Admin (sees every mailbox and the settings when users are restricted)")
+                        .disabled(users_locked)
+                        .checked(app.settings_users.get(i).is_some_and(|row| row.is_admin))
+                        .on_change(cx.listener(move |this, state: &CheckboxState, _, cx| {
+                            if let Some(row) = this.settings_users.get_mut(i) {
+                                row.is_admin = matches!(state, CheckboxState::Checked);
+                                this.settings_dirty = true;
+                            }
+                            cx.notify();
+                        })),
                 ),
         )
         .into_any_element()
@@ -1952,6 +1979,7 @@ fn render_section_body(
                 vec![
                     field_card_any(app, "authenticationRequired", cx),
                     field_card_any(app, "webAuthenticationRequired", cx),
+                    field_card_any(app, "restrictUsersToOwnMailbox", cx),
                 ],
             ));
             if (sbool(&app.settings, "authenticationRequired") || sbool(&app.settings, "webAuthenticationRequired")) && app.settings_users.is_empty() {
@@ -2395,7 +2423,9 @@ pub(crate) fn render_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>
     }
     let editable = app.settings_editable;
     let is_desktop = sbool(&app.settings, "isDesktopApp");
-    let mut current = app.settings_tab.to_string();
+    // Users restricted to their own mailbox only have their local preferences.
+    let restricted = app.mailbox_restricted();
+    let mut current = if restricted { "user".to_string() } else { app.settings_tab.to_string() };
     let valid_sections = ["general", "smtp", "imap", "pop3", "relay", "users", "mailboxes", "user", "desktop"];
     if !valid_sections.contains(&current.as_str()) || (current == "desktop" && !is_desktop) {
         current = "general".to_string();
@@ -2449,7 +2479,7 @@ pub(crate) fn render_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>
         let mut rows = Vec::new();
         for value in *items {
             let value = *value;
-            if value == "desktop" && !is_desktop {
+            if (value == "desktop" && !is_desktop) || (restricted && value != "user") {
                 continue;
             }
             let selected = current == value;

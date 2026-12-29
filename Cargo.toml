@@ -10,7 +10,7 @@ repository = "https://github.com/smtp4dev/smtp4dev-rust"
 
 [workspace.dependencies]
 anyhow = "1"
-axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
+axum = { version = "0.8", features = ["ws", "multipart", "macros", "http2"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -49,6 +49,34 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [profile.dev]
 debug = 1
 opt-level = 0
+
+# The WASM compiler is unusably slow unoptimised: compiling the bundled Rspamd and
+# LanguageTool scanners takes minutes, which times out tests that wait for
+# message analysis. Optimise just the compiler crates in debug builds.
+[profile.dev.package]
+cranelift-codegen = { opt-level = 3 }
+cranelift-frontend = { opt-level = 3 }
+regalloc2 = { opt-level = 3 }
+wasmparser = { opt-level = 3 }
+wasmtime-environ = { opt-level = 3 }
+wasmtime-internal-cranelift = { opt-level = 3 }
+# Likewise the JavaScript engine that runs the HTML checks: unoptimised, they
+# take over a minute for a small message.
+# The compiled-scanner cache hashes and compresses tens of megabytes.
+sha2 = { opt-level = 3 }
+zstd-safe = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+boa_ast = { opt-level = 3 }
+boa_engine = { opt-level = 3 }
+boa_gc = { opt-level = 3 }
+boa_interner = { opt-level = 3 }
+boa_parser = { opt-level = 3 }
+boa_string = { opt-level = 3 }
+regress = { opt-level = 3 }
+# And the Harper grammar checker, which otherwise can exceed its 60 s timeout.
+harper-brill = { opt-level = 3 }
+harper-core = { opt-level = 3 }
+harper-pos-utils = { opt-level = 3 }
 
 [profile.release]
 strip = true
