@@ -230,7 +230,7 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
         eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"ServerOptions": settings.server, "RelayOptions": settings.relay, "DesktopOptions": settings.desktop})).unwrap_or_default());
     }
     let all_locked = settings.server.lock_settings;
-    let editable_file = true;
+    let editable_file = settings.editable_settings_path.is_some();
     let mut locked = locked_from_cli(&cli);
     if start.is_desktop {
         // Desktop locks basePath/urls conceptually; settings editing of those fields is not exposed.
@@ -263,6 +263,17 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
             }
         }
     }
+    if settings_snapshot.restrict_users_to_own_mailbox {
+        let warn = |message: &str| state.log.warn("Rnwood.Smtp4dev.Program", message.to_string());
+        if !settings_snapshot.web_authentication_required {
+            warn("RestrictUsersToOwnMailbox has no effect on the web interface and API unless WebAuthenticationRequired is enabled.");
+        } else if !settings_snapshot.users.iter().any(|u| u.is_admin) {
+            warn("RestrictUsersToOwnMailbox is enabled but no user has IsAdmin, so nobody can access settings, sessions or the server log.");
+        }
+        if !settings_snapshot.authentication_required {
+            warn("RestrictUsersToOwnMailbox does not restrict IMAP and POP3 unless AuthenticationRequired is enabled.");
+        }
+    }
     let mut listeners = Vec::new();
     let mut base_url = String::new();
     for spec in &specs {
@@ -293,6 +304,7 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
                         if let Err(e) = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(shutdown).await { let _ = e; }
                     }
                     WebListener::Tls(listener) => {
+                        let app = app.layer(axum::Extension(smtp4dev_web::TlsConnection));
                         if let Err(e) = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(shutdown).await { let _ = e; }
                     }
                 }
