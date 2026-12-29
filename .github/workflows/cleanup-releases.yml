@@ -10,6 +10,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # The repository's default token is read-only, and deleting a release needs write.
+    permissions:
+      contents: write
     steps:
       - uses: dev-drprasad/delete-older-releases@v0.3.4
         with:
