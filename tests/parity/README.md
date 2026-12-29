@@ -263,7 +263,7 @@ python tests/parity/test_db_upgrade.py
 
 It verifies:
 
-1. An existing older-version `.NET` database (`%APPDATA%\smtp4dev\database.db`, 22 migrations, 2 messages, 3 sessions) is migrated by Rust to all 26 migrations with messages/sessions still readable/parsable.
-2. The Rust-migrated database is then opened by the current `.NET` binary and both messages and sessions remain readable (round trip).
+1. An existing older-version `.NET` database (`%APPDATA%\smtp4dev\database.db`, 22 migrations, 2 messages, 3 sessions) is migrated by Rust to all 27 migrations with messages/sessions still readable/parsable. The 27th, `20261210072101_AddMessageListIndexes`, is not in 3.21.0 (smtp4dev/smtp4dev#2179 adds it to 3.x).
+2. The Rust-migrated database is then opened by the current `.NET` binary and both messages and sessions remain readable (round trip). The test first removes the history row for the index migration, because 3.21.0 refuses to start on a migration it does not know.
 3. Fresh databases created by `.NET` and Rust have identical table sets, migrations and normalized `CREATE TABLE` SQL.
 4. The upgraded old database's table structures (columns/types/defaults/FKs/indexes via SQLite PRAGMAs) match a fresh current `.NET` database.
