@@ -166,11 +166,11 @@ namespace Rnwood.Smtp4dev.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("MailboxFolderId");
-
-                    b.HasIndex("MailboxId");
-
                     b.HasIndex("SessionId");
+
+                    b.HasIndex("MailboxFolderId", "ReceivedDate");
+
+                    b.HasIndex("MailboxId", "ReceivedDate");
 
                     b.ToTable("Messages");
                 });
