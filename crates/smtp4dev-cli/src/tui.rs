@@ -3204,6 +3204,8 @@ async fn send_compose(state: &Arc<AppState>, from: &str, to: &str, subject: &str
 
 pub async fn run_tui(app: &RunningApp) -> Result<()> {
     let console = Console::open()?;
+    // Held until the screen is released, so log lines do not draw over the UI.
+    let terminal = smtp4dev_core::serverlog::TerminalReservation::new();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<KeyEvent>();
     let stop = Arc::new(AtomicBool::new(false));
     tui_console::spawn_input(&console, tx, stop.clone());
@@ -3246,6 +3248,7 @@ pub async fn run_tui(app: &RunningApp) -> Result<()> {
     }.await;
     stop.store(true, Ordering::SeqCst);
     drop(console);
+    drop(terminal);
     result
 }
 

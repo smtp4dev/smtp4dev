@@ -106,6 +106,7 @@ smtp4dev supports many advanced features:
 ### REST API and scripting
 
 - All `/api/*` endpoints remain compatible; invalid `/api/Messages` `sortColumn` values now return `400 Bad Request` with the accepted column list instead of the old `500`. `/api/Server` additionally exposes the new IMAP TLS mode (`imapTlsMode`), `maxMessageSize`, and the shared TLS certificate/protocol/cipher settings (`tlsCertificateStoreThumbprint`, `tlsCertificate`, `tlsCertificatePrivateKey`, `tlsCertificatePassword`, `sslProtocols`, `tlsCipherSuites`) so they are editable from the shared Settings UI and persist to `appsettings.json`.
+- `PUT /api/Messages` (EML import) takes an optional `folderName` query parameter (default `INBOX`), and the web and desktop UIs import into the folder being viewed. A folder the mailbox does not have returns `404` and nothing is created or stored; `INBOX` and `Sent` belong to every mailbox. An unknown mailbox is still created.
 - Session/flag/port/Docker behavior is exposed through the existing REST DTOs; new IMAP TLS setting is exposed as `imapTlsMode` in `/api/Server` and persists in `appsettings.json` as `ImapTlsMode`.
 
 ## Configuration additions
@@ -148,7 +149,8 @@ The Rust implementation fixes several compatibility quirks deliberately. See `te
 - `/api/Version` reports the Rust 4.x build version instead of pretending to be the 3.21.0 baseline.
 - With `--baseappdatapath` (and without `--nousersettings`), settings saved through the UI/API are persisted to `<baseappdatapath>/appsettings.json`, the file startup reads, so changes survive restart; the reference writes to `%APPDATA%\smtp4dev\appsettings.json` and loses changes in that mode. Saved files are compact non-default overlays like the reference, excluding CLI/environment-only overrides such as `--recreatedb`.
 - With `--nousersettings`, the user settings file is neither loaded nor written: settings are read-only and the SMTP server cannot be started or stopped from the UI/API. The reference saves to the default user settings file in that case.
-- The database keeps the reference schema and 26 migrations plus a nullable `Messages.ImapFlags` extension column for persistent IMAP flags (no extra migration row). The RSS `\Seen` flag is reconciled with `IsUnread` when a shared database was last modified by 3.x.
+- The database keeps the reference schema and 26 migrations, adds the message-list index migration described below, and adds a nullable `Messages.ImapFlags` extension column for persistent IMAP flags (no extra migration row). The RSS `\Seen` flag is reconciled with `IsUnread` when a shared database was last modified by 3.x.
+- **Back up your database before upgrading if you may want to go back to 3.x.** Faster message lists add the `20261210072101_AddMessageListIndexes` migration, and once this version has opened a database, 3.x releases without [#2179](https://github.com/smtp4dev/smtp4dev/pull/2179) will refuse to open it.
 - Docker files set `DOTNET_RUNNING_IN_CONTAINER=true`; container ports show guidance and lock consistently (including `pop3Port`).
 - `/api/v1/swagger.json` is generated code-first with `utoipa` (paths, operation IDs, parameters, typed component schemas including reference schema names `Message2`/`Session2`/`PagedResultOf*`, request bodies, responses and Basic auth scheme) and normalized to OpenAPI 3.0.0 to match the reference document; `/api` serves embedded Swagger UI assets offline (no CDN).
 
