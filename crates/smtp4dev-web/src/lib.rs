@@ -1,5 +1,6 @@
 //! Axum web host: compatible REST API, SignalR-compatible hub, GPUI WASM UI serving and auth.
 #![recursion_limit = "512"]
+pub mod access;
 pub mod api;
 pub mod hubs;
 pub mod server;
@@ -10,9 +11,10 @@ use axum::extract::{OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, on, post, MethodFilter};
 use axum::Router;
 use base64::Engine as _;
+use smtp4dev_core::config::ServerOptions;
 use smtp4dev_core::runtime::AppState;
 use std::future::Future;
 use std::pin::Pin;
@@ -34,10 +36,13 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
 
     let (api_router, openapi_document) = api::api_openapi_router().split_for_parts();
     api::set_openapi_document(openapi_document);
-    let api_router = api_router.layer(middleware::from_fn(api_compat_middleware));
+    let api_router = api_router
+        .route_layer(middleware::from_fn_with_state(state.clone(), access::api_access_middleware))
+        .layer(middleware::from_fn(api_compat_middleware));
 
     let hub_router = Router::new().without_v07_checks()
-        .route("/hubs/notifications", get(hubs::websocket))
+        // Browsers open WebSockets with CONNECT over HTTP/2 (RFC 8441).
+        .route("/hubs/notifications", on(MethodFilter::GET.or(MethodFilter::CONNECT), hubs::websocket))
         .route("/hubs/notifications/negotiate", post(hubs::negotiate))
         .layer(middleware::from_fn_with_state(state.clone(), hub_auth_middleware));
 
@@ -68,16 +73,17 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
         .merge(hub_router);
 
     let base_trim = base_path.trim_end_matches('/');
+    let csrf_state = state.clone();
     let app = if !base_path.is_empty() && base_trim != "" {
         let routed: Router<Arc<AppState>> = Router::new().without_v07_checks()
             .nest(base_trim, inner)
             .fallback(base_redirect)
-            .layer(middleware::from_fn(csrf_middleware))
+            .layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
             .layer(middleware::from_fn(security_headers_middleware));
         routed.with_state(state)
     } else {
         inner
-            .layer(middleware::from_fn(csrf_middleware))
+            .layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
             .layer(middleware::from_fn(security_headers_middleware))
             .with_state(state)
     };
@@ -114,6 +120,14 @@ impl Service<Request> for NormalizedService {
                 if let Ok(uri) = Uri::from_parts(parts) {
                     *req.uri_mut() = uri;
                 }
+            }
+        }
+        // HTTP/2 sends `:authority` (exposed on the URI) instead of `Host`,
+        // which the origin check compares against.
+        if !req.headers().contains_key(header::HOST) {
+            let authority = req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok());
+            if let Some(authority) = authority {
+                req.headers_mut().insert(header::HOST, authority);
             }
         }
         let inner = self.inner.clone();
@@ -264,45 +278,221 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
-fn authority_of_url(value: &str) -> Option<&str> {
-    let (_, rest) = value.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    Some(authority)
+/// Request extension added by TLS listeners. An HTTP/1.1 request target carries
+/// no scheme, so only the listener knows that a request arrived over HTTPS.
+#[derive(Clone, Copy)]
+pub struct TlsConnection;
+
+/// Scheme and authority the client used to reach this server.
+fn request_target(req: &Request) -> (&str, &str) {
+    let scheme = if req.extensions().get::<TlsConnection>().is_some() {
+        "https"
+    } else {
+        req.uri().scheme_str().unwrap_or("http")
+    };
+    // HTTP/2 sends `:authority` (exposed on the URI) instead of `Host`.
+    let authority = req
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| req.headers().get(header::HOST).and_then(|value| value.to_str().ok()))
+        .unwrap_or("");
+    (scheme, authority)
 }
 
-/// Rejects browser-initiated cross-site state changes. Requests without
-/// Origin/Sec-Fetch-Site (CLI, SDK, same-host tools) remain allowed.
-async fn csrf_middleware(req: Request, next: Next) -> Response {
+fn parse_origin_url(value: &str) -> Option<url::Url> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(url)
+}
+
+fn parse_public_origin(value: &str) -> Option<url::Url> {
+    let url = parse_origin_url(value)?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn same_origin_url(candidate: &url::Url, expected: &url::Url) -> bool {
+    candidate.scheme().eq_ignore_ascii_case(expected.scheme())
+        && candidate
+            .host_str()
+            .zip(expected.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && candidate.port_or_known_default() == expected.port_or_known_default()
+}
+
+fn expected_origin(scheme: &str, host: &str, public_origin: Option<&str>) -> Option<url::Url> {
+    if let Some(public) = public_origin.map(str::trim).filter(|value| !value.is_empty()) {
+        return parse_public_origin(public);
+    }
+    if host.trim().is_empty() {
+        return None;
+    }
+    let url = url::Url::parse(&format!("{scheme}://{host}")).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(url)
+}
+
+fn browser_request_same_origin(origin_header: &str, referer_header: &str, expected: &url::Url) -> bool {
+    let candidate = if !origin_header.is_empty() { origin_header } else { referer_header };
+    if candidate.is_empty() {
+        return true;
+    }
+    let Some(candidate_url) = parse_origin_url(candidate) else {
+        return false;
+    };
+    if !same_origin_url(&candidate_url, expected) {
+        return false;
+    }
+    if !origin_header.is_empty() && !referer_header.is_empty() {
+        let Some(referer_url) = parse_origin_url(referer_header) else {
+            return false;
+        };
+        return same_origin_url(&referer_url, expected);
+    }
+    true
+}
+
+/// Decides a protected request from the headers a browser attaches to it.
+/// Page scripts cannot set `Sec-Fetch-Site`, and the browser computes it from
+/// the address it actually used, so it holds behind proxies that terminate HTTPS
+/// or rewrite `Host`. `scheme` and `host` describe the request as received here.
+fn browser_request_allowed(
+    sec_fetch_site: &str,
+    origin_header: &str,
+    referer_header: &str,
+    scheme: &str,
+    host: &str,
+    public_origin: Option<&str>,
+) -> bool {
+    match sec_fetch_site.to_ascii_lowercase().as_str() {
+        "same-origin" => true,
+        // Another site, or a sibling host or port: only the configured origin.
+        "cross-site" | "same-site" => public_origin
+            .and_then(parse_public_origin)
+            .zip(parse_origin_url(origin_header))
+            .is_some_and(|(public, origin)| same_origin_url(&origin, &public)),
+        // Absent (older browsers, plain HTTP, WebSockets, non-browser clients),
+        // "none" (typed or bookmarked by the user) or unknown: compare origins.
+        _ => {
+            (origin_header.is_empty() && referer_header.is_empty())
+                || expected_origin(scheme, host, public_origin)
+                    .is_some_and(|expected| browser_request_same_origin(origin_header, referer_header, &expected))
+        }
+    }
+}
+
+/// Chromium sends no `Sec-Fetch-Site` on WebSocket handshakes, and a proxy that
+/// terminates HTTPS hides the scheme, so such a handshake is matched on host and
+/// port only (80, 443 and no port being equal), or against `PublicOrigin`.
+fn websocket_origin_allowed(origin_header: &str, host: &str, public_origin: Option<&str>) -> bool {
+    let Some(origin) = parse_origin_url(origin_header) else {
+        return false;
+    };
+    if public_origin
+        .and_then(parse_public_origin)
+        .is_some_and(|public| same_origin_url(&origin, &public))
+    {
+        return true;
+    }
+    let Ok(target) = url::Url::parse(&format!("http://{host}")) else {
+        return false;
+    };
+    let port = |url: &url::Url| url.port().filter(|port| !matches!(port, 80 | 443));
+    origin.host_str() == target.host_str() && port(&origin) == port(&target)
+}
+
+/// Whether a request must pass the origin check. `path` is the normalized path,
+/// including any BasePath.
+fn needs_origin_check(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
-    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+    if *method == Method::OPTIONS {
+        return false;
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return true;
+    }
+    // Reads that are not safe: browsers let any site open a WebSocket, and
+    // fetching analysis details queues the analysis if it has not run yet.
+    path.ends_with("/hubs/notifications")
+        || (path.contains("/api/Messages/") && path.ends_with("/analysis"))
+}
+
+/// The origin rules for one protected request. A WebSocket handshake is a GET
+/// over HTTP/1.1 and a CONNECT over HTTP/2 (RFC 8441).
+fn request_allowed(req: &Request, public_origin: Option<&str>) -> bool {
+    use axum::http::Method;
+    let header_text = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
+    let sec_fetch_site = header_text("sec-fetch-site");
+    let origin_header = header_text("origin");
+    let (scheme, host) = request_target(req);
+    let websocket = (req.method() == Method::GET || req.method() == Method::CONNECT)
+        && req.uri().path().ends_with("/hubs/notifications");
+    if websocket && sec_fetch_site.is_empty() && !origin_header.is_empty() {
+        websocket_origin_allowed(origin_header, host, public_origin)
+    } else {
+        browser_request_allowed(sec_fetch_site, origin_header, header_text("referer"), scheme, host, public_origin)
+    }
+}
+
+/// Applies the origin rules to a protected request, logging any refusal.
+fn passes_origin_check(state: &AppState, req: &Request, public_origin: Option<&str>) -> bool {
+    let header_text = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
+    let sec_fetch_site = header_text("sec-fetch-site");
+    let origin_header = header_text("origin");
+    let referer_header = header_text("referer");
+    let (scheme, host) = request_target(req);
+    if request_allowed(req, public_origin) {
+        return true;
+    }
+    if public_origin.is_some_and(|value| parse_public_origin(value).is_none()) {
+        state.log.error("Csrf", "ServerOptions:PublicOrigin must be an absolute HTTP(S) origin without a path, query or fragment.");
+    }
+    // Only the origins are logged: a Referer path or query may be sensitive.
+    let describe = |value: &str| match parse_origin_url(value) {
+        Some(url) => url.origin().ascii_serialization(),
+        None if value.is_empty() => "none".to_string(),
+        None => "opaque or invalid".to_string(),
+    };
+    let expected = expected_origin(scheme, host, public_origin)
+        .map_or_else(|| "unknown".to_string(), |url| url.origin().ascii_serialization());
+    state.log.warn(
+        "Csrf",
+        format!(
+            "Rejected cross-origin request (Origin: {}, Referer: {}, Sec-Fetch-Site: {}, expected: {expected}). Behind a reverse proxy, set ServerOptions:PublicOrigin to the address used in the browser.",
+            describe(origin_header),
+            describe(referer_header),
+            if sec_fetch_site.is_empty() { "none sent" } else { sec_fetch_site },
+        ),
+    );
+    false
+}
+
+/// Rejects browser-initiated cross-origin state changes. Requests without
+/// Origin/Referer/Sec-Fetch-Site (CLI, SDK, desktop client) remain allowed.
+async fn csrf_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if !needs_origin_check(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
-    let headers = req.headers();
-    let forbidden = || {
+    let public_origin = {
+        state.settings.read().await.server.public_origin.clone()
+    };
+    if !passes_origin_check(&state, &req, public_origin.as_deref()) {
         let mut resp = Response::new(Body::from("Cross-site request forbidden"));
         *resp.status_mut() = StatusCode::FORBIDDEN;
         resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-        resp
-    };
-    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or("");
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) {
-        if !origin.eq_ignore_ascii_case("null") && !host.is_empty() {
-            if !authority_of_url(origin).is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
-                return forbidden();
-            }
-        } else if origin.eq_ignore_ascii_case("null") {
-            return forbidden();
-        }
-    } else if headers
-        .get(header::HeaderName::from_static("sec-fetch-site"))
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
-    {
-        return forbidden();
-    } else if let Some(referer) = headers.get(header::REFERER).and_then(|value| value.to_str().ok()) {
-        if !host.is_empty() && !authority_of_url(referer).is_some_and(|authority| authority.eq_ignore_ascii_case(host)) {
-            return forbidden();
-        }
+        return resp;
     }
     next.run(req).await
 }
@@ -323,11 +513,11 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: He
     // trailing slash, so axum sends `/base/` to the outer fallback. Serve the
     // UI index there just like upstream's BasePath hosting.
     if uri.path() == format!("{base}/") {
-        let (require, users) = {
+        let (require, authenticated) = {
             let s = state.settings.read().await;
-            (s.server.web_authentication_required, s.server.users.clone())
+            (s.server.web_authentication_required, authenticated_user(&headers, &s.server).is_some())
         };
-        if require && !request_authenticated(&headers, &users) {
+        if require && !authenticated {
             return unauthorized_response();
         }
         return gpui_index_response(&state).await;
@@ -335,7 +525,14 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: He
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
-fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]) -> Option<String> {
+fn authenticated_user(headers: &HeaderMap, options: &ServerOptions) -> Option<String> {
+    let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    basic_auth_user(header_val, &options.users, access::is_restriction_active(options))
+}
+
+/// With `first_user_only`, the password is checked against the first user with
+/// the name, which is the one [`access::Access`] authorizes.
+fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions], first_user_only: bool) -> Option<String> {
     let (scheme, b64) = header_val.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -343,8 +540,13 @@ fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]
     let decoded = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
     let decoded = String::from_utf8_lossy(&decoded);
     let (user, pass) = decoded.split_once(':')?;
+    let candidates = if first_user_only {
+        access::find_user(users, user).map(std::slice::from_ref).unwrap_or_default()
+    } else {
+        users
+    };
     let mut matched = None;
-    for candidate in users {
+    for candidate in candidates {
         if candidate.username.eq_ignore_ascii_case(user)
             && smtp4dev_core::config::constant_time_str_eq(&candidate.password, pass)
         {
@@ -352,11 +554,6 @@ fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]
         }
     }
     matched
-}
-
-fn request_authenticated(headers: &HeaderMap, users: &[smtp4dev_core::model::UserOptions]) -> bool {
-    let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    basic_auth_user(header_val, users).is_some()
 }
 
 fn query_token<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
@@ -375,11 +572,8 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, n
         req.extensions_mut().insert(AuthUser(None));
         return next.run(req).await;
     }
-    let users = { state.settings.read().await.server.users.clone() };
-    if let Some(username) = basic_auth_user(
-        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
-        &users,
-    ) {
+    let user = authenticated_user(req.headers(), &state.settings.read().await.server);
+    if let Some(username) = user {
         req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
     }
@@ -392,11 +586,8 @@ async fn hub_auth_middleware(State(state): State<Arc<AppState>>, mut req: Reques
         req.extensions_mut().insert(AuthUser(None));
         return next.run(req).await;
     }
-    let users = { state.settings.read().await.server.users.clone() };
-    if let Some(username) = basic_auth_user(
-        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
-        &users,
-    ) {
+    let user = authenticated_user(req.headers(), &state.settings.read().await.server);
+    if let Some(username) = user {
         req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
     }
@@ -599,5 +790,179 @@ mod path_normalization_tests {
             "/smtp4dev/api/Messages/part/content"
         );
         assert_eq!(normalize_request_path("/smtp4dev/api/", "/smtp4dev"), "/smtp4dev/api");
+    }
+}
+
+#[cfg(test)]
+mod csrf_tests {
+    use super::{browser_request_allowed, websocket_origin_allowed, browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_allowed, request_target, TlsConnection};
+    use axum::body::Body;
+    use axum::extract::Request;
+
+    /// The server sees plain HTTP and an internal Host, as behind a proxy.
+    fn allowed(site: &str, origin: &str, referer: &str, public_origin: Option<&str>) -> bool {
+        browser_request_allowed(site, origin, referer, "http", "smtp4dev:5000", public_origin)
+    }
+
+    #[test]
+    fn same_origin_fetch_metadata_works_behind_an_https_proxy_without_public_origin() {
+        let browser = "https://mail.example";
+        assert!(allowed("same-origin", browser, "", None));
+        assert!(allowed("Same-Origin", "", "", None));
+        // The same request from a browser that sends no fetch metadata.
+        assert!(!allowed("", browser, "", None));
+        assert!(allowed("", browser, "", Some(browser)));
+    }
+
+    #[test]
+    fn same_site_and_cross_site_require_the_public_origin() {
+        let internal = "http://smtp4dev:5000";
+        for site in ["same-site", "cross-site"] {
+            // Even an Origin that matches the request as received is refused.
+            assert!(!allowed(site, internal, "", None), "{site}");
+            assert!(!allowed(site, "", "", None), "{site}");
+            assert!(!allowed(site, "https://evil.example", "", Some("https://mail.example")), "{site}");
+            assert!(!allowed(site, "", "https://mail.example/", Some("https://mail.example")), "{site}");
+            assert!(!allowed(site, "https://mail.example", "", Some("https://mail.example/path")), "{site}");
+            assert!(allowed(site, "https://mail.example", "", Some("https://mail.example")), "{site}");
+        }
+    }
+
+    #[test]
+    fn none_absent_and_unknown_fetch_metadata_compare_origins() {
+        for site in ["none", "", "something-new"] {
+            assert!(allowed(site, "", "", None), "{site}");
+            assert!(allowed(site, "http://smtp4dev:5000", "", None), "{site}");
+            assert!(allowed(site, "", "http://smtp4dev:5000/page", None), "{site}");
+            assert!(!allowed(site, "http://evil.example", "", None), "{site}");
+            assert!(!allowed(site, "null", "", None), "{site}");
+            assert!(!allowed(site, "", "http://evil.example/page", None), "{site}");
+        }
+    }
+
+    #[test]
+    fn websocket_without_fetch_metadata_matches_host_and_port_but_not_scheme() {
+        for (origin, host) in [
+            ("https://mail.example", "mail.example"),
+            ("https://MAIL.example", "mail.example:443"),
+            ("https://mail.example", "mail.example:80"),
+            ("http://mail.example:80", "mail.example"),
+            ("http://127.0.0.1:5000", "127.0.0.1:5000"),
+            ("https://127.0.0.1:5000", "127.0.0.1:5000"),
+            ("https://[::1]:5000", "[::1]:5000"),
+        ] {
+            assert!(websocket_origin_allowed(origin, host, None), "{origin} {host}");
+        }
+        for (origin, host) in [
+            ("https://evil.example", "mail.example"),
+            ("https://sub.mail.example", "mail.example"),
+            ("http://127.0.0.1:5001", "127.0.0.1:5000"),
+            ("https://mail.example", "mail.example:8443"),
+            ("https://mail.example", "smtp4dev:5000"),
+            ("https://mail.example", ""),
+            ("null", "mail.example"),
+        ] {
+            assert!(!websocket_origin_allowed(origin, host, None), "{origin} {host}");
+        }
+        let public = Some("https://mail.example");
+        assert!(websocket_origin_allowed("https://mail.example", "smtp4dev:5000", public));
+        assert!(!websocket_origin_allowed("http://mail.example:8080", "smtp4dev:5000", public));
+    }
+
+    #[test]
+    fn websocket_handshake_over_get_or_connect_is_origin_checked() {
+        use axum::http::Method;
+        // A proxy terminating HTTPS: the scheme differs from the browser's.
+        let handshake = |method: Method, origin: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri("http://mail.example/hubs/notifications")
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap();
+            assert!(needs_origin_check(request.method(), request.uri().path()));
+            request_allowed(&request, None)
+        };
+        for method in [Method::GET, Method::CONNECT] {
+            assert!(handshake(method.clone(), "https://mail.example"), "{method}");
+            assert!(!handshake(method.clone(), "https://evil.example"), "{method}");
+            assert!(!handshake(method.clone(), "null"), "{method}");
+        }
+        // Any other request keeps the strict check, scheme included.
+        assert!(!handshake(Method::POST, "https://mail.example"));
+    }
+
+    #[test]
+    fn origin_check_covers_writes_and_state_changing_reads() {
+        use axum::http::Method;
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(needs_origin_check(&method, "/api/Messages/markAllRead"));
+        }
+        for path in ["/hubs/notifications", "/base/hubs/notifications", "/api/Messages/1/analysis"] {
+            assert!(needs_origin_check(&Method::GET, path), "{path}");
+            assert!(needs_origin_check(&Method::HEAD, path), "{path}");
+            assert!(!needs_origin_check(&Method::OPTIONS, path), "{path}");
+        }
+        assert!(!needs_origin_check(&Method::GET, "/api/Messages"));
+        assert!(!needs_origin_check(&Method::GET, "/"));
+    }
+
+    #[test]
+    fn request_target_reflects_the_listener_and_http2_authority() {
+        let mut http1 = Request::builder()
+            .uri("/api/Messages")
+            .header("host", "127.0.0.1:5000")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_target(&http1), ("http", "127.0.0.1:5000"));
+        http1.extensions_mut().insert(TlsConnection);
+        assert_eq!(request_target(&http1), ("https", "127.0.0.1:5000"));
+
+        let mut http2 = Request::builder()
+            .uri("https://smtp4dev.example:8443/api/Messages")
+            .body(Body::empty())
+            .unwrap();
+        http2.extensions_mut().insert(TlsConnection);
+        assert_eq!(request_target(&http2), ("https", "smtp4dev.example:8443"));
+    }
+
+    #[test]
+    fn direct_request_origin_must_match_scheme_host_and_port() {
+        let expected = expected_origin("http", "127.0.0.1:5000", None).unwrap();
+        assert!(browser_request_same_origin("http://127.0.0.1:5000", "", &expected));
+        assert!(browser_request_same_origin("", "http://127.0.0.1:5000/page", &expected));
+        assert!(!browser_request_same_origin("http://127.0.0.1:5001", "", &expected));
+        assert!(!browser_request_same_origin("https://127.0.0.1:5000", "", &expected));
+        assert!(!browser_request_same_origin("http://evil.example", "", &expected));
+        assert!(!browser_request_same_origin("null", "", &expected));
+    }
+
+    #[test]
+    fn origin_and_referer_must_both_match_when_present() {
+        let expected = expected_origin("http", "127.0.0.1:5000", None).unwrap();
+        assert!(browser_request_same_origin(
+            "http://127.0.0.1:5000",
+            "http://127.0.0.1:5000/messages",
+            &expected
+        ));
+        assert!(!browser_request_same_origin(
+            "http://127.0.0.1:5000",
+            "http://evil.example/messages",
+            &expected
+        ));
+    }
+
+    #[test]
+    fn configured_public_origin_allows_reverse_proxy_requests() {
+        assert!(parse_public_origin("https://smtp4dev.example").is_some());
+        assert!(parse_public_origin("https://smtp4dev.example/").is_some());
+        assert!(parse_public_origin("https://smtp4dev.example/path").is_none());
+        assert!(parse_public_origin("https://smtp4dev.example?query").is_none());
+        assert!(parse_public_origin("https://user:pass@smtp4dev.example").is_none());
+
+        let expected = expected_origin("http", "127.0.0.1:5000", Some("https://smtp4dev.example")).unwrap();
+        assert!(browser_request_same_origin("https://smtp4dev.example", "", &expected));
+        assert!(!browser_request_same_origin("https://evil.example", "", &expected));
+        assert!(expected_origin("http", "127.0.0.1:5000", Some("https://smtp4dev.example/path")).is_none());
     }
 }

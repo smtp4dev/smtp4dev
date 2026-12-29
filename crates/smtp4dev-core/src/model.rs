@@ -377,6 +377,10 @@ pub struct UserOptions {
     pub password: String,
     #[serde(default = "default_mailbox")]
     pub default_mailbox: String,
+    /// Sees every mailbox and the admin-only features when
+    /// `RestrictUsersToOwnMailbox` is on. Ignored otherwise.
+    #[serde(default)]
+    pub is_admin: bool,
 }
 
 pub fn default_mailbox() -> String {
@@ -508,6 +512,9 @@ pub struct ServerDto {
     pub relay_automatic_relay_expression: Option<String>,
     pub web_authentication_required: bool,
     pub deliver_messages_to_users_default_mailbox: bool,
+    /// Omitted on POST: the current value is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restrict_users_to_own_mailbox: Option<bool>,
     pub desktop_minimise_to_tray_icon: bool,
     pub is_desktop_app: bool,
     pub smtp_allow_any_credentials: bool,
@@ -515,6 +522,8 @@ pub struct ServerDto {
     pub smtp_enabled_auth_types_when_not_secure_connection: Vec<String>,
     pub current_user_name: Option<String>,
     pub current_user_default_mailbox_name: String,
+    /// False when the current user is restricted to their own mailbox.
+    pub current_user_is_admin: bool,
     pub html_validate_config: Option<String>,
     pub disable_html_validation: bool,
     pub disable_html_compatibility_check: bool,

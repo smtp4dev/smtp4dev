@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -291,21 +292,37 @@ def find_text(screen, text, occurrence=0, max_row=None, last=False):
     return None
 
 
-def wait_for(cs, proc, text, timeout=120, absent=False):
-    deadline = time.time() + timeout
-    screen = ""
+# On a loaded CI runner a single frame can take several seconds to draw, so a
+# screen may be read half drawn. Waits are bounded by at least this long, and
+# only return a screen which has stopped changing.
+MIN_WAIT = 60
+SETTLE = 0.6
+
+
+def wait_screen(cs, proc, ready, timeout=MIN_WAIT):
+    """Returns (screen, True) once ready(screen) holds and the screen is settled."""
+    deadline = time.time() + max(timeout, MIN_WAIT)
+    screen, unchanged_since = "", time.time()
     while time.time() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"process exited {proc.returncode}; last screen:\n{screen}")
         try:
-            screen = cs.read()
+            latest = cs.read()
         except Exception:
-            screen = ""
-        present = text in screen
-        if (not present) if absent else present:
-            return screen
-        time.sleep(0.25)
-    raise TimeoutError(f"timed out waiting for {'absence of ' if absent else ''}{text!r}; screen:\n{screen}")
+            latest = ""
+        if latest != screen:
+            screen, unchanged_since = latest, time.time()
+        elif ready(screen) and time.time() - unchanged_since >= SETTLE:
+            return screen, True
+        time.sleep(0.2)
+    return screen, False
+
+
+def wait_for(cs, proc, text, timeout=MIN_WAIT, absent=False):
+    screen, ok = wait_screen(cs, proc, lambda s: (text in s) != absent, timeout)
+    if not ok:
+        raise TimeoutError(f"timed out waiting for {'absence of ' if absent else ''}{text!r}; screen:\n{screen}")
+    return screen
 
 
 def click_text(cs, screen, text, occurrence=0, max_row=None, offset_x=0, offset=None, last=False):
@@ -536,8 +553,12 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
     try:
         screen = prepare_tui(proc, cs)
         result["screens"]["main_initial"] = screen
-        expected_main = ["Messages", "Sessions", "Messages: 0/0", "Search:", "Delete", "Compose", "Subject", "Message", "Headers", "Parts", "Attachments", "Raw Source", "F1 Help", "F5 Refresh", "F9 Settings", "F10 Quit", "smtp4dev 3.3.0-dev"]
-        check(f"[{label}] TUI main screen renders tabs/status/list/details", all(t in screen for t in expected_main), screen[:500])
+        with urllib.request.urlopen(f"http://127.0.0.1:{WEB_PORT}/api/Version", timeout=30) as response:
+            info_version = json.load(response)["infoVersion"]
+        expected_main = ["Messages", "Sessions", "Messages: 0/0", "Search:", "Delete", "Compose", "Subject", "Message", "Headers", "Parts", "Attachments", "Raw Source", "F1 Help", "F5 Refresh", "F9 Settings", "F10 Quit", f"smtp4dev {info_version}"]
+        screen, _ = wait_screen(cs, proc, lambda s: all(t in s for t in expected_main))
+        missing = [t for t in expected_main if t not in screen]
+        check(f"[{label}] TUI main screen renders tabs/status/list/details", not missing, f"missing={missing}\n{screen}")
 
         # F1 help dialog
         cs.send_key(VK["f1"])
@@ -559,9 +580,10 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
 
         # Select Hello TUI row by clicking it, verify overview/body details.
         click_text(cs, screen, "alice@example.com")
-        screen = wait_for(cs, proc, "Subject: Hello TUI", timeout=10)
+        detail = ["From: alice@example.com", "To: bob@example.com", "Subject: Hello TUI", "Hello body text", "Unread:"]
+        screen, ok = wait_screen(cs, proc, lambda s: all(t in s for t in detail))
         result["screens"]["message_detail"] = screen
-        check(f"[{label}] message detail overview shows From/To/Date/Size/body", all(t in screen for t in ["From: alice@example.com", "To: bob@example.com", "Subject: Hello TUI", "Hello body text", "Unread:"]), screen[:600])
+        check(f"[{label}] message detail overview shows From/To/Date/Size/body", ok, "" if ok else screen)
 
         # Search filters live and restores when cleared.
         field_click(cs, screen, "Search:", offset=12)
@@ -588,10 +610,8 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
                 result["errors"].append(f"tab label {tab} missing")
                 break
             cs.click(pos[0] + 1, pos[1])
-            time.sleep(0.35)
-            screen = cs.read()
+            screen, ok_tab = wait_screen(cs, proc, lambda s: all(t in s for t in expect))
             result["screens"][f"detail_{tab}"] = screen
-            ok_tab = all(t in screen for t in expect)
             check(f"[{label}] Message detail tab {tab}", ok_tab, "" if ok_tab else screen)
 
         # Compose via relay.
@@ -635,9 +655,17 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
         result["screens"]["delete_confirm"] = screen
         check(f"[{label}] Delete confirmation names message", "Delete message 'Hello TUI'?" in screen)
         click_text(cs, screen, "Yes", offset=0)
-        screen = wait_for(cs, proc, "Messages: 1/1", timeout=10)
+        def deleted(s):
+            shown = s
+            if label == "ref-ui":
+                # 3.21.0 can leave the deleted message in its detail pane, so
+                # only its list rows ("||*|date|from|...") are examined.
+                shown = "\n".join("\u2502".join(line.split("\u2502")[:5]) for line in s.splitlines() if line.startswith("\u2502\u2502"))
+            return "Messages: 1/1" in s and "alice@example.com" not in shown and "carol@example.com" in shown
+
+        screen, ok = wait_screen(cs, proc, deleted)
         result["screens"]["after_delete"] = screen
-        check(f"[{label}] Delete removes message and refreshes list", "alice@example.com" not in screen and "carol@example.com" in screen, screen[:700])
+        check(f"[{label}] Delete removes message and refreshes list", ok, "" if ok else screen)
 
         # Sessions tab via clicking the tab header.
         pos = find_text(screen, "Sessions", max_row=2)
@@ -677,9 +705,8 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
         field_click(cs, screen, "Hostname:", offset=30)
         cs.send_key(VK["end"])
         cs.send_text("-tui")
-        time.sleep(0.2)
-        screen = cs.read()
-        check(f"[{label}] Settings hostname field accepts typing", "-tui" in screen)
+        screen, ok = wait_screen(cs, proc, lambda s: "-tui" in s)
+        check(f"[{label}] Settings hostname field accepts typing", ok, "" if ok else screen)
 
         # Manage Users -> Add User -> validation.
         click_text(cs, screen, "Manage Users", offset=2)
@@ -751,7 +778,7 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
             check(f"[{label}] Settings Cancel closes the dialog", "SMTP Server Settings" not in screen)
             cs.send_key(VK["f10"])
             try:
-                proc.wait(timeout=8)
+                proc.wait(timeout=MIN_WAIT)
                 exited = True
             except subprocess.TimeoutExpired:
                 exited = False
@@ -799,7 +826,7 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
         # Quit with F10.
         cs.send_key(VK["f10"])
         try:
-            proc.wait(timeout=8)
+            proc.wait(timeout=MIN_WAIT)
             exited = True
         except subprocess.TimeoutExpired:
             exited = False

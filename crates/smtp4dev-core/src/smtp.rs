@@ -748,11 +748,11 @@ impl Conn {
             if token.is_empty() { continue; }
             let (key, value) = match token.split_once('=') { Some((k, v)) => (k, if v.is_empty() { None } else { Some(v) }), None => (token.as_str(), None) };
             match key.to_ascii_uppercase().as_str() {
-                "SIZE" => {
-                    if let Some(size) = value.and_then(|v| v.parse::<i64>().ok()).filter(|s| *s > 0) {
-                        inflight.declared_size = Some(size);
-                    }
-                }
+                "SIZE" => match value.and_then(|v| v.parse::<i64>().ok()) {
+                    // SIZE=0 is valid (RFC 1870) but declares nothing to enforce.
+                    Some(size) if size >= 0 => inflight.declared_size = Some(size).filter(|s| *s > 0),
+                    _ => { param_error = Some((501, "Bad message size specified".into())); }
+                },
                 "BODY" => match value.map(|v| v.to_ascii_uppercase()) {
                     Some(v) if v == "8BITMIME" => inflight.eight_bit = Some(true),
                     Some(v) if v == "7BIT" => inflight.eight_bit = Some(false),

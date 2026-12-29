@@ -10,7 +10,9 @@ persistence without --recreatedb, and lowercase attachment URLs.
 import base64
 import json
 import os
+import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -54,13 +56,13 @@ def clean_env(appdata):
     return env
 
 
-def request(base, path, method="GET", data=None, headers=None, follow=True):
+def request(base, path, method="GET", data=None, headers=None, follow=True, timeout=15):
     req = urllib.request.Request(base + path, method=method, data=data, headers=headers or {})
     try:
         if follow:
-            with urllib.request.urlopen(req, timeout=15) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
-        with opener_no_redirect.open(req, timeout=15) as response:
+        with opener_no_redirect.open(req, timeout=timeout) as response:
             return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
     except urllib.error.HTTPError as error:
         return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
@@ -106,6 +108,190 @@ def stop(proc, log):
             proc.kill()
             proc.wait(timeout=8)
     log.close()
+
+
+OPENSSL = os.environ.get("OPENSSL") or shutil.which("openssl") or r"C:\Program Files\Git\usr\bin\openssl.exe"
+
+
+def test_https_origin_checks():
+    """The CSRF guard must see the https scheme of a native TLS listener."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        key, cert, pfx = tmp / "key.pem", tmp / "cert.pem", tmp / "cert.pfx"
+        subprocess.run([OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+                        "-out", str(cert), "-days", "2", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=IP:127.0.0.1"], capture_output=True, check=True)
+        subprocess.run([OPENSSL, "pkcs12", "-export", "-out", str(pfx), "-inkey", str(key), "-in", str(cert),
+                        "-passout", "pass:change-me"], capture_output=True, check=True)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        (data_dir / "appsettings.json").write_text(json.dumps(
+            {"Kestrel": {"Certificates": {"Default": {"Path": str(pfx), "Password": "change-me"}}}}), encoding="utf-8")
+        web_port = free_port()
+        base = f"https://127.0.0.1:{web_port}"
+        context = ssl.create_default_context(cafile=str(cert))
+        # The throwaway certificate is its own CA, which strict mode refuses.
+        context.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+
+        def delete_log(headers):
+            req = urllib.request.Request(base + "/api/ServerLog", method="DELETE", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=15, context=context) as response:
+                    return response.status
+            except urllib.error.HTTPError as error:
+                return error.code
+
+        log_path = tmp / "https.log"
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen(
+                [str(RUST_EXE), f"--urls={base}", "--smtpport=0", "--imapport=0", "--pop3port=0",
+                 "--baseappdatapath", str(data_dir)],
+                cwd=str(RUST_CWD), stdout=log, stderr=subprocess.STDOUT, env=clean_env(tmp))
+            try:
+                deadline = time.time() + 180
+                while True:
+                    try:
+                        with urllib.request.urlopen(base + "/api/Version", timeout=15, context=context):
+                            break
+                    except OSError:
+                        if proc.poll() is not None or time.time() > deadline:
+                            raise RuntimeError(f"HTTPS server not ready: {log_path.read_text(errors='replace')[-2500:]}")
+                        time.sleep(0.25)
+                check("same-origin https unsafe request is allowed", delete_log({"Origin": base}) == 200)
+                check("http origin is rejected by an https listener",
+                      delete_log({"Origin": f"http://127.0.0.1:{web_port}"}) == 403)
+                check("foreign origin is rejected by an https listener",
+                      delete_log({"Origin": "https://evil.example"}) == 403)
+            finally:
+                stop(proc, log)
+
+
+def websocket_status(web_port, path, headers, host=None):
+    lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    with socket.create_connection(("127.0.0.1", web_port), timeout=5) as sock:
+        sock.sendall((
+            f"GET {path} HTTP/1.1\r\nHost: {host or f'127.0.0.1:{web_port}'}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+            f"{lines}\r\n").encode())
+        return sock.recv(64).split(b" ")[1]
+
+
+def test_csrf_every_endpoint():
+    """No browser page from another origin may change state (#2163, #2219)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        (data_dir / "appsettings.json").write_text(json.dumps({"ServerOptions": {
+            "WebAuthenticationRequired": True,
+            "Users": [{"Username": "alice", "Password": "secret"}],
+        }}), encoding="utf-8")
+        # Credentials a browser would attach to a cross-origin request by itself.
+        auth = {"Authorization": "Basic " + base64.b64encode(b"alice:secret").decode()}
+        proc, log, base, web_port = start_server(
+            RUST_CWD, data_dir, ["--baseappdatapath", str(data_dir), "--basepath=/smtp4dev"],
+            clean_env(tmp), tmp / "csrf.log", path="/smtp4dev/api/Version", headers=auth)
+        base += "/smtp4dev"
+        try:
+            def call(method, path, headers, data=None):
+                return request(base, path, method=method, data=data, headers=dict(auth, **headers))[0]
+
+            def messages():
+                body = request(base, "/api/Messages?pageSize=50", headers=auth)[2]
+                return [(m["id"], m["isUnread"]) for m in json.loads(body)["results"]]
+
+            eml = b"From: a@example.test\r\nTo: b@example.test\r\nSubject: csrf\r\n\r\nbody\r\n"
+            call("PUT", "/api/Messages", {"Content-Type": "message/rfc822"}, eml)
+            before = messages()
+            check("CSRF fixture message is stored and unread", len(before) == 1 and before[0][1], repr(before))
+            message_id = before[0][0] if before else "00000000-0000-0000-0000-000000000000"
+
+            spec = json.loads(request(base, "/api/v1/swagger.json")[2])
+            operations = {(method.upper(), path) for path, item in spec["paths"].items()
+                          for method in item if method in ("post", "put", "patch", "delete")}
+            # Reads that change state, and the hub, which is not in the OpenAPI document.
+            operations |= {("GET", "/api/Messages/{id}/analysis"), ("HEAD", "/api/Messages/{id}/analysis"),
+                           ("POST", "/hubs/notifications/negotiate"), ("GET", "/hubs/notifications")}
+            expected = {("POST", "/api/Messages/send"), ("POST", "/api/Messages/{id}/reply"),
+                        ("POST", "/api/Messages/{id}/relay"), ("POST", "/api/Messages/{id}/markRead"),
+                        ("POST", "/api/Messages/markAllRead"), ("POST", "/api/Messages/{id}/analysis"),
+                        ("PUT", "/api/Messages"), ("DELETE", "/api/Messages/{id}"), ("DELETE", "/api/Messages/*"),
+                        ("DELETE", "/api/Sessions/{id}"), ("DELETE", "/api/Sessions/*"),
+                        ("DELETE", "/api/ServerLog"), ("POST", "/api/Server")}
+            check("CSRF sweep covers every known state-changing endpoint", expected <= operations,
+                  repr(expected - operations))
+
+            cross_origin = {
+                "foreign Origin": {"Origin": "http://evil.example"},
+                "other port": {"Origin": f"http://127.0.0.1:{web_port + 1}"},
+                "opaque Origin": {"Origin": "null"},
+                "foreign Referer": {"Referer": "http://evil.example/page"},
+                "cross-site fetch metadata": {"Sec-Fetch-Site": "cross-site"},
+                "cross-site despite own Origin": {"Sec-Fetch-Site": "cross-site", "Origin": f"http://127.0.0.1:{web_port}"},
+                "same-site despite own Origin": {"Sec-Fetch-Site": "same-site", "Origin": f"http://127.0.0.1:{web_port}"},
+                "none with a foreign Origin": {"Sec-Fetch-Site": "none", "Origin": "http://evil.example"},
+            }
+            ordered = sorted(operations)
+            for label, headers in cross_origin.items():
+                allowed = [(m, p, s) for m, p in ordered
+                           for s in [call(m, p.replace("{id}", message_id), headers)] if s != 403]
+                check(f"every state-changing endpoint rejects: {label}", not allowed, repr(allowed))
+            check("rejected requests changed nothing", messages() == before, repr(messages()))
+
+            # The UI (same Origin) and CLI/SDK clients (no headers) must get past the guard.
+            # Deletes run last so that the other calls still have a message to act on.
+            ordered = sorted(operations, key=lambda op: op[0] == "DELETE")
+            own = f"http://127.0.0.1:{web_port}"
+            # The server sees http and its own Host, as behind an HTTPS proxy that rewrites Host.
+            proxied = {"Origin": "https://mail.example", "Sec-Fetch-Site": "same-origin"}
+            for label, headers in (("same origin", {"Origin": own}), ("no Origin or Referer", {}),
+                                   ("same-origin via a proxy, no PublicOrigin", proxied),
+                                   ("user-initiated (none)", {"Sec-Fetch-Site": "none"})):
+                blocked = [(m, p, s) for m, p in ordered
+                           for s in [call(m, p.replace("{id}", message_id), headers)] if s in (401, 403)]
+                check(f"every state-changing endpoint accepts: {label}", not blocked, repr(blocked))
+
+            for label, headers, status in (
+                    ("foreign origin is refused", {"Origin": "http://evil.example"}, b"403"),
+                    ("same origin is accepted", {"Origin": own}, b"101"),
+                    ("client without Origin is accepted", {}, b"101"),
+                    ("same-origin via a proxy is accepted", proxied, b"101"),
+                    ("cross-site is refused", {"Origin": own, "Sec-Fetch-Site": "cross-site"}, b"403"),
+                    ("same-site is refused", {"Origin": own, "Sec-Fetch-Site": "same-site"}, b"403"),
+                    # Chromium sends no fetch metadata here: host and port must match, whatever the scheme.
+                    ("https proxy preserving Host is accepted", {"Origin": own.replace("http:", "https:")}, b"101"),
+                    ("rewritten Host without PublicOrigin is refused", {"Origin": "https://mail.example"}, b"403")):
+                actual = websocket_status(web_port, "/smtp4dev/HUBS/Notifications/", dict(auth, **headers))
+                check(f"notifications WebSocket: {label}", actual == status, repr(actual))
+        finally:
+            stop(proc, log)
+
+
+def test_public_origin():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        public = "https://mail.example"
+        env = dict(clean_env(tmp), ServerOptions__PublicOrigin=public)
+        proc, log, base, web_port = start_server(
+            RUST_CWD, data_dir, ["--baseappdatapath", str(data_dir)], env, tmp / "public.log")
+        try:
+            def delete_log(headers):
+                return request(base, "/api/ServerLog", method="DELETE", headers=headers)[0]
+
+            for site in (None, "same-site", "cross-site"):
+                metadata = {"Sec-Fetch-Site": site} if site else {}
+                check(f"PublicOrigin is accepted (Sec-Fetch-Site: {site})",
+                      delete_log(dict(metadata, Origin=public)) == 200)
+                check(f"another origin is rejected despite PublicOrigin (Sec-Fetch-Site: {site})",
+                      delete_log(dict(metadata, Origin="https://evil.example")) == 403)
+            for origin, status in ((public, b"101"), ("https://evil.example", b"403")):
+                actual = websocket_status(web_port, "/hubs/notifications", {"Origin": origin}, host="smtp4dev:5000")
+                check(f"WebSocket with rewritten Host and PublicOrigin: {origin}", actual == status, repr(actual))
+        finally:
+            stop(proc, log)
 
 
 def post_server(base, dto):
@@ -185,8 +371,10 @@ def test_api_contract_and_persistence(sqlite_free=True):
                 st, _, payload = request(base, "/" + attachment["url"])
                 check("lowercase attachment URL resolves with exact bytes", st == 200 and payload == b"\x00\x01\x02\x03\x04", f"status={st} bytes={payload!r}")
 
+            # The first check after startup also prepares the scanner (compile,
+            # plus a language pack download), which takes a while in debug builds.
             for lang in ("en", "de", "es"):
-                st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language={lang}")
+                st, _, grammar_body = request(base, f"/api/Messages/{message_id}/grammar?engine=LanguageTool&language={lang}", timeout=120)
                 grammar = json.loads(grammar_body) if grammar_body else {}
                 check(f"LanguageTool WASI grammar endpoint works for {lang}",
                       st == 200 and grammar.get("status") == "complete" and isinstance(grammar.get("lints"), list) and isinstance(grammar.get("count"), int),
@@ -253,7 +441,7 @@ def test_api_contract_and_persistence(sqlite_free=True):
 
 
 def test_settings_paths():
-    # --nousersettings keeps the reference behaviour of writing the default APPDATA path.
+    # Unlike 3.21.0, --nousersettings saves nowhere: the settings are locked.
     with tempfile.TemporaryDirectory(prefix="smtp4dev-review-nouser-") as temp_name:
         temp = Path(temp_name)
         data = temp / "data"; data.mkdir()
@@ -266,11 +454,11 @@ def test_settings_paths():
         try:
             server = json.loads(request(base, "/api/Server")[2])
             server["hostName"] = "nousersettings-host"
-            check("--nousersettings save succeeds", post_server(base, server)[0] == 200)
+            check("--nousersettings reports settings not editable", server.get("settingsAreEditable") is False)
+            check("--nousersettings save is rejected", post_server(base, server)[0] == 401)
             check("--nousersettings does not write --baseappdatapath appsettings", not (data / "appsettings.json").exists())
             default_file = appdata / "smtp4dev" / "appsettings.json"
-            saved = json.loads(default_file.read_text(encoding="utf-8")) if default_file.is_file() else {}
-            check("--nousersettings persists to default APPDATA settings path", saved.get("ServerOptions", {}).get("HostName") == "nousersettings-host", str(default_file))
+            check("--nousersettings does not write default APPDATA appsettings", not default_file.exists(), str(default_file))
         finally:
             stop(proc, log)
 
@@ -468,6 +656,12 @@ def test_auth_basepath_and_ipv6():
             same_origin = dict(lowercase_scheme, Origin=f"http://127.0.0.1:{web_port}")
             check("same-origin unsafe request is allowed",
                   request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=same_origin)[0] == 200)
+            same_origin_referer = dict(same_origin, Referer=f"http://127.0.0.1:{web_port}/messages")
+            check("matching Origin and Referer unsafe request is allowed",
+                  request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=same_origin_referer)[0] == 200)
+            conflicting_referer = dict(same_origin, Referer="http://evil.example/messages")
+            check("conflicting Origin and Referer unsafe request is rejected",
+                  request(base, "/smtp4dev/api/ServerLog", method="DELETE", headers=conflicting_referer)[0] == 403)
 
             st, _, _ = request(base, "/smtp4dev/hubs/notifications/negotiate", method="POST")
             check("hub negotiate requires authentication", st == 401, f"status={st}")
@@ -528,6 +722,9 @@ def main():
     test_api_contract_and_persistence()
     test_settings_paths()
     test_auth_basepath_and_ipv6()
+    test_https_origin_checks()
+    test_csrf_every_endpoint()
+    test_public_origin()
     test_api_compatibility_edges()
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
     return 1 if failures else 0

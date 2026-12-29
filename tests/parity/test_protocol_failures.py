@@ -66,8 +66,15 @@ def wait_up(base_url, timeout=80):
     return False
 
 
+# A loaded CI runner can take seconds to answer, and a reply read late shifts every
+# later step. Steps which expect silence wait this long too.
+REPLY_TIMEOUT = 10
+# Silence which ends a reply that has arrived.
+REPLY_IDLE = 0.3
+
+
 def recv_reply(sock, wait=0.6):
-    sock.settimeout(wait)
+    sock.settimeout(max(wait, REPLY_TIMEOUT))
     try:
         chunk = sock.recv(65536)
     except socket.timeout:
@@ -77,7 +84,7 @@ def recv_reply(sock, wait=0.6):
     if not chunk:
         return "<EOF>"
     data = bytearray(chunk)
-    sock.settimeout(0.12)
+    sock.settimeout(REPLY_IDLE)
     while True:
         try:
             more = sock.recv(65536)
@@ -317,14 +324,14 @@ def run_default():
               and rust_helpers[3].startswith("214 ") and "HELO" in rust_helpers[3],
               repr(rust_helpers[1:4]))
 
-        a, b = pair.both(["HELO t", "MAIL FROM:<a@b> SIZE=x", "QUIT"], 0.35)
-        compare("SMTP MAIL invalid SIZE ignored like reference", a, b)
         a, b = pair.both(["HELO t", "MAIL FROM:<a@b> SIZE=0", "QUIT"], 0.35)
-        compare("SMTP MAIL zero SIZE ignored like reference", a, b)
-        a, b = pair.both(["HELO t", "MAIL FROM:<a@b> SIZE=-5", "QUIT"], 0.35)
-        compare("SMTP MAIL negative SIZE ignored like reference", a, b)
-        a, b = pair.both(["HELO t", "MAIL FROM:<a@b> SIZE", "QUIT"], 0.35)
-        compare("SMTP MAIL SIZE without value ignored like reference", a, b)
+        compare("SMTP MAIL zero SIZE accepted like reference", a, b)
+        # Intentional deviation from the 3.21.0 reference, which ignores a bad SIZE
+        # (fixed for 3.x by smtp4dev/smtp4dev#2195).
+        for bad in ("SIZE=x", "SIZE=-5", "SIZE=", "SIZE"):
+            reply = session(rust_ports["smtp"], ["HELO t", f"MAIL FROM:<a@b> {bad}", "QUIT"], 0.35)[2]
+            check(f"Rust SMTP rejects MAIL {bad}",
+                  reply.startswith("501 ") and "Bad message size specified" in reply, repr(reply))
         a, b = pair.both(["HELO t", "MAIL FROM:<a@b> BODY=BAD", "QUIT"], 0.35)
         compare("SMTP MAIL invalid BODY parameter", a, b)
         a, b = pair.both(["HELO t", "MAIL FROM:<a@b> BOGUS=1", "QUIT"], 0.35)
@@ -622,7 +629,7 @@ def run_maxsize():
             lines = ["EHLO t"]
             if include_declared:
                 lines.append("MAIL FROM:<a@b> SIZE=500")
-            lines += ["MAIL FROM:<a@b> SIZE=x", "MAIL FROM:<a@b>", "RCPT TO:<c@d>", "DATA"]
+            lines += ["MAIL FROM:<a@b>", "RCPT TO:<c@d>", "DATA"]
             for line in lines:
                 s.sendall((line + "\r\n").encode())
                 out.append(recv_reply(s, 0.4))

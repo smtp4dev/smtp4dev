@@ -249,12 +249,16 @@ impl Pop3Session {
     fn validate_user_password(&self, username: &str, password: &str) -> bool {
         validate_user_password(
             self.opts.authentication_required,
-            &self.opts.users,
+            self.opts.login_candidates(username),
             username,
             password,
         )
     }
     async fn cmd_user(&mut self, arg: Option<&str>) -> Result<()> {
+        // USER is only valid before authentication (RFC 1939). The mailbox follows
+        // the username, so changing it now would open another user's mail without
+        // their password.
+        if self.authenticated { return self.io.write(b"-ERR Already authenticated\r\n").await; }
         let Some(name) = arg.filter(|s| !s.is_empty()) else { return self.io.write(b"-ERR Missing username\r\n").await; };
         self.username = name.to_string();
         self.io.write(format!("+OK user {} accepted\r\n", name).as_bytes()).await
@@ -494,11 +498,13 @@ mod tests {
                 username: "userA".into(),
                 password: "secretA".into(),
                 default_mailbox: "MailboxA".into(),
+                is_admin: false,
             },
             crate::model::UserOptions {
                 username: "userB".into(),
                 password: "secretB".into(),
                 default_mailbox: "MailboxB".into(),
+                is_admin: false,
             },
         ]
     }

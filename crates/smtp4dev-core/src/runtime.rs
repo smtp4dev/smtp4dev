@@ -118,7 +118,7 @@ impl AppState {
         let rspamd = std::sync::Arc::new(RspamdService::new(&settings.server.spam_scoring_config_path, &log));
         let rspamd_opt = if rspamd.is_available { Some(rspamd) } else { None };
         let harper = HarperService::new(&log).map(Arc::new);
-        let languagetool = LanguageToolService::new(&settings.data_dir).map(Arc::new);
+        let languagetool = LanguageToolService::new(&settings.data_dir, &log).map(Arc::new);
         let (tx, _) = broadcast::channel(4096);
         log.attach_hub(tx.clone());
         let scripting = ScriptingHost::new(&settings.server, &settings.relay);

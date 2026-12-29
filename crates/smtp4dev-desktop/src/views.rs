@@ -272,16 +272,16 @@ impl DesktopApp {
                 v_flex().p_3().gap_2()
                     .child(
                         h_flex().gap_1().items_center().flex_wrap()
-                            .child(Button::new("messages-compose").small().primary()
+                            .when(!self.mailbox_restricted(), |el| el.child(Button::new("messages-compose").small().primary()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/edit.svg"), gpui_fluent_ui::Hsla::white()))
                                 .label("Compose").disabled(!relay_available).on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| this.open_compose(window, cx)),
-                            ))
-                            .child(Button::new("messages-import").small()
+                            )))
+                            .when(!self.mailbox_restricted(), |el| el.child(Button::new("messages-import").small()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/upload.svg"), colors.neutral_foreground_1))
                                 .label("Import").disabled(!has_mailbox).on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.choose_eml_files(cx)),
-                            ))
+                            )))
                             .child(Button::new("messages-delete").small()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/delete.svg"), colors.neutral_foreground_1))
                                 .label("Delete").disabled(!has_selected).on_click(
@@ -291,11 +291,11 @@ impl DesktopApp {
                                     }
                                 }),
                             ))
-                            .child(Button::new("messages-relay").small()
+                            .when(!self.mailbox_restricted(), |el| el.child(Button::new("messages-relay").small()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/d-arrow-right.svg"), colors.neutral_foreground_1))
                                 .label("Relay...").disabled(!has_selected || !relay_available).on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| this.open_relay_for_selected(window, cx)),
-                            ))
+                            )))
                             .child(Button::new("messages-refresh").small().subtle()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/refresh.svg"), colors.neutral_foreground_1))
                                 .label("Refresh").disabled(loading || !has_mailbox).on_click(
@@ -917,15 +917,15 @@ impl DesktopApp {
                     }))
                     .child(
                         h_flex().gap_2().flex_wrap().pt(px(2.))
-                            .child(Button::new("reply-btn").small().primary()
+                            .when(!self.mailbox_restricted(), |el| el.child(Button::new("reply-btn").small().primary()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/back.svg"), gpui_fluent_ui::Hsla::white()))
-                                .label("Reply").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_reply(false, window, cx))))
-                            .child(Button::new("reply-all-btn").small()
+                                .label("Reply").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_reply(false, window, cx)))))
+                            .when(!self.mailbox_restricted(), |el| el.child(Button::new("reply-all-btn").small()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/back.svg"), colors.neutral_foreground_1))
-                                .label("Reply all").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_reply(true, window, cx))))
-                            .child(Button::new("relay-btn").small()
+                                .label("Reply all").on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_reply(true, window, cx)))))
+                            .when(!self.mailbox_restricted(), |el| el.child(Button::new("relay-btn").small()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/d-arrow-right.svg"), colors.neutral_foreground_1))
-                                .label("Relay...").disabled(!self.relay_available()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_relay(window, cx))))
+                                .label("Relay...").disabled(!self.relay_available()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_relay(window, cx)))))
                             .child(Button::new("download-btn").small()
                                 .icon_element(upstream_icon(include_bytes!("../../../assets/icons/download.svg"), colors.neutral_foreground_1))
                                 .label("Download").on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.download_selected_message(cx)))),

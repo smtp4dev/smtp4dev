@@ -692,7 +692,7 @@ impl ImapSession {
         let username = parts[0].clone();
         let password = parts[1].clone();
         let ok = if !self.opts.authentication_required { true } else {
-            self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(&username) && crate::config::constant_time_str_eq(&u.password, &password))
+            self.opts.login_candidates(&username).iter().any(|u| u.username.eq_ignore_ascii_case(&username) && crate::config::constant_time_str_eq(&u.password, &password))
         };
         if ok {
             self.authenticated = true;
@@ -775,7 +775,7 @@ impl ImapSession {
         if !self.opts.authentication_required {
             return true;
         }
-        self.opts.users.iter().any(|u| u.username.eq_ignore_ascii_case(username) && crate::config::constant_time_str_eq(&u.password, &password))
+        self.opts.login_candidates(username).iter().any(|u| u.username.eq_ignore_ascii_case(username) && crate::config::constant_time_str_eq(&u.password, &password))
     }
 
     async fn cmd_list(&mut self, tag: &str, args: &str, lsub: bool) -> Result<()> {
