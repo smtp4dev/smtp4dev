@@ -1669,11 +1669,19 @@ impl TuiApp {
                 return;
             }
             KeyEvent::F(9) => {
-                let (server, relay) = {
+                let (server, relay, editable) = {
                     let s = self.state.settings.read().await;
-                    (s.server.clone(), s.relay.clone())
+                    (s.server.clone(), s.relay.clone(), s.editable_settings_path.is_some())
                 };
-                self.modals.push(Modal::Settings(SettingsState::from_options(&server, &relay)));
+                self.modals.push(if editable {
+                    Modal::Settings(SettingsState::from_options(&server, &relay))
+                } else {
+                    Modal::MessageBox(MessageBoxState::info(
+                        "Settings",
+                        vec![SETTINGS_NOT_SAVEABLE.into()],
+                        MessageAction::None,
+                    ))
+                });
                 return;
             }
             KeyEvent::F(10) => {
@@ -3140,11 +3148,14 @@ fn tui_settings_value(server: &ServerOptions, relay: &RelayOptions) -> serde_jso
     })
 }
 
+const SETTINGS_NOT_SAVEABLE: &str =
+    "Settings cannot be saved because smtp4dev was started with --nousersettings.";
+
 async fn persist_tui_options(state: &Arc<AppState>, server: ServerOptions, relay: RelayOptions) -> Result<()> {
-    let data_dir = { state.settings.read().await.data_dir.clone() };
+    let file = { state.settings.read().await.editable_settings_path.clone() }
+        .ok_or_else(|| anyhow!(SETTINGS_NOT_SAVEABLE))?;
     let value = tui_settings_value(&server, &relay);
     let text = serde_json::to_string_pretty(&value)?;
-    let file = data_dir.join("appsettings.json");
     smtp4dev_core::fsutil::write_atomic_private(&file, text.as_bytes())
         .map_err(|e| anyhow!("Writing {}: {e}", file.display()))?;
     let mut s = state.settings.write().await;
@@ -3298,5 +3309,27 @@ impl TuiApp {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_persistence_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nousersettings_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("smtp4dev-tui-settings-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = vec!["--nousersettings".to_string(), format!("--baseappdatapath={}", dir.display()), "--db=".to_string()];
+        let cli = smtp4dev_core::config::parse_cli(&args, false);
+        let settings = smtp4dev_core::config::load_settings(&cli, None, false).unwrap();
+        let (server, relay) = (settings.server.clone(), settings.relay.clone());
+        let state = AppState::new(settings, false, Default::default(), false, false).await.unwrap();
+
+        let result = persist_tui_options(&state, server, relay).await;
+
+        assert!(result.is_err());
+        assert!(!dir.join("appsettings.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

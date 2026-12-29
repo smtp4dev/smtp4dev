@@ -305,11 +305,7 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     if let Err(e) = config::persist_settings(&old_settings, &update, &locked) {
         return Err((500, format!("Failed saving settings: {e}")));
     }
-    if let Some(settings_path) = new_settings
-        .editable_settings_path
-        .clone()
-        .or_else(|| config::get_editable_settings_path(new_settings.no_user_settings))
-    {
+    if let Some(settings_path) = &new_settings.editable_settings_path {
         if let Ok(text) = std::fs::read_to_string(settings_path) {
             if let Ok(raw) = config::parse_jsonc(&text) {
                 new_settings.base_raw = raw;
