@@ -14,7 +14,15 @@ impl DesktopApp {
         self.sessions_loading = true;
         let api = self.api.clone();
         let tx = self.tx.clone();
-        let page = self.sessions_page.max(1);
+        let url = self.sessions_url();
+        spawn(tx, async move {
+            Msg::Sessions(api.get_json::<Paged<SessionSummary>>(&url).await)
+        });
+        cx.notify();
+    }
+
+    /// The list request for the current session sort and page.
+    pub(crate) fn sessions_url(&self) -> String {
         let sort_col = match self.sessions_sort_col.min(5) {
             0 => "started",
             1 => "client",
@@ -23,14 +31,10 @@ impl DesktopApp {
             4 => "ended",
             _ => "status",
         };
-        let sort_desc = self.sessions_sort_desc;
-        spawn(tx, async move {
-            Msg::Sessions(api.get_json::<Paged<SessionSummary>>(&format!(
-                "/api/Sessions?page={}&pageSize=50&sortColumn={}&sortIsDescending={}",
-                page, sort_col, sort_desc
-            )).await)
-        });
-        cx.notify();
+        format!(
+            "/api/Sessions?page={}&pageSize=50&sortColumn={}&sortIsDescending={}",
+            self.sessions_page.max(1), sort_col, self.sessions_sort_desc
+        )
     }
 
     pub(crate) fn open_session(&mut self, id: String) {

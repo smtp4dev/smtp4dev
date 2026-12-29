@@ -279,6 +279,7 @@ jobs:
             'test_gpui_ui_regressions_e2e.py',
             'test_gpui_html_preview_e2e.py',
             'test_gpui_notifications_welcome_e2e.py',
+            'test_gpui_hub_fallback_e2e.py',
             'test_gpui_webgl2_fallback_e2e.py',
             'test_gpui_basepath_e2e.py'
           )
