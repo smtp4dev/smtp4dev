@@ -1,6 +1,8 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
@@ -62,6 +64,30 @@ namespace Rnwood.Smtp4dev.Tests.E2E
             }, new E2ETestOptions { Arguments = { $"--baseappdatapath={dataDir.Path}" } });
 
             Assert.False(File.Exists(Path.Combine(dataDir.Path, "appsettings.json")));
+        }
+
+        [Fact]
+        public void SettingsStayEditableWhenRequestedConcurrently()
+        {
+            using var dataDir = new TempDirectory();
+
+            RunE2ETest(context =>
+            {
+                using var client = new HttpClient { BaseAddress = context.BaseUrl };
+                // The settings file must exist for it to be checked
+                Assert.Equal(HttpStatusCode.OK, Save(client, GetServer(client)));
+
+                int notEditable = 0;
+                Parallel.For(0, 4000, new ParallelOptions { MaxDegreeOfParallelism = 4 }, _ =>
+                {
+                    if (!(bool)GetServer(client)["settingsAreEditable"])
+                    {
+                        Interlocked.Increment(ref notEditable);
+                    }
+                });
+
+                Assert.Equal(0, notEditable);
+            }, new E2ETestOptions { BaseAppDataPath = dataDir.Path });
         }
 
         private static JsonObject GetServer(HttpClient client) =>

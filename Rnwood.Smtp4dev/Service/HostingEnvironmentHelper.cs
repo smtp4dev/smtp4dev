@@ -73,7 +73,8 @@ namespace Rnwood.Smtp4dev.Service
                     try
                     {
                         //Test file can be opened in write mode
-                        File.OpenWrite(editableSettingsFile).Close();
+                        //Shared, so that requests checking at the same time do not fail each other
+                        new FileStream(editableSettingsFile, FileMode.Open, FileAccess.Write, FileShare.ReadWrite).Dispose();
                         return true;
                     }
                     catch (IOException)

@@ -37,6 +37,43 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
                     await route.FulfillAsync(new RouteFulfillOptions { Status = 500, Body = "Save failed" });
                 });
 
+                // Saves a setting as another client would, and waits for the page to have loaded it.
+                // Waiting for any response is not enough, as an earlier change can still be causing some.
+                async Task ChangeElsewhereAsync(int sessions)
+                {
+                    var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    async void OnResponse(object sender, IResponse pageResponse)
+                    {
+                        if (pageResponse.Request.Method == "GET" && pageResponse.Url.EndsWith("/api/Server")
+                            && (int)JsonNode.Parse(await pageResponse.TextAsync())["numberOfSessionsToKeep"] == sessions)
+                        {
+                            loaded.TrySetResult();
+                        }
+                    }
+
+                    page.Response += OnResponse;
+                    try
+                    {
+                        using var client = new HttpClient { BaseAddress = baseUrl };
+                        JsonObject server = JsonNode.Parse(await client.GetStringAsync("api/Server")).AsObject();
+                        server["numberOfSessionsToKeep"] = sessions;
+
+                        using var content = new StringContent(server.ToJsonString(), Encoding.UTF8, "application/json");
+                        using HttpResponseMessage response = await client.PostAsync("api/Server", content);
+                        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+                        // Docker polls for changes to the settings file, so this can take several seconds
+                        await loaded.Task.WaitAsync(TimeSpan.FromSeconds(60));
+                    }
+                    finally
+                    {
+                        page.Response -= OnResponse;
+                    }
+
+                    // The form is updated after a further request for the client settings
+                    await page.WaitForTimeoutAsync(2000);
+                }
+
                 await page.GotoAsync(baseUrl.ToString());
                 var home = new HomePage(page);
                 ILocator dialog = page.Locator(".el-dialog:visible");
@@ -47,27 +84,27 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
                 // An unedited form follows changes made elsewhere
                 await home.OpenSettingsAsync();
                 await messagesToKeep.WaitForAsync();
-                await ChangeElsewhereAsync(page, baseUrl, 51);
+                await ChangeElsewhereAsync(51);
                 await Assertions.Expect(sessionsToKeep).ToHaveValueAsync("51");
-                await ChangeElsewhereAsync(page, baseUrl, 54);
+                await ChangeElsewhereAsync(54);
                 await Assertions.Expect(sessionsToKeep).ToHaveValueAsync("54");
 
                 // Unsaved edits are kept
                 await messagesToKeep.FillAsync("77");
                 await messagesToKeep.PressAsync("Tab");
-                await ChangeElsewhereAsync(page, baseUrl, 52);
+                await ChangeElsewhereAsync(52);
                 await Assertions.Expect(messagesToKeep).ToHaveValueAsync("77");
 
                 // ...including after a save which failed
                 await home.SettingsDialog.SaveAsync();
                 await dialog.Locator(".el-alert--error").WaitForAsync();
-                await ChangeElsewhereAsync(page, baseUrl, 53);
+                await ChangeElsewhereAsync(53);
                 await Assertions.Expect(messagesToKeep).ToHaveValueAsync("77");
 
                 // Closing the dialog gives up the edits, and it follows changes again
                 await dialog.Locator(".el-dialog__headerbtn").ClickAsync();
                 await dialog.WaitForAsync(new() { State = WaitForSelectorState.Hidden });
-                await ChangeElsewhereAsync(page, baseUrl, 55);
+                await ChangeElsewhereAsync(55);
                 await home.OpenSettingsAsync();
                 await Assertions.Expect(messagesToKeep).ToHaveValueAsync("100");
                 await Assertions.Expect(sessionsToKeep).ToHaveValueAsync("55");
@@ -77,27 +114,9 @@ namespace Rnwood.Smtp4dev.Tests.E2E.WebUI
                 ILocator pageSize = Input("Page size");
                 await pageSize.FillAsync("17");
                 await pageSize.PressAsync("Tab");
-                await ChangeElsewhereAsync(page, baseUrl, 56);
+                await ChangeElsewhereAsync(56);
                 await Assertions.Expect(pageSize).ToHaveValueAsync("17");
             }, options);
-        }
-
-        /// <summary>Saves a setting as another client would, and waits for the page to have reacted.</summary>
-        private static async Task ChangeElsewhereAsync(IPage page, Uri baseUrl, int sessionsToKeep)
-        {
-            await page.RunAndWaitForResponseAsync(async () =>
-            {
-                using var client = new HttpClient { BaseAddress = baseUrl };
-                JsonObject server = JsonNode.Parse(await client.GetStringAsync("api/Server")).AsObject();
-                server["numberOfSessionsToKeep"] = sessionsToKeep;
-
-                using var content = new StringContent(server.ToJsonString(), Encoding.UTF8, "application/json");
-                using HttpResponseMessage response = await client.PostAsync("api/Server", content);
-                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            }, response => response.Url.EndsWith("/api/ClientSettings", StringComparison.OrdinalIgnoreCase));
-
-            // The response still has to be applied to the form
-            await page.WaitForTimeoutAsync(1000);
         }
     }
 }
