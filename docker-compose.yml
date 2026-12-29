@@ -1,9 +1,7 @@
-# SECURITY WARNING: The port configuration below publishes smtp4dev to ALL network interfaces.
-# This means it may be accessible from outside your machine. For security, consider using:
-#   - '127.0.0.1:5000:80'   # Web interface (localhost only)
-#   - '127.0.0.1:25:25'     # SMTP server (localhost only)
-#   - '127.0.0.1:143:143'   # IMAP server (localhost only)
-#   - '127.0.0.1:110:110'   # POP3 server (localhost only)
+# The ports below are published on 127.0.0.1, so only this computer can reach them.
+# Captured mail needs no authentication by default. Remove the 127.0.0.1: prefix
+# only on a network you trust, or set AuthenticationRequired,
+# WebAuthenticationRequired and add users first.
 # See https://smtp4dev.github.io/docs/docker-security/ for detailed security guidelines.
 #
 # Upgrading from the .NET v3 image: the database and settings under the
@@ -15,15 +13,14 @@ services:
     image: rnwood/smtp4dev:v4
     restart: on-failure
     ports:
-      # Change the number before : to the port the web interface should be accessible on.
-      # Add 127.0.0.1: prefix for localhost-only access (recommended for security).
-      - '5000:80'
-      # Change the number before : to the port the SMTP server should be accessible on.
-      - '25:25'
-      # Change the number before : to the port the IMAP server should be accessible on.
-      - '143:143'
-      # Change the number before : to the port the POP3 server should be accessible on.
-      - '110:110'
+      # Change the middle number to the port the web interface should be accessible on.
+      - '127.0.0.1:5000:80'
+      # Change the middle number to the port the SMTP server should be accessible on.
+      - '127.0.0.1:25:25'
+      # Change the middle number to the port the IMAP server should be accessible on.
+      - '127.0.0.1:143:143'
+      # Change the middle number to the port the POP3 server should be accessible on.
+      - '127.0.0.1:110:110'
     volumes:
       # This is where smtp4dev stores the database and user settings.
       - smtp4dev-data:/smtp4dev

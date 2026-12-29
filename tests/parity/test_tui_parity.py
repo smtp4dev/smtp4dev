@@ -474,6 +474,7 @@ def launch_tui(exe, cwd, data_dir):
         "--relaysmtpserver=127.0.0.1",
         f"--relaysmtpport={RELAY_PORT}",
         "--relaytlsmode=None",
+        "--allowremoteconnections-",  # Pinned: the 3.x and Rust defaults differ (#2161).
     ]
     # Do not redirect stdout/stderr: both Terminal.Gui and the Rust TUI require a real console.
     proc = subprocess.Popen(args, cwd=str(cwd), creationflags=CREATE_NEW_CONSOLE, env=clean_env(Path(data_dir) / "appdata"))

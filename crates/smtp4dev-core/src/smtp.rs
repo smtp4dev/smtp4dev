@@ -72,10 +72,11 @@ async fn bind_smtp_listeners(opts: &ServerOptions) -> Result<(Vec<TcpListener>, 
     };
     let mut listeners = Vec::new();
     if opts.bind_address.is_none() && !opts.allow_remote_connections && !opts.disable_ipv6 {
-        let l6 = bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), opts.port as u16, true)?;
-        let port = l6.local_addr()?.port();
-        listeners.push(l6);
-        if let Ok(l4) = bind_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), port, false) { listeners.push(l4); }
+        // ::1 is optional so that hosts without IPv6 still start.
+        let l4 = bind_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), opts.port as u16, false)?;
+        let port = l4.local_addr()?.port();
+        listeners.push(l4);
+        if let Ok(l6) = bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), port, true) { listeners.push(l6); }
     } else {
         let dual = bind_addr.is_ipv6() && opts.bind_address.is_none() && opts.allow_remote_connections;
         let l = bind_listener(bind_addr, opts.port as u16, dual)?;

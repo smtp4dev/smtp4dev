@@ -7,7 +7,7 @@ A dummy SMTP server for Windows, Linux, macOS and Docker. Lets you test your app
 
 ## v4: Rust rewrite
 
-smtp4dev v4 is a feature-matched, drop-in Rust rewrite of the original .NET implementation. It keeps the same APIs, CLI options, environment variables, `appsettings.json` settings, SQLite database schema/migrations and SMTP/IMAP/POP3 behaviour plus a set of intentional protocol/UI improvements documented below, so existing v3 installations can upgrade without changing their data or configuration. The original .NET implementation is preserved on the [`V3` branch](https://github.com/smtp4dev/smtp4dev/tree/V3). **`V3` is the stable line for now until we get feedback on v4**, and for now every feature and bug fix must consider both `V3` (.NET) and `main` (v4 Rust); see [CONTRIBUTING.md](CONTRIBUTING.md).
+smtp4dev v4 is a feature-matched, drop-in Rust rewrite of the original .NET implementation. It keeps the same APIs, CLI options, environment variables, `appsettings.json` settings, SQLite database schema/migrations and SMTP/IMAP/POP3 behaviour plus a set of intentional protocol/UI improvements documented below, so existing v3 installations can upgrade without changing their data or configuration, except that [remote access is now off by default](#remote-access-is-off-by-default-read-this-before-upgrading-from-3x). The original .NET implementation is preserved on the [`V3` branch](https://github.com/smtp4dev/smtp4dev/tree/V3). **`V3` is the stable line for now until we get feedback on v4**, and for now every feature and bug fix must consider both `V3` (.NET) and `main` (v4 Rust); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Why the move to Rust:
 - **Fast and lightweight:** native binaries start quickly and use less memory, with no .NET runtime needed for standalone downloads.
@@ -15,6 +15,31 @@ Why the move to Rust:
 - **Same behaviour, fewer moving parts:** SMTP, IMAP, POP3, TLS, scripting, spam/grammar/HTML analysis and the REST/SignalR APIs live in one self-contained Rust workspace, released through the same WinGet, Docker Hub, GitHub Releases and NuGet channels.
 
 See [RELEASING.md](RELEASING.md) for release channels and upgrade details, and [tests/parity/README.md](tests/parity/README.md) for parity coverage and known limitations.
+
+## Remote access is off by default (read this before upgrading from 3.x)
+
+> [!IMPORTANT]
+> **Outside containers, the SMTP, IMAP and POP3 servers now accept connections from this computer only.**
+>
+> **Who is affected:** anyone whose native install (command line, desktop app, Windows service or IIS) receives mail from, or is read by, **another machine**. That includes a shared team server, applications in VMs, WSL or containers sending to smtp4dev on the host, and **most users upgrading from 3.x**, because 3.x did not write its old default to the settings file.
+>
+> **To restore remote access, set `AllowRemoteConnections` to `true`** in any one of these ways:
+> - command line: `--allowremoteconnections`
+> - environment: `ServerOptions__AllowRemoteConnections=true`
+> - `appsettings.json`: `{ "ServerOptions": { "AllowRemoteConnections": true } }`
+> - Settings page: **Allow remote connections** (from the computer running smtp4dev)
+>
+> Captured mail needs no authentication by default, so when allowing remote access also set `AuthenticationRequired` and add users unless you trust the network.
+
+What does not change:
+
+- **Containers** (the official images and others that smtp4dev detects) still listen on all interfaces, so published ports keep working.
+- **The web interface and API** already listen on `localhost` only for native installs, and on all interfaces in the official images.
+- An `AllowRemoteConnections` or `BindAddress` value you have set yourself keeps its meaning.
+
+With Docker, what is exposed is decided by how you publish ports. `-p 25:25` or `--network host` still makes unauthenticated mail reachable from your network; use `-p 127.0.0.1:25:25` to keep it on your computer. The sample [docker-compose.yml](docker-compose.yml) does this. If you use your own image and runtime that smtp4dev does not detect as a container, set `ServerOptions__AllowRemoteConnections=true`.
+
+smtp4dev logs a warning at startup when mail or the web interface is reachable from other machines without authentication.
 
 ## Prerequisites
 

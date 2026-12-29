@@ -212,6 +212,7 @@ def main():
                     str(exe), "--baseappdatapath", str(data_dir),
                     f"--urls=http://127.0.0.1:{web}",
                     f"--smtpport={smtp}", f"--imapport={imap}", f"--pop3port={pop3}",
+                    "--allowremoteconnections-",  # Pinned: the 3.x and Rust defaults differ (#2161).
                 ]
                 process = subprocess.Popen(args, cwd=str(cwd), stdout=log, stderr=subprocess.STDOUT, env=clean_env(temp / f"appdata-{label}"))
                 servers.append((process, log, log_path))

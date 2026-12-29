@@ -136,8 +136,8 @@ def compare_exact_case(name, args, env_extra=None, use_data=False, expect_rc=Non
                 out.append(line)
             return out
         auth_names = {"--SmtpAuthTypesNotSecure=VALUE", "--SmtpAuthTypesSecure=VALUE"}
-        n_ref = strip_help_blocks(n_ref, auth_names)
-        n_rust = strip_help_blocks(n_rust, auth_names | RUST_ONLY_OPTIONS)
+        n_ref = strip_help_blocks(n_ref, auth_names | {"--allowremoteconnections"})
+        n_rust = strip_help_blocks(n_rust, auth_names | RUST_ONLY_OPTIONS | {"--allowremoteconnections"})
         n_err_ref = normalize_output(err_ref, ref_dir)
         n_err_rust = normalize_output(err_rust, rust_dir)
         # Paths inside DataDir lines should compare structurally (<DATA> replaced above).
@@ -335,13 +335,15 @@ def main():
         non_option_rust = [l for l in body_rust if not l.startswith(" ") and l.strip()]
         missing = sorted(set(blocks_ref) - set(blocks_rust))
         extra = sorted(set(blocks_rust) - set(blocks_ref))
-        changed = sorted(k for k in (set(blocks_ref) & set(blocks_rust)) if k not in intentional_help and blocks_ref[k] != blocks_rust[k])
+        changed = sorted(k for k in (set(blocks_ref) & set(blocks_rust)) if k not in intentional_help | {"--allowremoteconnections"} and blocks_ref[k] != blocks_rust[k])
         check(f"CLI help {label} exit status", rc_ref == rc_rust == 0, f"ref={rc_ref} rust={rc_rust}")
         check(f"CLI help {label} preserves all reference options", not missing, f"missing={missing}")
         check(f"CLI help {label} only adds documented options", extra == sorted(RUST_ONLY_OPTIONS), f"extra={extra}")
         check(f"CLI help {label} unchanged option descriptions match reference", not changed and non_option_ref == non_option_rust, f"changed={changed} non_option={non_option_ref} vs {non_option_rust}")
         auth_ok = all(k in blocks_rust and all(m in " ".join(blocks_rust[k]) for m in ("ANONYMOUS", "PLAIN", "LOGIN", "CRAM-MD5", "XOAUTH2", "SCRAM-SHA-256", "SCRAM-SHA-1")) for k in intentional_help)
         check(f"CLI help {label} documents added SMTP auth mechanisms", auth_ok, f"{[blocks_rust.get(k) for k in sorted(intentional_help)]}")
+        remote_help = " ".join(line.strip() for line in blocks_rust.get("--allowremoteconnections", []))
+        check(f"CLI help {label} documents the remote connections default", "Off by default" in remote_help, remote_help)
 
     compare_exact_case("Unknown argument output parity", ["--doesnotexist"], expect_rc=1)
     compare_exact_case("Positional argument rejection parity", ["unexpected"], expect_rc=1)
