@@ -293,6 +293,7 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
                         if let Err(e) = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(shutdown).await { let _ = e; }
                     }
                     WebListener::Tls(listener) => {
+                        let app = app.layer(axum::Extension(smtp4dev_web::TlsConnection));
                         if let Err(e) = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(shutdown).await { let _ = e; }
                     }
                 }

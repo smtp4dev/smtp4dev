@@ -66,6 +66,7 @@ pub const DEFAULT_HTML_VALIDATE_CONFIG: &str =
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ServerOptions {
     pub urls: Option<String>,
+    pub public_origin: Option<String>,
     pub port: i32,
     pub allow_remote_connections: bool,
     pub bind_address: Option<String>,
@@ -125,6 +126,7 @@ impl Default for ServerOptions {
     fn default() -> Self {
         Self {
             urls: Some("http://localhost:5000".to_string()),
+            public_origin: None,
             port: 25,
             allow_remote_connections: true,
             bind_address: None,
@@ -927,6 +929,9 @@ fn settings_from_value(raw: &Value, data_dir: PathBuf, content_root: PathBuf, cl
 
     let mut server = ServerOptions {
         urls: opt_string(&s, "Urls").or(def.urls),
+        public_origin: opt_string(&s, "PublicOrigin")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
         port: opt_i32(&s, "Port")?.unwrap_or(def.port),
         allow_remote_connections: opt_bool(&s, "AllowRemoteConnections")?.unwrap_or(def.allow_remote_connections),
         bind_address: opt_string(&s, "BindAddress"),
@@ -1627,5 +1632,32 @@ mod editable_settings_path_tests {
         let path = resolve_editable_settings_path(&cli_no_settings, data_dir);
         assert_ne!(path, Some(expected));
         assert!(path.is_some());
+    }
+
+    #[test]
+    fn public_origin_is_loaded_from_server_options() {
+        let raw = json!({
+            "ServerOptions": {"PublicOrigin": " https://smtp4dev.example "}
+        });
+        let settings = super::settings_from_value(
+            &raw,
+            PathBuf::from("smtp4dev-data"),
+            PathBuf::from("."),
+            &CliOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(settings.server.public_origin.as_deref(), Some("https://smtp4dev.example"));
+
+        let empty = json!({"ServerOptions": {"PublicOrigin": ""}});
+        let settings = super::settings_from_value(
+            &empty,
+            PathBuf::from("smtp4dev-data"),
+            PathBuf::from("."),
+            &CliOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(settings.server.public_origin, None);
     }
 }
