@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import shutil
+import smtplib
 import socket
 import ssl
 import subprocess
@@ -290,6 +291,43 @@ def test_public_origin():
             for origin, status in ((public, b"101"), ("https://evil.example", b"403")):
                 actual = websocket_status(web_port, "/hubs/notifications", {"Origin": origin}, host="smtp4dev:5000")
                 check(f"WebSocket with rewritten Host and PublicOrigin: {origin}", actual == status, repr(actual))
+        finally:
+            stop(proc, log)
+
+
+def test_settings_save_keeps_listening():
+    """Saving settings restarts the mail servers, which must get their ports back."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        data_dir = tmp / "data"
+        data_dir.mkdir()
+        ports = {name: free_port() for name in ("smtp", "imap", "pop3")}
+        # Not start_server, which gives every mail port as 0.
+        web_port = free_port()
+        base = f"http://127.0.0.1:{web_port}"
+        log_path = tmp / "rebind.log"
+        log = log_path.open("wb")
+        proc = subprocess.Popen(
+            [str(RUST_EXE), f"--urls={base}", "--baseappdatapath", str(data_dir)]
+            + [f"--{name}port={port}" for name, port in ports.items()],
+            cwd=str(RUST_CWD), stdout=log, stderr=subprocess.STDOUT, env=clean_env(tmp))
+        try:
+            wait_ready(base, proc, log_path)
+            refused = []
+            for attempt in range(60):
+                # Mail between saves makes a listener that is slow to close likely.
+                with smtplib.SMTP("127.0.0.1", ports["smtp"], timeout=10) as client:
+                    client.sendmail("a@example.test", ["b@example.test"], "Subject: rebind\r\n\r\nbody\r\n")
+                dto = json.loads(request(base, "/api/Server")[2])
+                status = post_server(base, dto)[0]
+                for name, port in ports.items():
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+                    except OSError:
+                        refused.append((attempt, name, status))
+                if refused:
+                    break
+            check("mail servers listen again as soon as settings are saved", not refused, repr(refused))
         finally:
             stop(proc, log)
 
@@ -725,6 +763,7 @@ def main():
     test_https_origin_checks()
     test_csrf_every_endpoint()
     test_public_origin()
+    test_settings_save_keeps_listening()
     test_api_compatibility_edges()
     print("\nRESULT:", "ALL PASS" if not failures else f"{len(failures)} FAILURE(S): {failures}")
     return 1 if failures else 0

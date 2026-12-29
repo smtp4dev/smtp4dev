@@ -12,6 +12,7 @@ bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 http.workspace = true
+http-body = "1"
 md-5 = "0.10"
 mailparse.workspace = true
 multer = "3"

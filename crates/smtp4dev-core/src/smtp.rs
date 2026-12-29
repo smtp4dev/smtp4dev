@@ -103,8 +103,10 @@ impl SmtpServer {
             let state = state.clone();
             joins.push(tokio::spawn(async move { accept_loop(listener, inner, state).await; }));
         }
-        let _joins = AbortOnDrop(joins);
+        let joins = AbortOnDrop(joins);
         let _ = shutdown.changed().await;
+        // The ports must be free on return: a restart binds them again at once.
+        joins.stop().await;
     }
 }
 

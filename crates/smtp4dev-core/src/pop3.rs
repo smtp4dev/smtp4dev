@@ -93,8 +93,10 @@ impl Pop3Server {
                 }
             }));
         }
-        let _joins = AbortOnDrop(joins);
+        let joins = AbortOnDrop(joins);
         let _ = shutdown.changed().await;
+        // The ports must be free on return: a restart binds them again at once.
+        joins.stop().await;
     }
 }
 
