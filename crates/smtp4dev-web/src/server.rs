@@ -1,4 +1,5 @@
 //! Server DTO + settings update and auth helpers shared by API handlers.
+use crate::access::{find_user, is_restriction_active, Access};
 use anyhow::{anyhow, bail, Result};
 use smtp4dev_core::config::{self, Settings, TlsMode};
 use smtp4dev_core::model::*;
@@ -34,7 +35,7 @@ const SERVER_ENV_PROPS: &[&str] = &[
     "HostName", "ImapPort", "Pop3Port", "Pop3SecureConnectionRequired", "RecreateDb", "LockSettings", "DisableMessageSanitisation",
     "CredentialsValidationExpression", "AuthenticationRequired", "SecureConnectionRequired",
     "SmtpAllowAnyCredentials", "RecipientValidationExpression", "MessageValidationExpression",
-    "CommandValidationExpression", "DisableIPv6", "Users", "WebAuthenticationRequired",
+    "CommandValidationExpression", "DisableIPv6", "Users", "WebAuthenticationRequired", "RestrictUsersToOwnMailbox",
     "DeliverMessagesToUsersDefaultMailbox", "SmtpEnabledAuthTypesWhenNotSecureConnection",
     "SmtpEnabledAuthTypesWhenSecureConnection", "Mailboxes", "HtmlValidateConfig", "DisableHtmlValidation",
     "DisableHtmlCompatibilityCheck", "SpamScoringEnabled", "SpamScoringConfigPath", "GrammarChecker", "GrammarLanguage", "MaxMessageSize",
@@ -116,13 +117,48 @@ pub fn compute_env_locked() -> std::collections::BTreeMap<String, String> {
     out
 }
 
+/// The server DTO as `current_user` may see it.
 pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> ServerDto {
+    let restricted = Access::resolve(&state.settings.read().await.server, current_user) != Access::Full;
+    if restricted {
+        mailbox_user_server_dto(state, current_user).await
+    } else {
+        full_server_dto(state, current_user).await
+    }
+}
+
+/// Only what the message pages need: no users, passwords, relay or routing settings.
+async fn mailbox_user_server_dto(state: &AppState, current_user: Option<&str>) -> ServerDto {
+    let s = state.settings.read().await;
+    let opts = &s.server;
+    let user = current_user.and_then(|name| find_user(&opts.users, name));
+    ServerDto {
+        is_running: state.is_running.load(Ordering::SeqCst),
+        port: opts.port,
+        host_name: opts.host_name.clone(),
+        disable_message_sanitisation: opts.disable_message_sanitisation,
+        disable_html_validation: opts.disable_html_validation,
+        disable_html_compatibility_check: opts.disable_html_compatibility_check,
+        spam_scoring_enabled: opts.spam_scoring_enabled,
+        grammar_checker: opts.grammar_checker.clone(),
+        grammar_language: opts.grammar_language.clone(),
+        web_authentication_required: opts.web_authentication_required,
+        restrict_users_to_own_mailbox: Some(true),
+        is_desktop_app: state.desktop_app,
+        current_user_name: current_user.map(String::from),
+        current_user_default_mailbox_name: user.map(|u| u.default_mailbox.clone()).unwrap_or_default(),
+        current_user_is_admin: false,
+        ..Default::default()
+    }
+}
+
+async fn full_server_dto(state: &AppState, current_user: Option<&str>) -> ServerDto {
     let s = state.settings.read().await;
     let opts = &s.server;
     let editable = !state.all_locked.load(Ordering::SeqCst) && state.is_editable_file.load(Ordering::SeqCst);
     let mut locked = state.locked_settings.read().await.clone();
     if !editable {
-        for key in ["settingsAreEditable", "lockedSettings", "isRunning", "exception", "port", "hostName", "allowRemoteConnections", "bindAddress", "numberOfMessagesToKeep", "numberOfSessionsToKeep", "imapPort", "imapTlsMode", "pop3Port", "pop3TlsMode", "pop3SecureConnectionRequired", "disableMessageSanitisation", "tlsMode", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "maxMessageSize", "authenticationRequired", "credentialsValidationExpression", "secureConnectionRequired", "recipientValidationExpression", "messageValidationExpression", "disableIPv6", "users", "mailboxes", "relaySmtpServer", "relaySmtpPort", "relayAutomaticEmails", "relaySenderAddress", "relayLogin", "relayPassword", "relayTlsMode", "relayAutomaticRelayExpression", "webAuthenticationRequired", "deliverMessagesToUsersDefaultMailbox", "desktopMinimiseToTrayIcon", "isDesktopApp", "smtpAllowAnyCredentials", "smtpEnabledAuthTypesWhenSecureConnection", "smtpEnabledAuthTypesWhenNotSecureConnection", "currentUserName", "currentUserDefaultMailboxName", "htmlValidateConfig", "disableHtmlValidation", "disableHtmlCompatibilityCheck", "spamScoringEnabled", "spamScoringConfigPath", "grammarChecker", "grammarLanguage", "commandValidationExpression", "oAuth2Authority", "oAuth2Audience", "oAuth2Issuer"] {
+        for key in ["settingsAreEditable", "lockedSettings", "isRunning", "exception", "port", "hostName", "allowRemoteConnections", "bindAddress", "numberOfMessagesToKeep", "numberOfSessionsToKeep", "imapPort", "imapTlsMode", "pop3Port", "pop3TlsMode", "pop3SecureConnectionRequired", "disableMessageSanitisation", "tlsMode", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "maxMessageSize", "authenticationRequired", "credentialsValidationExpression", "secureConnectionRequired", "recipientValidationExpression", "messageValidationExpression", "disableIPv6", "users", "mailboxes", "relaySmtpServer", "relaySmtpPort", "relayAutomaticEmails", "relaySenderAddress", "relayLogin", "relayPassword", "relayTlsMode", "relayAutomaticRelayExpression", "webAuthenticationRequired", "restrictUsersToOwnMailbox", "deliverMessagesToUsersDefaultMailbox", "desktopMinimiseToTrayIcon", "isDesktopApp", "smtpAllowAnyCredentials", "smtpEnabledAuthTypesWhenSecureConnection", "smtpEnabledAuthTypesWhenNotSecureConnection", "currentUserName", "currentUserDefaultMailboxName", "htmlValidateConfig", "disableHtmlValidation", "disableHtmlCompatibilityCheck", "spamScoringEnabled", "spamScoringConfigPath", "grammarChecker", "grammarLanguage", "commandValidationExpression", "oAuth2Authority", "oAuth2Audience", "oAuth2Issuer"] {
             let reason = locked
                 .get(key)
                 .filter(|reason| reason.to_ascii_lowercase().contains("running in a container"))
@@ -192,6 +228,8 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
         smtp_enabled_auth_types_when_not_secure_connection: split_auth(&opts.smtp_enabled_auth_types_when_not_secure_connection),
         current_user_name,
         current_user_default_mailbox_name: current_user_default,
+        current_user_is_admin: true,
+        restrict_users_to_own_mailbox: Some(opts.restrict_users_to_own_mailbox),
         html_validate_config: opts.html_validate_config.clone(),
         disable_html_validation: opts.disable_html_validation,
         disable_html_compatibility_check: opts.disable_html_compatibility_check,
@@ -206,11 +244,12 @@ pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> S
     }
 }
 
-pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> std::result::Result<(), (u16, String)> {
+pub async fn apply_server_update(state: &Arc<AppState>, mut update: ServerDto) -> std::result::Result<(), (u16, String)> {
     let _update_guard = state.settings_update_lock.lock().await;
     let editable = !state.all_locked.load(Ordering::SeqCst) && state.is_editable_file.load(Ordering::SeqCst);
     if !editable { return Err((401, "Settings are locked".into())); }
-    let current = build_server_dto(state, None).await;
+    let current = full_server_dto(state, None).await;
+    update.restrict_users_to_own_mailbox = update.restrict_users_to_own_mailbox.or(current.restrict_users_to_own_mailbox);
     let locked = state.locked_settings.read().await.clone();
     let current_json = serde_json::to_value(&current).unwrap_or_default();
     let update_json = serde_json::to_value(&update).unwrap_or_default();
@@ -264,6 +303,10 @@ pub async fn apply_server_update(state: &Arc<AppState>, update: ServerDto) -> st
     server.mailboxes = update.mailboxes.clone();
     server.web_authentication_required = update.web_authentication_required;
     server.deliver_messages_to_users_default_mailbox = update.deliver_messages_to_users_default_mailbox;
+    server.restrict_users_to_own_mailbox = update.restrict_users_to_own_mailbox.unwrap_or(false);
+    if is_restriction_active(&server) && !server.users.iter().any(|u| u.is_admin) {
+        return Err((400, "At least one user must have IsAdmin when users are restricted to their own mailbox and web authentication is required.".into()));
+    }
     server.smtp_allow_any_credentials = update.smtp_allow_any_credentials;
     server.smtp_enabled_auth_types_when_secure_connection = update.smtp_enabled_auth_types_when_secure_connection.join(",");
     server.smtp_enabled_auth_types_when_not_secure_connection = update.smtp_enabled_auth_types_when_not_secure_connection.join(",");

@@ -1,5 +1,6 @@
 //! Axum web host: compatible REST API, SignalR-compatible hub, GPUI WASM UI serving and auth.
 #![recursion_limit = "512"]
+pub mod access;
 pub mod api;
 pub mod hubs;
 pub mod server;
@@ -13,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, on, post, MethodFilter};
 use axum::Router;
 use base64::Engine as _;
+use smtp4dev_core::config::ServerOptions;
 use smtp4dev_core::runtime::AppState;
 use std::future::Future;
 use std::pin::Pin;
@@ -34,7 +36,9 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
 
     let (api_router, openapi_document) = api::api_openapi_router().split_for_parts();
     api::set_openapi_document(openapi_document);
-    let api_router = api_router.layer(middleware::from_fn(api_compat_middleware));
+    let api_router = api_router
+        .route_layer(middleware::from_fn_with_state(state.clone(), access::api_access_middleware))
+        .layer(middleware::from_fn(api_compat_middleware));
 
     let hub_router = Router::new().without_v07_checks()
         // Browsers open WebSockets with CONNECT over HTTP/2 (RFC 8441).
@@ -509,11 +513,11 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: He
     // trailing slash, so axum sends `/base/` to the outer fallback. Serve the
     // UI index there just like upstream's BasePath hosting.
     if uri.path() == format!("{base}/") {
-        let (require, users) = {
+        let (require, authenticated) = {
             let s = state.settings.read().await;
-            (s.server.web_authentication_required, s.server.users.clone())
+            (s.server.web_authentication_required, authenticated_user(&headers, &s.server).is_some())
         };
-        if require && !request_authenticated(&headers, &users) {
+        if require && !authenticated {
             return unauthorized_response();
         }
         return gpui_index_response(&state).await;
@@ -521,7 +525,14 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: He
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
-fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]) -> Option<String> {
+fn authenticated_user(headers: &HeaderMap, options: &ServerOptions) -> Option<String> {
+    let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    basic_auth_user(header_val, &options.users, access::is_restriction_active(options))
+}
+
+/// With `first_user_only`, the password is checked against the first user with
+/// the name, which is the one [`access::Access`] authorizes.
+fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions], first_user_only: bool) -> Option<String> {
     let (scheme, b64) = header_val.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -529,8 +540,13 @@ fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]
     let decoded = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
     let decoded = String::from_utf8_lossy(&decoded);
     let (user, pass) = decoded.split_once(':')?;
+    let candidates = if first_user_only {
+        access::find_user(users, user).map(std::slice::from_ref).unwrap_or_default()
+    } else {
+        users
+    };
     let mut matched = None;
-    for candidate in users {
+    for candidate in candidates {
         if candidate.username.eq_ignore_ascii_case(user)
             && smtp4dev_core::config::constant_time_str_eq(&candidate.password, pass)
         {
@@ -538,11 +554,6 @@ fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]
         }
     }
     matched
-}
-
-fn request_authenticated(headers: &HeaderMap, users: &[smtp4dev_core::model::UserOptions]) -> bool {
-    let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    basic_auth_user(header_val, users).is_some()
 }
 
 fn query_token<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
@@ -561,11 +572,8 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, n
         req.extensions_mut().insert(AuthUser(None));
         return next.run(req).await;
     }
-    let users = { state.settings.read().await.server.users.clone() };
-    if let Some(username) = basic_auth_user(
-        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
-        &users,
-    ) {
+    let user = authenticated_user(req.headers(), &state.settings.read().await.server);
+    if let Some(username) = user {
         req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
     }
@@ -578,11 +586,8 @@ async fn hub_auth_middleware(State(state): State<Arc<AppState>>, mut req: Reques
         req.extensions_mut().insert(AuthUser(None));
         return next.run(req).await;
     }
-    let users = { state.settings.read().await.server.users.clone() };
-    if let Some(username) = basic_auth_user(
-        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
-        &users,
-    ) {
+    let user = authenticated_user(req.headers(), &state.settings.read().await.server);
+    if let Some(username) = user {
         req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
     }

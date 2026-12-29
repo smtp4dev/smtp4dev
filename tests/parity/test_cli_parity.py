@@ -2,7 +2,7 @@
 """CLI / environment / failure-path parity test against the .NET reference.
 
 Covers:
-  * help output (`--help`, `-h`, `-?`) matching Mono.Options wrapping apart from documented Rust additions (`--imaptlsmode`, `--grammarchecker`, `--grammarlanguage` and added SMTP auth
+  * help output (`--help`, `-h`, `-?`) matching Mono.Options wrapping apart from documented Rust additions (`--imaptlsmode`, `--grammarchecker`, `--grammarlanguage`, `--restrictuserstoownmailbox` and added SMTP auth
     mechanisms)
   * unknown arguments, positional arguments, missing option values and help+bad-arg
   * configuration conversion failures (invalid Int32/Int64/Boolean/enum values from
@@ -101,7 +101,7 @@ def run_case(exe, cwd, args, env_extra=None, data_dir=None, timeout=30):
 
 
 # Options that v4 adds on top of 3.21.0. Any other extra option fails the help checks.
-RUST_ONLY_OPTIONS = {"--imaptlsmode=VALUE", "--grammarchecker=VALUE", "--grammarlanguage=VALUE"}
+RUST_ONLY_OPTIONS = {"--imaptlsmode=VALUE", "--grammarchecker=VALUE", "--grammarlanguage=VALUE", "--restrictuserstoownmailbox"}
 
 
 def compare_exact_case(name, args, env_extra=None, use_data=False, expect_rc=None):
@@ -258,6 +258,10 @@ def run_env_case():
         rust_ext = {k: rust_server.pop(k, None) for k in ("imapTlsMode", "maxMessageSize", "tlsCertificateStoreThumbprint", "tlsCertificate", "tlsCertificatePrivateKey", "tlsCertificatePassword", "sslProtocols", "tlsCipherSuites", "grammarChecker", "grammarLanguage")}
         check("Environment-bound /api/Server exposes Rust config extensions", rust_ext.get("imapTlsMode") == "None" and rust_ext.get("maxMessageSize") is None and rust_ext.get("tlsCipherSuites") == "",
               repr(rust_ext))
+        # Mailbox restriction fields, which are off unless configured.
+        restriction = (rust_server.pop("restrictUsersToOwnMailbox", None), rust_server.pop("currentUserIsAdmin", None),
+                       [user.pop("isAdmin", None) for user in rust_server.get("users", [])])
+        check("Environment-bound /api/Server leaves the mailbox restriction off", restriction == (False, True, [False]), repr(restriction))
         server_ok = ref["server"] == rust_server
         detail = ""
         if not server_ok:

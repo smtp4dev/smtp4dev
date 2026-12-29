@@ -2568,7 +2568,7 @@ impl TuiApp {
         }
         let mut server = self.state.settings.read().await.server.clone();
         let relay = self.state.settings.read().await.relay.clone();
-        server.users.push(UserOptions { username: st.username.value.clone(), password: st.password.value.clone(), default_mailbox: "Default".into() });
+        server.users.push(UserOptions { username: st.username.value.clone(), password: st.password.value.clone(), default_mailbox: "Default".into(), is_admin: false });
         match persist_tui_options(&self.state, server, relay).await {
             Ok(()) => {
                 let server = self.state.settings.read().await.server.clone();
@@ -3025,11 +3025,14 @@ fn tui_users_json(users: &[UserOptions]) -> serde_json::Value {
         users
             .iter()
             .map(|u| {
-                serde_json::json!({
+                let mut user = serde_json::json!({
                     "Username": u.username,
                     "Password": u.password,
                     "DefaultMailbox": u.default_mailbox,
-                })
+                });
+                // Omitted when off to keep the reference-identical TUI JSON.
+                if u.is_admin { user["IsAdmin"] = serde_json::json!(true); }
+                user
             })
             .collect(),
     )
@@ -3119,6 +3122,9 @@ fn tui_settings_value(server: &ServerOptions, relay: &RelayOptions) -> serde_jso
         "OAuth2Audience": server.oauth2_audience,
         "OAuth2Issuer": server.oauth2_issuer,
     });
+    if server.restrict_users_to_own_mailbox {
+        s["RestrictUsersToOwnMailbox"] = serde_json::json!(true);
+    }
     // Keep reference-compatible TUI output for the default while preserving a
     // configured IMAP TLS mode across a TUI settings save.
     if server.imap_tls_mode != TlsMode::None {
