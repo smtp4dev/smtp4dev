@@ -18,3 +18,4 @@ pub mod tls;
 pub mod imap;
 pub mod pop3;
 pub mod runtime;
+mod wasm_cache;

@@ -5,6 +5,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use crate::access::Access;
 use crate::api::AuthUser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -84,7 +85,7 @@ pub async fn connect(
             return ws
                 .max_message_size(MAX_CLIENT_MESSAGE)
                 .max_frame_size(MAX_CLIENT_MESSAGE)
-                .on_upgrade(move |socket| hub_socket(socket, state));
+                .on_upgrade(move |socket| hub_socket(socket, state, auth.0));
         }
         Err(rejection) => rejection,
     };
@@ -170,9 +171,9 @@ impl Drop for Registration {
 fn event_stream(state: Arc<AppState>, id: String, user: Option<String>) -> Response {
     let (client_tx, client_rx) = mpsc::channel(16);
     let (server_tx, server_rx) = mpsc::channel::<String>(64);
+    let notifications = Notifications::subscribe(state, user.clone());
     event_streams().lock().insert(id.clone(), EventStream { user, client: client_tx });
-    let events = state.subscribe();
-    tokio::spawn(event_session(events, client_rx, server_tx, Registration(id)));
+    tokio::spawn(event_session(notifications, client_rx, server_tx, Registration(id)));
     let stream = futures_util::stream::unfold(server_rx, |mut rx| async move {
         rx.recv().await.map(|chunk| (Ok::<_, std::convert::Infallible>(chunk), rx))
     });
@@ -192,7 +193,7 @@ async fn send_event(server: &mpsc::Sender<String>, record: &str) -> bool {
 
 /// The same conversation as `hub_socket`, with the client's side arriving by POST.
 async fn event_session(
-    mut events: tokio::sync::broadcast::Receiver<HubEvent>,
+    mut notifications: Notifications,
     mut client: mpsc::Receiver<String>,
     server: mpsc::Sender<String>,
     _registration: Registration,
@@ -222,10 +223,9 @@ async fn event_session(
                 if incoming.is_none() { break; }
                 last_client_message = Instant::now();
             }
-            event = events.recv() => {
-                // Closing on lag makes the client reconnect and resync.
-                let Ok(event) = event else { break };
-                if !send_event(&server, &event_record(&event)).await { break; }
+            record = notifications.next() => {
+                let Some(record) = record else { break };
+                if !send_event(&server, &record).await { break; }
             }
             _ = keepalive.tick() => {
                 if last_client_message.elapsed() > Duration::from_secs(60) { break; }
@@ -236,11 +236,38 @@ async fn event_session(
     }
 }
 
-/// The SignalR invocation record for a notification, shared by both transports.
-/// Any per-user filtering of notifications belongs where this is called.
-fn event_record(event: &HubEvent) -> String {
-    let message = json!({"type": 1, "target": event.event, "arguments": event.args});
-    format!("{}{RS}", serde_json::to_string(&message).unwrap_or_default())
+/// The notifications one connection may receive, as SignalR records. Every
+/// transport reads from here, so none can send an event past the mailbox filter.
+struct Notifications {
+    state: Arc<AppState>,
+    user: Option<String>,
+    events: tokio::sync::broadcast::Receiver<HubEvent>,
+    /// Received but not yet filtered, so that cancelling `next` loses nothing.
+    pending: Option<HubEvent>,
+}
+
+impl Notifications {
+    fn subscribe(state: Arc<AppState>, user: Option<String>) -> Self {
+        let events = state.subscribe();
+        Self { state, user, events, pending: None }
+    }
+
+    /// The next record to send, or `None` if the connection must close: closing
+    /// on lag makes the client reconnect and resync instead of running stale.
+    async fn next(&mut self) -> Option<String> {
+        loop {
+            if self.pending.is_none() {
+                self.pending = Some(self.events.recv().await.ok()?);
+            }
+            // Resolved per event: settings can change while connected.
+            let access = Access::resolve(&self.state.settings.read().await.server, self.user.as_deref());
+            let Some(event) = self.pending.take() else { continue };
+            if can_receive(&access, &event) {
+                let message = json!({"type": 1, "target": event.event, "arguments": event.args});
+                return Some(format!("{}{RS}", serde_json::to_string(&message).unwrap_or_default()));
+            }
+        }
+    }
 }
 
 /// Validates the client's first message, returning the error record to send if it
@@ -262,9 +289,27 @@ async fn send_with_timeout(
     tokio::time::timeout(Duration::from_secs(5), sender.send(message)).await.is_ok_and(|result| result.is_ok())
 }
 
-async fn hub_socket(socket: WebSocket, state: Arc<AppState>) {
+/// Whether a user may receive a notification. Unknown events are for admins only.
+fn can_receive(access: &Access, event: &HubEvent) -> bool {
+    let first = event.args.first();
+    match event.event {
+        _ if *access == Access::Full => true,
+        _ if *access == Access::Nothing => false,
+        "serverchanged" | "mailboxeschanged" => true,
+        "messageschanged" | "folderschanged" => {
+            first.and_then(Value::as_str).is_some_and(|mailbox| access.can_access_mailbox(mailbox))
+        }
+        "messageanalysischanged" => first
+            .and_then(|payload| payload.get("mailbox"))
+            .and_then(Value::as_str)
+            .is_some_and(|mailbox| access.can_access_mailbox(mailbox)),
+        _ => false,
+    }
+}
+
+async fn hub_socket(socket: WebSocket, state: Arc<AppState>, user: Option<String>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut events = state.subscribe();
+    let mut notifications = Notifications::subscribe(state, user);
     // SignalR JSON protocol handshake: client sends {"protocol":"json","version":1}\x1e; server responds {}.
     let handshake = tokio::time::timeout(std::time::Duration::from_secs(15), receiver.next()).await;
     match handshake {
@@ -315,17 +360,9 @@ async fn hub_socket(socket: WebSocket, state: Arc<AppState>) {
                     _ => {}
                 }
             }
-            ev = events.recv() => {
-                match ev {
-                    Ok(ev) => {
-                        let frame = event_record(&ev);
-                        if !send_with_timeout(&mut sender, Message::Text(frame.into())).await { break; }
-                    }
-                    // Closing on lag makes the client reconnect and resync
-                    // instead of silently running with stale UI state.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
+            record = notifications.next() => {
+                let Some(record) = record else { break };
+                if !send_with_timeout(&mut sender, Message::Text(record.into())).await { break; }
             }
             _ = keepalive.tick() => {
                 if last_client_message.elapsed() > Duration::from_secs(60) { break; }
@@ -345,5 +382,38 @@ fn handle_client_frame(frame: &str) -> Option<String> {
         6 => None, // SignalR keepalive ping; the server does not echo it.
         7 => None, // close
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mailbox_user_receives_only_notifications_about_their_mailbox() {
+        let access = Access::Mailbox("Shop".into());
+        let event = |name: &'static str, args: Vec<Value>| HubEvent { event: name, args };
+        for allowed in [
+            event("messageschanged", vec![json!("Shop")]),
+            event("folderschanged", vec![json!("Shop")]),
+            event("messageanalysischanged", vec![json!({"mailbox": "Shop"})]),
+            event("serverchanged", vec![]),
+            event("mailboxeschanged", vec![]),
+        ] {
+            assert!(can_receive(&access, &allowed), "{}", allowed.event);
+        }
+        for refused in [
+            event("messageschanged", vec![json!("Default")]),
+            event("folderschanged", vec![]),
+            event("messageanalysischanged", vec![json!({"mailbox": null})]),
+            event("sessionschanged", vec![]),
+            event("sessionupdated", vec![json!("id")]),
+            event("serverlogreceived", vec![]),
+            event("somethingnew", vec![]),
+        ] {
+            assert!(!can_receive(&access, &refused), "{}", refused.event);
+            assert!(can_receive(&Access::Full, &refused), "{}", refused.event);
+            assert!(!can_receive(&Access::Nothing, &refused), "{}", refused.event);
+        }
     }
 }

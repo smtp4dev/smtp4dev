@@ -903,6 +903,7 @@ impl DesktopApp {
                     self.html_sanitize_enabled = new_sanitize;
                     self.apply_server_dto(&v);
                     self.server = v;
+                    self.enforce_mailbox_restriction(cx);
                     if changed && !self.html_body.is_empty() {
                         self.rebuild_html_preview(cx);
                     }
@@ -1369,6 +1370,38 @@ impl DesktopApp {
             }
         }
         cx.notify();
+    }
+
+    /// True when the server limits the current user to their own mailbox.
+    pub(crate) fn mailbox_restricted(&self) -> bool {
+        self.server.get("currentUserIsAdmin").and_then(Value::as_bool) == Some(false)
+    }
+
+    fn own_mailbox(&self) -> String {
+        self.server
+            .get("currentUserDefaultMailboxName")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Default")
+            .to_string()
+    }
+
+    /// Moves a restricted user off pages and mailboxes the server would refuse.
+    fn enforce_mailbox_restriction(&mut self, cx: &mut Context<Self>) {
+        if !self.mailbox_restricted() { return; }
+        if matches!(self.nav.as_ref(), "sessions" | "log") { self.nav = "messages".into(); }
+        let mailbox = self.own_mailbox();
+        if self.selected_mailbox == mailbox { return; }
+        self.selected_mailbox = mailbox.clone();
+        self.selected_folder = "INBOX".into();
+        self.page = 1;
+        self.selected_message = None;
+        self.detail = None;
+        self.detail_loading = false;
+        self.message_error = None;
+        self.refresh_mailbox_folders(mailbox, cx);
+        self.refresh_messages(cx);
+        self.start_notification_tracking(cx);
     }
 
     pub(crate) fn running_in_container(&self) -> bool {
@@ -2887,6 +2920,10 @@ impl DesktopApp {
 
     pub(crate) fn apply_app_route(&mut self, route: AppRoute, cx: &mut Context<Self>) {
         let AppRoute { nav, mailbox, folder, message_id, session_id, sessions_page, level, source, search, settings_tab } = route;
+        // Back/forward and typed URLs cannot leave a restricted user's mailbox.
+        let restricted = self.mailbox_restricted();
+        let mailbox = if restricted { Some(self.own_mailbox()) } else { mailbox };
+        let nav = if restricted && matches!(nav.as_str(), "sessions" | "log") { "messages".to_string() } else { nav };
         match nav.as_str() {
             "sessions" => {
                 let nav_changed = self.nav.as_ref() != "sessions";
@@ -3214,11 +3251,12 @@ impl DesktopApp {
         }
 
         // Server group lives below the mailboxes group.
-        nav_children.push(section_label("Server"));
+        let restricted = self.mailbox_restricted();
+        if !restricted { nav_children.push(section_label("Server")); }
         for (value, label, icon_bytes) in [
             ("sessions", "Sessions", include_bytes!("../../../assets/icons/monitor.svg").as_slice()),
             ("log", "Server Log", include_bytes!("../../../assets/icons/document.svg").as_slice()),
-        ] {
+        ].into_iter().filter(|_| !restricted) {
             let selected = self.nav.as_ref() == value;
             let nav_value = value.to_string();
             nav_children.push(
@@ -3232,7 +3270,9 @@ impl DesktopApp {
                     .into_any_element(),
             );
         }
-        nav_children.push(div().h(px(1.)).bg(colors.neutral_stroke_2).mx(px(6.)).my(px(6.)).into_any_element());
+        if !restricted {
+            nav_children.push(div().h(px(1.)).bg(colors.neutral_stroke_2).mx(px(6.)).my(px(6.)).into_any_element());
+        }
         let settings_selected = self.nav.as_ref() == "settings";
         nav_children.push(
             h_flex().id("nav-item-settings")

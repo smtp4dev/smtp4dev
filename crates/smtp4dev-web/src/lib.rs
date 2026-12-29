@@ -1,5 +1,6 @@
 //! Axum web host: compatible REST API, SignalR-compatible hub, GPUI WASM UI serving and auth.
 #![recursion_limit = "512"]
+pub mod access;
 pub mod api;
 pub mod hubs;
 pub mod server;
@@ -10,9 +11,10 @@ use axum::extract::{DefaultBodyLimit, OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, on, post, MethodFilter};
 use axum::Router;
 use base64::Engine as _;
+use smtp4dev_core::config::ServerOptions;
 use smtp4dev_core::runtime::AppState;
 use std::future::Future;
 use std::pin::Pin;
@@ -34,12 +36,17 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
 
     let (api_router, openapi_document) = api::api_openapi_router().split_for_parts();
     api::set_openapi_document(openapi_document);
-    let api_router = api_router.layer(middleware::from_fn(api_compat_middleware));
+    let api_router = api_router
+        .route_layer(middleware::from_fn_with_state(state.clone(), access::api_access_middleware))
+        .layer(middleware::from_fn(api_compat_middleware));
 
     let hub_router = Router::new().without_v07_checks()
+        // Browsers open WebSockets with CONNECT over HTTP/2 (RFC 8441).
         .route(
             "/hubs/notifications",
-            get(hubs::connect).post(hubs::receive).layer(DefaultBodyLimit::max(hubs::MAX_CLIENT_MESSAGE)),
+            on(MethodFilter::GET.or(MethodFilter::CONNECT), hubs::connect)
+                .post(hubs::receive)
+                .layer(DefaultBodyLimit::max(hubs::MAX_CLIENT_MESSAGE)),
         )
         .route("/hubs/notifications/negotiate", post(hubs::negotiate))
         .layer(middleware::from_fn_with_state(state.clone(), hub_auth_middleware));
@@ -118,6 +125,14 @@ impl Service<Request> for NormalizedService {
                 if let Ok(uri) = Uri::from_parts(parts) {
                     *req.uri_mut() = uri;
                 }
+            }
+        }
+        // HTTP/2 sends `:authority` (exposed on the URI) instead of `Host`,
+        // which the origin check compares against.
+        if !req.headers().contains_key(header::HOST) {
+            let authority = req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok());
+            if let Some(authority) = authority {
+                req.headers_mut().insert(header::HOST, authority);
             }
         }
         let inner = self.inner.clone();
@@ -419,6 +434,23 @@ fn needs_origin_check(method: &axum::http::Method, path: &str) -> bool {
         || (path.contains("/api/Messages/") && path.ends_with("/analysis"))
 }
 
+/// The origin rules for one protected request. A WebSocket handshake is a GET
+/// over HTTP/1.1 and a CONNECT over HTTP/2 (RFC 8441).
+fn request_allowed(req: &Request, public_origin: Option<&str>) -> bool {
+    use axum::http::Method;
+    let header_text = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
+    let sec_fetch_site = header_text("sec-fetch-site");
+    let origin_header = header_text("origin");
+    let (scheme, host) = request_target(req);
+    let websocket = (req.method() == Method::GET || req.method() == Method::CONNECT)
+        && req.uri().path().ends_with("/hubs/notifications");
+    if websocket && sec_fetch_site.is_empty() && !origin_header.is_empty() {
+        websocket_origin_allowed(origin_header, host, public_origin)
+    } else {
+        browser_request_allowed(sec_fetch_site, origin_header, header_text("referer"), scheme, host, public_origin)
+    }
+}
+
 /// Applies the origin rules to a protected request, logging any refusal.
 fn passes_origin_check(state: &AppState, req: &Request, public_origin: Option<&str>) -> bool {
     let header_text = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
@@ -426,13 +458,7 @@ fn passes_origin_check(state: &AppState, req: &Request, public_origin: Option<&s
     let origin_header = header_text("origin");
     let referer_header = header_text("referer");
     let (scheme, host) = request_target(req);
-    let websocket = req.method() == axum::http::Method::GET && req.uri().path().ends_with("/hubs/notifications");
-    let allowed = if websocket && sec_fetch_site.is_empty() && !origin_header.is_empty() {
-        websocket_origin_allowed(origin_header, host, public_origin)
-    } else {
-        browser_request_allowed(sec_fetch_site, origin_header, referer_header, scheme, host, public_origin)
-    };
-    if allowed {
+    if request_allowed(req, public_origin) {
         return true;
     }
     if public_origin.is_some_and(|value| parse_public_origin(value).is_none()) {
@@ -492,11 +518,11 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: He
     // trailing slash, so axum sends `/base/` to the outer fallback. Serve the
     // UI index there just like upstream's BasePath hosting.
     if uri.path() == format!("{base}/") {
-        let (require, users) = {
+        let (require, authenticated) = {
             let s = state.settings.read().await;
-            (s.server.web_authentication_required, s.server.users.clone())
+            (s.server.web_authentication_required, authenticated_user(&headers, &s.server).is_some())
         };
-        if require && !request_authenticated(&headers, &users) {
+        if require && !authenticated {
             return unauthorized_response();
         }
         return gpui_index_response(&state).await;
@@ -504,7 +530,14 @@ async fn base_redirect(State(state): State<Arc<AppState>>, uri: Uri, headers: He
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
-fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]) -> Option<String> {
+fn authenticated_user(headers: &HeaderMap, options: &ServerOptions) -> Option<String> {
+    let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    basic_auth_user(header_val, &options.users, access::is_restriction_active(options))
+}
+
+/// With `first_user_only`, the password is checked against the first user with
+/// the name, which is the one [`access::Access`] authorizes.
+fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions], first_user_only: bool) -> Option<String> {
     let (scheme, b64) = header_val.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -512,8 +545,13 @@ fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]
     let decoded = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
     let decoded = String::from_utf8_lossy(&decoded);
     let (user, pass) = decoded.split_once(':')?;
+    let candidates = if first_user_only {
+        access::find_user(users, user).map(std::slice::from_ref).unwrap_or_default()
+    } else {
+        users
+    };
     let mut matched = None;
-    for candidate in users {
+    for candidate in candidates {
         if candidate.username.eq_ignore_ascii_case(user)
             && smtp4dev_core::config::constant_time_str_eq(&candidate.password, pass)
         {
@@ -521,11 +559,6 @@ fn basic_auth_user(header_val: &str, users: &[smtp4dev_core::model::UserOptions]
         }
     }
     matched
-}
-
-fn request_authenticated(headers: &HeaderMap, users: &[smtp4dev_core::model::UserOptions]) -> bool {
-    let header_val = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    basic_auth_user(header_val, users).is_some()
 }
 
 fn query_token<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
@@ -544,11 +577,8 @@ async fn auth_middleware(State(state): State<Arc<AppState>>, mut req: Request, n
         req.extensions_mut().insert(AuthUser(None));
         return next.run(req).await;
     }
-    let users = { state.settings.read().await.server.users.clone() };
-    if let Some(username) = basic_auth_user(
-        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
-        &users,
-    ) {
+    let user = authenticated_user(req.headers(), &state.settings.read().await.server);
+    if let Some(username) = user {
         req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
     }
@@ -561,18 +591,15 @@ async fn hub_auth_middleware(State(state): State<Arc<AppState>>, mut req: Reques
         req.extensions_mut().insert(AuthUser(None));
         return next.run(req).await;
     }
-    let users = { state.settings.read().await.server.users.clone() };
-    if let Some(username) = basic_auth_user(
-        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or(""),
-        &users,
-    ) {
+    let user = authenticated_user(req.headers(), &state.settings.read().await.server);
+    if let Some(username) = user {
         req.extensions_mut().insert(AuthUser(Some(username)));
         return next.run(req).await;
     }
     if let Some(token) = query_token(req.uri().query(), "id").or_else(|| query_token(req.uri().query(), "access_token")) {
         // A negotiate ticket opens one connection. An open event stream's id
         // then authorizes the POSTs that go with it, and nothing else.
-        if req.method() == axum::http::Method::GET {
+        if req.method() == axum::http::Method::GET || req.method() == axum::http::Method::CONNECT {
             if let Some(username) = hubs::consume_ticket(token) {
                 req.extensions_mut().insert(AuthUser(username));
                 req.extensions_mut().insert(hubs::ConsumedTicket);
@@ -783,7 +810,7 @@ mod path_normalization_tests {
 
 #[cfg(test)]
 mod csrf_tests {
-    use super::{browser_request_allowed, websocket_origin_allowed, browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_target, TlsConnection};
+    use super::{browser_request_allowed, websocket_origin_allowed, browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_allowed, request_target, TlsConnection};
     use axum::body::Body;
     use axum::extract::Request;
 
@@ -855,6 +882,29 @@ mod csrf_tests {
         let public = Some("https://mail.example");
         assert!(websocket_origin_allowed("https://mail.example", "smtp4dev:5000", public));
         assert!(!websocket_origin_allowed("http://mail.example:8080", "smtp4dev:5000", public));
+    }
+
+    #[test]
+    fn websocket_handshake_over_get_or_connect_is_origin_checked() {
+        use axum::http::Method;
+        // A proxy terminating HTTPS: the scheme differs from the browser's.
+        let handshake = |method: Method, origin: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri("http://mail.example/hubs/notifications")
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap();
+            assert!(needs_origin_check(request.method(), request.uri().path()));
+            request_allowed(&request, None)
+        };
+        for method in [Method::GET, Method::CONNECT] {
+            assert!(handshake(method.clone(), "https://mail.example"), "{method}");
+            assert!(!handshake(method.clone(), "https://evil.example"), "{method}");
+            assert!(!handshake(method.clone(), "null"), "{method}");
+        }
+        // Any other request keeps the strict check, scheme included.
+        assert!(!handshake(Method::POST, "https://mail.example"));
     }
 
     #[test]

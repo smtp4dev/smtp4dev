@@ -120,6 +120,7 @@ smtp4dev supports many advanced features:
 | POP3 TLS mode | `--pop3tlsmode=StartTls` | `ServerOptions__Pop3TlsMode=StartTls` | `ServerOptions.Pop3TlsMode` | `None`, `StartTls` (`STLS`), `ImplicitTls`; shares TLS certificate settings with SMTP/IMAP |
 | OAuth2 token validation | `--oauth2authority=...`, `--oauth2audience=...`, `--oauth2issuer=...` | `ServerOptions__OAuth2*` | `ServerOptions.OAuth2*` | Applies to SMTP `XOAUTH2`, IMAP `XOAUTH2`/`OAUTHBEARER` and POP3 `XOAUTH2`; editable in Settings → SMTP Server |
 | Docker detection | — | `DOTNET_RUNNING_IN_CONTAINER=true` | — | All shipped Dockerfiles set this; Linux also auto-detects `/.dockerenv`, `/run/.containerenv` and container cgroups |
+| Compiled scanner cache | — | `SMTP4DEV_WASM_CACHE_DIR=<folder>` | — | The spam and grammar scanners are compiled on first use after an install or upgrade and then loaded from here. Defaults to `%LOCALAPPDATA%\smtp4dev\wasm-cache` (Windows), `~/Library/Caches/smtp4dev/wasm-cache` (macOS) or `~/.cache/smtp4dev/wasm-cache` (Linux). The folder holds native code, so only the user running smtp4dev may be able to write to it. In the Linux container it is `/root/.cache/smtp4dev/wasm-cache`, which is lost when the container is recreated unless you mount a volume there |
 
 ## User interface features
 
@@ -146,6 +147,7 @@ The Rust implementation fixes several compatibility quirks deliberately. See `te
 - `/api/Server` and the Settings UI additionally expose `imapTlsMode`, `maxMessageSize` and the shared TLS certificate/protocol/cipher fields; the TUI preserves a non-default `ImapTlsMode` when saving settings.
 - `/api/Version` reports the Rust 4.x build version instead of pretending to be the 3.21.0 baseline.
 - With `--baseappdatapath` (and without `--nousersettings`), settings saved through the UI/API are persisted to `<baseappdatapath>/appsettings.json`, the file startup reads, so changes survive restart; the reference writes to `%APPDATA%\smtp4dev\appsettings.json` and loses changes in that mode. Saved files are compact non-default overlays like the reference, excluding CLI/environment-only overrides such as `--recreatedb`.
+- With `--nousersettings`, the user settings file is neither loaded nor written: settings are read-only and the SMTP server cannot be started or stopped from the UI/API. The reference saves to the default user settings file in that case.
 - The database keeps the reference schema and 26 migrations plus a nullable `Messages.ImapFlags` extension column for persistent IMAP flags (no extra migration row). The RSS `\Seen` flag is reconciled with `IsUnread` when a shared database was last modified by 3.x.
 - Docker files set `DOTNET_RUNNING_IN_CONTAINER=true`; container ports show guidance and lock consistently (including `pop3Port`).
 - `/api/v1/swagger.json` is generated code-first with `utoipa` (paths, operation IDs, parameters, typed component schemas including reference schema names `Message2`/`Session2`/`PagedResultOf*`, request bodies, responses and Basic auth scheme) and normalized to OpenAPI 3.0.0 to match the reference document; `/api` serves embedded Swagger UI assets offline (no CDN).
@@ -225,6 +227,38 @@ There are several fake SMTP servers available for development and testing. Here'
 ## Security
 **⚠️ Docker Users**: Please read [Docker Security Guidelines](https://smtp4dev.github.io/docs/docker-security/) to prevent accidental public exposure of your smtp4dev instance to the world!
 
+
+## Keeping users out of each other's mailboxes
+
+By default every user can read every mailbox. To give each user only their own:
+
+1. Turn on web authentication (`WebAuthenticationRequired`) and protocol authentication (`AuthenticationRequired`).
+2. Define the users, each with a `DefaultMailbox`, and mark at least one as an admin with `IsAdmin`.
+3. Turn on `RestrictUsersToOwnMailbox` (`--restrictuserstoownmailbox`, `ServerOptions__RestrictUsersToOwnMailbox=true`, `appsettings.json` or Settings > General).
+
+```json
+{
+  "ServerOptions": {
+    "WebAuthenticationRequired": true,
+    "AuthenticationRequired": true,
+    "RestrictUsersToOwnMailbox": true,
+    "Users": [
+      { "Username": "admin", "Password": "change-me", "DefaultMailbox": "Default", "IsAdmin": true },
+      { "Username": "shop", "Password": "change-me-too", "DefaultMailbox": "Shop" }
+    ],
+    "Mailboxes": [ { "Name": "Shop", "Recipients": "*@shop.example" } ]
+  }
+}
+```
+
+What this covers:
+
+- **Web UI, REST API and live notifications:** users who are not admins can read, mark as read, analyse and delete only the messages in their default mailbox. Sessions, the server log, settings, sending, importing, replying and relaying are for admins. Admins see everything. Nothing is restricted unless web authentication is on. `--user` cannot set `IsAdmin`, so use `appsettings.json`, the environment or Settings > Users.
+- **IMAP and POP3:** every user, admins included, gets their own default mailbox. Turn on `AuthenticationRequired`: without it IMAP and POP3 do not check passwords. Sessions already open keep the settings they started with until they reconnect.
+- **Duplicate usernames** (ignoring case): only the first entry can log in.
+- **SMTP** gives no access to stored messages. The **terminal UI** and anyone with access to the machine or its files are not restricted.
+
+A message delivered to several mailboxes is copied to each, and every copy lists all of its recipients, **Bcc recipients included**. The restriction does not change this.
 
 ## Screenshots
 
