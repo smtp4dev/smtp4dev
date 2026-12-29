@@ -4,6 +4,7 @@ use crate::runtime::HubEvent;
 use chrono::{Local, Utc};
 use parking_lot::Mutex;
 use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tokio::sync::broadcast;
 
@@ -113,6 +114,40 @@ impl Level {
             Self::Fatal => "FTL",
         }
     }
+}
+
+/// Set while a full-screen UI owns the terminal. Process-wide because every
+/// `ServerLog` writes to the same console.
+static TERMINAL_IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// Keeps log output off the terminal until dropped. A line written under a
+/// full-screen UI scrolls it, so that what the user clicks on is not what they
+/// see. Entries are still recorded, and output redirected to a file or pipe is
+/// still written.
+#[must_use]
+pub struct TerminalReservation(());
+
+impl TerminalReservation {
+    pub fn new() -> Self {
+        TERMINAL_IN_USE.store(true, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Default for TerminalReservation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for TerminalReservation {
+    fn drop(&mut self) {
+        TERMINAL_IN_USE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn writes_to_console(terminal_in_use: bool, stream_is_terminal: bool) -> bool {
+    !(terminal_in_use && stream_is_terminal)
 }
 
 pub struct ServerLog {
@@ -235,6 +270,14 @@ impl ServerLog {
             let value = serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null);
             let _ = hub.send(HubEvent { event: "serverlogreceived", args: vec![value] });
         }
+        let stream_is_terminal = if self.quiet_stdout {
+            std::io::stderr().is_terminal()
+        } else {
+            std::io::stdout().is_terminal()
+        };
+        if !writes_to_console(TERMINAL_IN_USE.load(Ordering::SeqCst), stream_is_terminal) {
+            return;
+        }
         if self.quiet_stdout {
             eprintln!("{console_message}");
             if !console_exception.is_empty() { eprintln!("{console_exception}"); }
@@ -302,5 +345,18 @@ impl ServerLog {
 
     pub fn clear(&self) {
         self.entries.lock().clear();
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::writes_to_console;
+
+    #[test]
+    fn only_a_reserved_terminal_is_left_alone() {
+        assert!(writes_to_console(false, true));
+        assert!(writes_to_console(false, false));
+        assert!(writes_to_console(true, false), "redirected logs are still written");
+        assert!(!writes_to_console(true, true));
     }
 }

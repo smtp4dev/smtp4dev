@@ -145,7 +145,7 @@ impl Default for ServerOptions {
             urls: Some("http://localhost:5000".to_string()),
             public_origin: None,
             port: 25,
-            allow_remote_connections: true,
+            allow_remote_connections: running_in_container(),
             bind_address: None,
             database: "database.db".into(),
             number_of_messages_to_keep: 100,
@@ -196,6 +196,31 @@ impl Default for ServerOptions {
             oauth2_authority: None,
             oauth2_audience: None,
             oauth2_issuer: None,
+        }
+    }
+}
+
+/// True inside a container. There the mail listeners must accept connections
+/// from outside the container's own loopback interface or published ports stop
+/// working, so `AllowRemoteConnections` defaults to true. Natively it defaults
+/// to false. Explicit settings always win over this default.
+pub fn running_in_container() -> bool {
+    detect_container(|name| env::var(name).ok(), |path| Path::new(path).exists())
+}
+
+fn detect_container(var: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> bool {
+    var("DOTNET_RUNNING_IN_CONTAINER").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || var("KUBERNETES_SERVICE_HOST").is_some_and(|v| !v.is_empty())
+        || exists("/.dockerenv")
+        || exists("/run/.containerenv")
+}
+
+impl ServerOptions {
+    /// True when the SMTP, IMAP and POP3 listeners accept connections from other machines.
+    pub fn mail_reachable_remotely(&self) -> bool {
+        match self.bind_address.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(address) => !address.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback()),
+            None => self.allow_remote_connections,
         }
     }
 }
@@ -538,7 +563,7 @@ pub fn help_text(is_desktop: bool) -> String {
         ("-h, --help, -?", "Shows this message and exits"),
         ("--baseappdatapath=", "Set the base config and appData path"),
         ("--hostname=", "Specifies the server hostname. Used in auto-generated TLS certificate for SMTP if enabled."),
-        ("--allowremoteconnections", "Specifies if remote connections will be allowed to the SMTP and IMAP servers. Use -allowremoteconnections+ to enable or -allowremoteconnections- to disable"),
+        ("--allowremoteconnections", "Specifies if remote connections will be allowed to the SMTP, IMAP and POP3 servers. Off by default, on in containers. Use --allowremoteconnections+ to enable or --allowremoteconnections- to disable"),
         ("--bindaddress=", "Specifies the IP address to bind to for SMTP and IMAP servers. If not specified, the behavior is determined by allowremoteconnections"),
         ("--disableipv6", "If true, SMTP and IMAP servers will NOT listen using IPv6 Dual Stack"),
         ("--smtpport=", "Set the port the SMTP server listens on. Specify 0 to assign automatically"),
@@ -1577,7 +1602,21 @@ pub fn persist_settings(
     // current defaults into the user file (matching the reference's compact
     // appsettings.json shape and keeping future default changes effective).
     let defaults_root = settings_defaults_root(settings);
-    let overlay = value_overlay_diff(&root, &defaults_root).unwrap_or_else(|| Value::Object(Map::new()));
+    let mut overlay = value_overlay_diff(&root, &defaults_root).unwrap_or_else(|| Value::Object(Map::new()));
+    // The settings file is shared with 3.x, which allows remote connections
+    // when the key is absent, so a disabled value must always be written.
+    if !setting_is_locked(locked, "ServerOptions", "AllowRemoteConnections") {
+        if !server.allow_remote_connections {
+            set_path(&mut overlay, "ServerOptions.AllowRemoteConnections", Value::Bool(false));
+        } else if running_in_container()
+            && get_path(&settings.base_raw, "ServerOptions.AllowRemoteConnections").is_none()
+        {
+            // Don't pin the container default into a volume nobody set it in.
+            if let Some(options) = get_mut_path(&mut overlay, "ServerOptions").and_then(Value::as_object_mut) {
+                options.retain(|key, _| !key.eq_ignore_ascii_case("AllowRemoteConnections"));
+            }
+        }
+    }
     let text = serde_json::to_string_pretty(&overlay)?;
     crate::fsutil::write_atomic_private(&file, text.as_bytes())
         .with_context(|| format!("Saving settings to {}", file.display()))?;
@@ -1587,6 +1626,38 @@ pub fn persist_settings(
 pub fn resolve_relative_to_data_dir(data_dir: &Path, path: &str) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
+}
+
+#[cfg(test)]
+mod remote_access_default_tests {
+    use super::{detect_container, ServerOptions};
+
+    #[test]
+    fn detects_containers_from_environment_and_marker_files() {
+        let none = |_: &str| None;
+        assert!(!detect_container(none, |_| false));
+        for marker in ["/.dockerenv", "/run/.containerenv"] {
+            assert!(detect_container(none, |path| path == marker), "{marker}");
+        }
+        for (name, value) in [("DOTNET_RUNNING_IN_CONTAINER", "true"), ("DOTNET_RUNNING_IN_CONTAINER", "1"), ("KUBERNETES_SERVICE_HOST", "10.0.0.1")] {
+            assert!(detect_container(|n| (n == name).then(|| value.to_string()), |_| false), "{name}={value}");
+        }
+        assert!(!detect_container(|n| (n == "DOTNET_RUNNING_IN_CONTAINER").then(|| "false".to_string()), |_| false));
+    }
+
+    #[test]
+    fn remote_reachability_follows_bind_address_then_allow_remote_connections() {
+        let reachable = |allow, bind: Option<&str>| {
+            ServerOptions { allow_remote_connections: allow, bind_address: bind.map(str::to_string), ..Default::default() }
+                .mail_reachable_remotely()
+        };
+        assert!(reachable(true, None));
+        assert!(!reachable(false, None));
+        assert!(reachable(false, Some("192.168.1.10")));
+        assert!(reachable(false, Some("0.0.0.0")));
+        assert!(!reachable(true, Some("127.0.0.1")));
+        assert!(!reachable(true, Some("::1")));
+    }
 }
 
 #[cfg(test)]

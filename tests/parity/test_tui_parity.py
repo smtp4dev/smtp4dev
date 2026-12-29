@@ -318,6 +318,19 @@ def wait_screen(cs, proc, ready, timeout=MIN_WAIT):
     return screen, False
 
 
+def watch_screen(cs, seconds, top):
+    """Returns the first screen seen whose top row is no longer `top` or which
+    shows a server log line, or None. Log output scrolls the console, which
+    moves everything on screen until the TUI next redraws."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        screen = cs.read()
+        if screen.split("\n", 1)[0] != top or "[INF]" in screen:
+            return screen
+        time.sleep(0.02)
+    return None
+
+
 def wait_for(cs, proc, text, timeout=MIN_WAIT, absent=False):
     screen, ok = wait_screen(cs, proc, lambda s: (text in s) != absent, timeout)
     if not ok:
@@ -461,6 +474,7 @@ def launch_tui(exe, cwd, data_dir):
         "--relaysmtpserver=127.0.0.1",
         f"--relaysmtpport={RELAY_PORT}",
         "--relaytlsmode=None",
+        "--allowremoteconnections-",  # Pinned: the 3.x and Rust defaults differ (#2161).
     ]
     # Do not redirect stdout/stderr: both Terminal.Gui and the Rust TUI require a real console.
     proc = subprocess.Popen(args, cwd=str(cwd), creationflags=CREATE_NEW_CONSOLE, env=clean_env(Path(data_dir) / "appdata"))
@@ -568,10 +582,13 @@ def run_scenario(label, exe, cwd, tmp_root, mode="full"):
         wait_for(cs, proc, "Keyboard Shortcuts:", timeout=10, absent=True)
 
         # Receive two messages while TUI runs, then refresh with F5.
+        top = cs.read().split("\n", 1)[0]
         send_test_message(SMTP_PORT, "alice@example.com", "bob@example.com", "Hello TUI", "Hello body text")
-        time.sleep(0.25)
+        # Receiving mail writes server log entries; none may reach the screen.
+        disturbed = watch_screen(cs, 2, top)
         send_test_message(SMTP_PORT, "carol@example.com", "dave@example.com", "Second Message", "Second body")
-        time.sleep(0.5)
+        disturbed = disturbed or watch_screen(cs, 2, top)
+        check(f"[{label}] server log output leaves the screen alone", disturbed is None, disturbed or "")
         cs.send_key(VK["f5"])
         screen = wait_for(cs, proc, "Messages: 2/2", timeout=15)
         result["screens"]["messages_two"] = screen
