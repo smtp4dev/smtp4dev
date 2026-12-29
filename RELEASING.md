@@ -42,7 +42,11 @@ settings files or database files.
 3. **Settings compatibility** — `appsettings.json` (JSONC comments supported),
    environment variables (`ServerOptions__*`, `RelayOptions__*`,
    `DesktopOptions__*`, single-underscore aliases) and all CLI options retain
-   the reference names/parsing/locking rules.
+   the reference names/parsing/locking rules. The exception to seamless
+   behaviour: `AllowRemoteConnections` now defaults to `false` outside
+   containers, so native installs that other machines send to must set it to
+   `true` (see the README). Saved settings always keep an explicit `false`,
+   which 3.x would otherwise read as `true`.
 4. **Going back to 3.x** - Rust applies the
    `20261210072101_AddMessageListIndexes` migration, which 3.21.0 does not have.
    **Once this version has opened a database, 3.x releases without

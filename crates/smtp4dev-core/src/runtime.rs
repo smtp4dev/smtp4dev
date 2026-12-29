@@ -76,6 +76,19 @@ pub use crate::config as config_types;
 /// future is cancelled by aborting its outer task during a settings restart.
 pub(crate) struct AbortOnDrop(pub(crate) Vec<JoinHandle<()>>);
 
+impl AbortOnDrop {
+    /// Aborts the tasks and waits for them to end. An abort only asks: until the
+    /// task has ended, whatever it owns, such as a listening socket, is still open.
+    pub(crate) async fn stop(mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+        for handle in self.0.drain(..) {
+            let _ = handle.await;
+        }
+    }
+}
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         for handle in self.0.drain(..) { handle.abort(); }
@@ -269,32 +282,6 @@ impl AppState {
             format!("TLS mode: \"{}\" ImapTlsMode: \"{}\" Pop3TlsMode: \"{}\"", opts.tls_mode.as_str(), opts.imap_tls_mode.as_str(), opts.pop3_tls_mode.as_str()),
         );
 
-        // SMTP
-        {
-            let (tx, rx) = watch::channel(false);
-            match crate::smtp::SmtpServer::bind(&opts, Some(&data_dir)).await {
-                Ok(server) => {
-                    self.smtp_port.store(server.port, Ordering::SeqCst);
-                    self.exception.write().await.take();
-                    self.is_running.store(true, Ordering::SeqCst);
-                    self.log.info_detailed(
-                        "Rnwood.Smtp4dev.Server.Smtp4devServer",
-                        format!("SMTP Server is listening on port {} (\"{}\") with TLS mode ({}).", server.port, server.bound_desc, opts.tls_mode.as_str()),
-                        format!("SMTP Server is listening on port {} ({}) with TLS mode (\"{}\").", server.port, server.bound_desc, opts.tls_mode.as_str()),
-                    );
-                    let state = self.clone();
-                    handles.push(tokio::spawn(async move { server.run(state, rx).await; }));
-                    shutdowns.push(tx);
-                }
-                Err(e) => {
-                    self.is_running.store(false, Ordering::SeqCst);
-                    *self.exception.write().await = Some(e.to_string());
-                    self.log.error("Rnwood.Smtp4dev.Server.Smtp4devServer", format!("Failed to start SMTP server: {e}"));
-                }
-            }
-        }
-        self.log.info("Rnwood.Smtp4dev.Server.Smtp4devServer", format!("Keeping last {} messages per mailbox and {} sessions.", opts.number_of_messages_to_keep, opts.number_of_sessions_to_keep));
-
         let advertised_addrs = |opts: &ServerOptions| -> Vec<String> {
             if let Some(b) = opts.bind_address.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
                 return vec![b.to_string()];
@@ -309,13 +296,54 @@ impl AppState {
             }
         };
 
+        // SMTP
+        {
+            let (tx, rx) = watch::channel(false);
+            match crate::smtp::SmtpServer::bind(&opts, Some(&data_dir)).await {
+                Ok(server) => {
+                    self.smtp_port.store(server.port, Ordering::SeqCst);
+                    self.exception.write().await.take();
+                    self.is_running.store(true, Ordering::SeqCst);
+                    // Like 3.x, log each loopback address separately.
+                    let addrs = if server.bound_desc == "loopback" { advertised_addrs(&opts) } else { vec![server.bound_desc.clone()] };
+                    for addr in addrs {
+                        self.log.info_detailed(
+                            "Rnwood.Smtp4dev.Server.Smtp4devServer",
+                            format!("SMTP Server is listening on port {} (\"{addr}\") with TLS mode ({}).", server.port, opts.tls_mode.as_str()),
+                            format!("SMTP Server is listening on port {} ({addr}) with TLS mode (\"{}\").", server.port, opts.tls_mode.as_str()),
+                        );
+                    }
+                    let state = self.clone();
+                    handles.push(tokio::spawn(async move { server.run(state, rx).await; }));
+                    shutdowns.push(tx);
+                }
+                Err(e) => {
+                    self.is_running.store(false, Ordering::SeqCst);
+                    *self.exception.write().await = Some(e.to_string());
+                    self.log.error("Rnwood.Smtp4dev.Server.Smtp4devServer", format!("Failed to start SMTP server: {e}"));
+                }
+            }
+        }
+        if opts.mail_reachable_remotely() && !opts.authentication_required {
+            self.log.warn(
+                "Rnwood.Smtp4dev.Server.Smtp4devServer",
+                "SMTP, IMAP and POP3 accept connections from other machines without authentication, so anyone who can reach them can read captured mail. Set AuthenticationRequired and add users, or set AllowRemoteConnections to false.",
+            );
+        }
+        self.log.info("Rnwood.Smtp4dev.Server.Smtp4devServer", format!("Keeping last {} messages per mailbox and {} sessions.", opts.number_of_messages_to_keep, opts.number_of_sessions_to_keep));
+
         // IMAP
         if let Some(port) = opts.imap_port {
             let (tx, rx) = watch::channel(false);
             match crate::imap::ImapServer::bind(&opts, port, Some(&data_dir)).await {
                 Ok(server) => {
                     *self.imap_port.write().await = Some(server.port);
-                    for addr in advertised_addrs(&opts) {
+                    let mut addrs = advertised_addrs(&opts);
+                    // 3.x IMAP binds IPv4 loopback first.
+                    if addrs.first().is_some_and(|a| a == "::1") {
+                        addrs.reverse();
+                    }
+                    for addr in addrs {
                         self.log.info_detailed(
                             "Rnwood.Smtp4dev.Server.ImapServer",
                             format!("IMAP Server is listening on port {} (\"{addr}\") with TLS mode {}", server.port, opts.imap_tls_mode.as_str()),
@@ -454,3 +482,20 @@ async fn analyze_and_save(state: &Arc<AppState>, id: Uuid) -> Option<AnalysisSum
     Some(outcome.summary)
 }
 
+
+#[cfg(test)]
+mod abort_on_drop_tests {
+    use super::AbortOnDrop;
+
+    #[tokio::test]
+    async fn stop_returns_only_once_the_tasks_have_released_what_they_own() {
+        let owned = std::sync::Arc::new(());
+        let held = owned.clone();
+        let task = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        AbortOnDrop(vec![task]).stop().await;
+        assert_eq!(std::sync::Arc::strong_count(&owned), 1);
+    }
+}

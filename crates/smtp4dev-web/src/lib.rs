@@ -1,5 +1,6 @@
 //! Axum web host: compatible REST API, SignalR-compatible hub, GPUI WASM UI serving and auth.
 #![recursion_limit = "512"]
+mod body_drain;
 pub mod access;
 pub mod api;
 pub mod hubs;
@@ -84,12 +85,14 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
             .nest(base_trim, inner)
             .fallback(base_redirect)
             .layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
-            .layer(middleware::from_fn(security_headers_middleware));
+            .layer(middleware::from_fn(security_headers_middleware))
+            .layer(middleware::from_fn(body_drain::drain_body_middleware));
         routed.with_state(state)
     } else {
         inner
             .layer(middleware::from_fn_with_state(csrf_state, csrf_middleware))
             .layer(middleware::from_fn(security_headers_middleware))
+            .layer(middleware::from_fn(body_drain::drain_body_middleware))
             .with_state(state)
     };
     // Normalize case and trailing slashes before routing so ASP.NET-style

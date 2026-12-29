@@ -47,10 +47,11 @@ async fn bind_pop3_listeners(opts: &ServerOptions, port: i32) -> Result<(Vec<Tcp
     };
     let mut listeners = Vec::new();
     if opts.bind_address.is_none() && !opts.allow_remote_connections && !opts.disable_ipv6 {
-        let l6 = bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), port as u16, true)?;
-        let p = l6.local_addr()?.port();
-        listeners.push(l6);
-        if let Ok(l4) = bind_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), p, false) { listeners.push(l4); }
+        // ::1 is optional so that hosts without IPv6 still start.
+        let l4 = bind_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), port as u16, false)?;
+        let p = l4.local_addr()?.port();
+        listeners.push(l4);
+        if let Ok(l6) = bind_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), p, true) { listeners.push(l6); }
     } else {
         let dual = bind_addr.is_ipv6() && opts.bind_address.is_none() && opts.allow_remote_connections;
         listeners.push(bind_listener(bind_addr, port as u16, dual)?);
@@ -92,8 +93,10 @@ impl Pop3Server {
                 }
             }));
         }
-        let _joins = AbortOnDrop(joins);
+        let joins = AbortOnDrop(joins);
         let _ = shutdown.changed().await;
+        // The ports must be free on return: a restart binds them again at once.
+        joins.stop().await;
     }
 }
 
