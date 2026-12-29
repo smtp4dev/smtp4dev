@@ -117,6 +117,19 @@ pub fn compute_env_locked() -> std::collections::BTreeMap<String, String> {
     out
 }
 
+fn without_password(user: &UserOptions) -> UserOptions {
+    UserOptions { password: String::new(), ..user.clone() }
+}
+
+/// Locked users are sent to the client without passwords, so a missing password means "unchanged".
+fn is_same_as_locked_users(locked: &[UserOptions], update: &[UserOptions]) -> bool {
+    locked.len() == update.len()
+        && locked.iter().zip(update).all(|(old, new)| {
+            without_password(old) == without_password(new)
+                && (new.password.is_empty() || new.password == old.password)
+        })
+}
+
 /// The server DTO as `current_user` may see it.
 pub async fn build_server_dto(state: &AppState, current_user: Option<&str>) -> ServerDto {
     let restricted = Access::resolve(&state.settings.read().await.server, current_user) != Access::Full;
@@ -204,11 +217,11 @@ async fn full_server_dto(state: &AppState, current_user: Option<&str>) -> Server
         recipient_validation_expression: opts.recipient_validation_expression.clone(),
         message_validation_expression: opts.message_validation_expression.clone(),
         disable_ipv6: opts.disable_ipv6,
-        users: if editable {
-            opts.users.clone()
+        // Never disclose the passwords of locked users. When nothing is editable, "users" is locked too.
+        users: if locked.contains_key("users") {
+            opts.users.iter().map(without_password).collect()
         } else {
-            // Read-only settings cannot be saved; never disclose stored passwords.
-            opts.users.iter().map(|u| UserOptions { password: String::new(), ..u.clone() }).collect()
+            opts.users.clone()
         },
         mailboxes: opts.mailboxes.clone(),
         relay_smtp_server: s.relay.smtp_server.clone(),
@@ -256,12 +269,17 @@ pub async fn apply_server_update(state: &Arc<AppState>, mut update: ServerDto) -
     let get = |v: &serde_json::Value, k: &str| -> Option<serde_json::Value> {
         v.as_object()?.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)).map(|(_, val)| val.clone())
     };
+    let old_settings = state.settings.read().await.clone();
     for (key, reason) in &locked {
-        if get(&current_json, key) != get(&update_json, key) {
+        let unchanged = if key == "users" {
+            is_same_as_locked_users(&old_settings.server.users, &update.users)
+        } else {
+            get(&current_json, key) == get(&update_json, key)
+        };
+        if !unchanged {
             return Err((401, format!("The property '{key}' is locked because '{reason}'")));
         }
     }
-    let old_settings = state.settings.read().await.clone();
     let mut server = old_settings.server.clone();
     // Full-object update: fields omitted in JSON deserialize to Rust defaults; value reconciliation.
     // DTOs report configured ports (including 0 for auto-assigned); keep the
@@ -292,14 +310,17 @@ pub async fn apply_server_update(state: &Arc<AppState>, mut update: ServerDto) -
     server.message_validation_expression = update.message_validation_expression.clone();
     server.command_validation_expression = update.command_validation_expression.clone();
     server.disable_ipv6 = update.disable_ipv6;
-    server.users = update.users.iter().map(|incoming| {
-        if incoming.password.is_empty() {
-            if let Some(existing) = old_settings.server.users.iter().find(|u| u.username.eq_ignore_ascii_case(&incoming.username)) {
-                return UserOptions { password: existing.password.clone(), ..incoming.clone() };
+    // Locked users are left alone: the client does not have their passwords.
+    if !locked.contains_key("users") {
+        server.users = update.users.iter().map(|incoming| {
+            if incoming.password.is_empty() {
+                if let Some(existing) = old_settings.server.users.iter().find(|u| u.username.eq_ignore_ascii_case(&incoming.username)) {
+                    return UserOptions { password: existing.password.clone(), ..incoming.clone() };
+                }
             }
-        }
-        incoming.clone()
-    }).collect();
+            incoming.clone()
+        }).collect();
+    }
     server.mailboxes = update.mailboxes.clone();
     server.web_authentication_required = update.web_authentication_required;
     server.deliver_messages_to_users_default_mailbox = update.deliver_messages_to_users_default_mailbox;

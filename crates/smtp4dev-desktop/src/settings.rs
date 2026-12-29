@@ -404,7 +404,7 @@ pub(crate) fn fill_settings_inputs(app: &mut DesktopApp, v: &Value, window: &mut
             let default_mailbox = sstr(item, "defaultMailbox");
             app.settings_users.push(UserRow {
                 username: make_input(&username, "Username", false, users_locked, window, cx),
-                password: make_input(&password, "Password", true, users_locked, window, cx),
+                password: make_input(&password, if users_locked { "********" } else { "Password" }, true, users_locked, window, cx),
                 default_mailbox: make_dropdown(window, cx),
                 default_mailbox_value: if default_mailbox.is_empty() { "Default".into() } else { default_mailbox.into() },
                 is_admin: sbool(item, "isAdmin"),
@@ -680,6 +680,8 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, Setting
     }
 
     // Users tab.
+    // The server does not send the passwords of locked users.
+    let users_locked = !app.settings_editable || app.settings_locked.contains_key("users");
     let mut users = Vec::new();
     let mut seen_users: Vec<String> = Vec::new();
     for (index, row) in app.settings_users.iter().enumerate() {
@@ -692,7 +694,7 @@ pub(crate) fn build_payload(app: &DesktopApp, cx: &App) -> Result<Value, Setting
         if seen_users.iter().any(|u| u == &username) {
             return Err(SettingsValidationError::field(format!("users:{index}:username"), "Username must be unique"));
         }
-        if password.is_empty() {
+        if password.is_empty() && !users_locked {
             return Err(SettingsValidationError::field(format!("users:{index}:password"), "Required"));
         }
         if default_mailbox.is_empty() {

@@ -262,6 +262,10 @@ def run_env_case():
         restriction = (rust_server.pop("restrictUsersToOwnMailbox", None), rust_server.pop("currentUserIsAdmin", None),
                        [user.pop("isAdmin", None) for user in rust_server.get("users", [])])
         check("Environment-bound /api/Server leaves the mailbox restriction off", restriction == (False, True, [False]), repr(restriction))
+        # Environment variables lock the users, so Rust does not return their passwords (the 3.21.0 reference does).
+        check("Environment-locked users have no passwords", all(u.get("password") == "" for u in rust_server.get("users", [])), repr(rust_server.get("users")))
+        for user in ref["server"].get("users", []):
+            user["password"] = ""
         server_ok = ref["server"] == rust_server
         detail = ""
         if not server_ok:
