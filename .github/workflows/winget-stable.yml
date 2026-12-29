@@ -43,6 +43,8 @@ jobs:
         with:
           identifier: Rnwood.Smtp4dev
           installers-regex: 'Rnwood.Smtp4dev-win-(x64|arm64)-.*\.zip'
+          # The winget-pkgs fork is not in this repository's organization, which is the default.
+          fork-user: rnwood
           token: ${{ secrets.WINGET_TOKEN }}
           version: ${{ steps.release.outputs.version }}
           release-tag: ${{ steps.release.outputs.release_tag }}
@@ -51,6 +53,8 @@ jobs:
         with:
           identifier: Rnwood.Smtp4dev.Desktop
           installers-regex: 'Rnwood.Smtp4dev.Desktop-win-x64-.*\.zip'
+          # The winget-pkgs fork is not in this repository's organization, which is the default.
+          fork-user: rnwood
           token: ${{ secrets.WINGET_TOKEN }}
           version: ${{ steps.release.outputs.version }}
           release-tag: ${{ steps.release.outputs.release_tag }}
