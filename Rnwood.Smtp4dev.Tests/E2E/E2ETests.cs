@@ -33,6 +33,12 @@ namespace Rnwood.Smtp4dev.Tests.E2E
         public class E2ETestOptions
         {
             public bool InMemoryDB { get; set; }
+
+            /// <summary>
+            /// Data folder for a server whose settings can be saved. When not set the server
+            /// runs with --nousersettings. Always a temporary folder, never the real one.
+            /// </summary>
+            public string BaseAppDataPath { get; set; }
             public string BasePath { get; set; }
             
             public string TestPath { get; set; }
@@ -325,7 +331,10 @@ namespace Rnwood.Smtp4dev.Tests.E2E
             }
 
             args.AddRange(new[] {
-                options.InMemoryDB ? "--db=" : useDefaultDBPath ? "" : $"--db={dbPath}", "--nousersettings",
+                options.InMemoryDB ? "--db=" : useDefaultDBPath ? "" : $"--db={dbPath}",
+                options.BaseAppDataPath == null ? "--nousersettings" : "",
+                // A container has its own data folder, which is discarded with it
+                options.BaseAppDataPath == null || isDockerMode ? "" : $"--baseappdatapath={options.BaseAppDataPath}",
                 "--tlsmode=StartTls"
             }.Where(a => a != ""));
 

@@ -63,7 +63,7 @@ The dialog provides an editable subset of `ServerOptions` and `RelayOptions`:
 **Important persistence limitations:**
 
 - Saving writes **only** `ServerOptions` and `RelayOptions` to `<dataDir>/appsettings.json` using default serialization. Other sections/comments in the file (for example `DesktopOptions`, `ClientOptions`, `Serilog`) are discarded/replaced. Back up the file or use the web UI/API for complex configurations.
-- The dialog ignores `--nousersettings` and `LockSettings`; do not use it when settings are locked or user settings are disabled.
+- The dialog does not open with `--nousersettings`. It ignores `LockSettings`; do not use it when settings are locked.
 - Restart smtp4dev after saving changes to ensure all options (especially POP3 listener/TLS, URLs and validation expressions) take effect. Some SMTP/IMAP settings hot-reload, but restart is the safe default.
 - Clearing an IMAP/POP3 port text field does not disable that listener; it leaves the existing value unchanged. Edit `appsettings.json` and set the port to `null` (or start with `--imapport= --pop3port=`) to disable it.
 

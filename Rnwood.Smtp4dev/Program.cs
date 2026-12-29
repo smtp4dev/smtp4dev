@@ -403,6 +403,14 @@ namespace Rnwood.Smtp4dev
                 dataDir = DirectoryHelper.GetDataDir(cmdLineOptions);
             }
 
+            // The data dir becomes the current directory, so a relative --baseappdatapath must be
+            // resolved first or settings are loaded from and saved to different folders.
+            dataDir = Path.GetFullPath(dataDir);
+            if (!string.IsNullOrEmpty(cmdLineOptions.BaseAppDataPath))
+            {
+                cmdLineOptions.BaseAppDataPath = dataDir;
+            }
+
             if (!Directory.Exists(dataDir))
             {
                 Directory.CreateDirectory(dataDir);

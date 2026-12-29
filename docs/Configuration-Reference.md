@@ -25,11 +25,11 @@ The data directory (`<dataDir>`) is:
 
 - Windows: `%APPDATA%\smtp4dev`
 - Linux/macOS: `$XDG_CONFIG_HOME/smtp4dev` or `~/.config/smtp4dev`
-- `--baseappdatapath=<path>` overrides it.
+- `--baseappdatapath=<path>` overrides it. Settings saved from the web UI are written to `appsettings.json` there. A relative path is resolved against the directory smtp4dev is started in (or `--installpath`).
 - Under IIS in-process hosting, `<contentRoot>/smtp4dev` is used unless `--baseappdatapath` is set.
 - The Linux Docker image sets `XDG_CONFIG_HOME=/`, so its data directory is `/smtp4dev`.
 
-Use `--nousersettings` to skip the user settings file. When neither settings are editable nor a source is writable, UI/API settings are locked (`LockSettings` or `--nousersettings`); see [Locked settings](#locked-settings-and-reload-behaviour).
+Use `--nousersettings` to skip the user settings file: it is neither loaded nor written, even with `--baseappdatapath`, so settings cannot be saved and the SMTP server cannot be started or stopped from the web UI. When neither settings are editable nor a source is writable, UI/API settings are locked (`LockSettings` or `--nousersettings`); see [Locked settings](#locked-settings-and-reload-behaviour).
 
 Example environment variables:
 

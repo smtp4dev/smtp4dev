@@ -4,6 +4,9 @@
             <el-alert v-if="error" type="error" title="Error" show-icon>
                 {{error.message}}
             </el-alert>
+            <el-alert v-if="server && server.currentUserIsAdmin && !server.settingsAreEditable" type="warning" :closable="false" title="Server settings cannot be saved" show-icon>
+                They are locked, user settings are disabled (--nousersettings) or the settings file is not writable. Only the settings under 'User Settings' can be changed.
+            </el-alert>
 
             <el-form v-if="server" :model="this" ref="form" :rules="rules" :disabled="saving" scroll-to-error>
                 <el-tabs tab-position="top">
@@ -758,7 +761,7 @@
                         });
                     }
 
-                    if (this.server!.currentUserIsAdmin) {
+                    if (this.server!.currentUserIsAdmin && this.server!.settingsAreEditable) {
                         await new ServerController().updateServer(this.server!);
                     }
                     this.handleClose();

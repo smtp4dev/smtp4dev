@@ -9,7 +9,7 @@ namespace Rnwood.Smtp4dev.Tests.E2E
         {
             if (IsDockerMode())
             {
-                Skip = "This test is not compatible with Docker execution due to custom port requirements.";
+                Skip = "This test is not compatible with Docker execution.";
             }
         }
 
