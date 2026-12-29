@@ -10,7 +10,7 @@ use axum::extract::{OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, on, post, MethodFilter};
 use axum::Router;
 use base64::Engine as _;
 use smtp4dev_core::runtime::AppState;
@@ -37,7 +37,8 @@ pub async fn build_router(state: Arc<AppState>) -> Router {
     let api_router = api_router.layer(middleware::from_fn(api_compat_middleware));
 
     let hub_router = Router::new().without_v07_checks()
-        .route("/hubs/notifications", get(hubs::websocket))
+        // Browsers open WebSockets with CONNECT over HTTP/2 (RFC 8441).
+        .route("/hubs/notifications", on(MethodFilter::GET.or(MethodFilter::CONNECT), hubs::websocket))
         .route("/hubs/notifications/negotiate", post(hubs::negotiate))
         .layer(middleware::from_fn_with_state(state.clone(), hub_auth_middleware));
 
@@ -115,6 +116,14 @@ impl Service<Request> for NormalizedService {
                 if let Ok(uri) = Uri::from_parts(parts) {
                     *req.uri_mut() = uri;
                 }
+            }
+        }
+        // HTTP/2 sends `:authority` (exposed on the URI) instead of `Host`,
+        // which the origin check compares against.
+        if !req.headers().contains_key(header::HOST) {
+            let authority = req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok());
+            if let Some(authority) = authority {
+                req.headers_mut().insert(header::HOST, authority);
             }
         }
         let inner = self.inner.clone();
