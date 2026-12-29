@@ -478,7 +478,7 @@ async fn native_harper_grammar_checker_finds_known_lints_without_wasm_assets() {
 async fn wasi_languagetool_scanner_checks_bundled_english_and_lists_all_languages() {
     let dir = std::env::temp_dir().join(format!("smtp4dev-lt-test-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
-    let service = smtp4dev_core::languagetool::LanguageToolService::new(&dir)
+    let service = smtp4dev_core::languagetool::LanguageToolService::new(&dir, &Default::default())
         .expect("bundled LanguageTool WASI scanner, manifest and English pack must be available");
     assert_eq!(service.languages.len(), 33);
     for lang in smtp4dev_core::languagetool::SUPPORTED_LANGUAGES {

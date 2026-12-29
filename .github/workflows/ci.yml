@@ -259,6 +259,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $suites = @(
             'test_review_regressions.py',
+            'test_mailbox_restriction.py',
             'test_settings_parity.py',
             'test_basepath_parity.py',
             'test_api_operations_parity.py',
