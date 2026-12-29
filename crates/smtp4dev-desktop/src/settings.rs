@@ -440,6 +440,29 @@ pub(crate) fn fill_settings_inputs(app: &mut DesktopApp, v: &Value, window: &mut
             app.settings_mailboxes.push(MailboxRow { name, recipients, header_filters, source_filters });
         }
     }
+    app.settings_baseline = Some(settings_form(app, cx));
+}
+
+/// Everything the user can change on the server settings pages, used to tell
+/// whether the form has been edited. Unlike `build_payload` it does not fail on
+/// incomplete input, and unlike `settings_dirty` it notices typing.
+pub(crate) fn settings_form(app: &DesktopApp, cx: &App) -> Value {
+    let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+    let inputs: Vec<String> = FIELDS
+        .iter()
+        .filter_map(|def| app.settings_inputs.get(def.key))
+        .map(text)
+        .collect();
+    let auto_emails: Vec<String> = app.settings_auto_emails.iter().map(text).collect();
+    let users: Vec<Value> = app.settings_users.iter().map(|row| {
+        json!([text(&row.username), text(&row.password), row.default_mailbox_value.to_string(), row.is_admin])
+    }).collect();
+    let mailboxes: Vec<Value> = app.settings_mailboxes.iter().map(|row| {
+        let headers: Vec<[String; 2]> = row.header_filters.iter().map(|f| [text(&f.header), text(&f.pattern)]).collect();
+        let sources: Vec<String> = row.source_filters.iter().map(|f| text(&f.pattern)).collect();
+        json!([text(&row.name), text(&row.recipients), headers, sources])
+    }).collect();
+    json!([app.settings, app.relay_enabled, inputs, auto_emails, users, mailboxes])
 }
 
 fn set_bool(app: &mut DesktopApp, key: &str, value: bool) {
@@ -969,6 +992,8 @@ pub(crate) fn save_settings(app: &mut DesktopApp, window: &mut Window, cx: &mut 
             return;
         }
     };
+    // The response may replace the form, unless it is edited again meanwhile.
+    app.settings_baseline = Some(settings_form(app, cx));
     app.settings_saving = true;
     app.settings_error = None;
     app.settings_field_errors.clear();
@@ -989,6 +1014,7 @@ fn reload_settings(app: &mut DesktopApp, cx: &mut Context<DesktopApp>) {
     app.settings_error = None;
     app.settings_field_errors.clear();
     app.settings_dirty = false;
+    app.settings_baseline = None;
     let api = app.api.clone();
     let tx = app.tx.clone();
     spawn(tx, async move { Msg::Server(api.get_value("/api/Server").await.unwrap_or(Value::Null)) });
