@@ -62,6 +62,10 @@ wasmtime-environ = { opt-level = 3 }
 wasmtime-internal-cranelift = { opt-level = 3 }
 # Likewise the JavaScript engine that runs the HTML checks: unoptimised, they
 # take over a minute for a small message.
+# The compiled-scanner cache hashes and compresses tens of megabytes.
+sha2 = { opt-level = 3 }
+zstd-safe = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
 boa_ast = { opt-level = 3 }
 boa_engine = { opt-level = 3 }
 boa_gc = { opt-level = 3 }

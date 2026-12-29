@@ -10715,6 +10715,7 @@ dependencies = [
  "html-escape",
  "idna",
  "json5",
+ "libc",
  "mailparse",
  "md-5 0.10.6",
  "p12-keystore",

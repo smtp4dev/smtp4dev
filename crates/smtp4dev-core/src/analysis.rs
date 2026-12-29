@@ -181,8 +181,7 @@ impl RspamdInner {
         let mut config_engine = wasmtime::Config::new();
         config_engine.wasm_exceptions(true);
         config_engine.consume_fuel(true);
-        let engine = Engine::new(&config_engine)?;
-        let module = Module::from_file(&engine, &self.wasm)?;
+        let (engine, module) = crate::wasm_cache::load_module(config_engine, &self.wasm, "Rspamd scanner", &self.log)?;
         let mut linker = Linker::<WasiP1Ctx>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |t| t)?;
         Ok(RspamdCompiled { engine, module, linker })
