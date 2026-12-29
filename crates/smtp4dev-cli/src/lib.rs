@@ -230,7 +230,7 @@ pub async fn start_app(start: StartArgs) -> Result<RunningApp> {
         eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"ServerOptions": settings.server, "RelayOptions": settings.relay, "DesktopOptions": settings.desktop})).unwrap_or_default());
     }
     let all_locked = settings.server.lock_settings;
-    let editable_file = true;
+    let editable_file = settings.editable_settings_path.is_some();
     let mut locked = locked_from_cli(&cli);
     if start.is_desktop {
         // Desktop locks basePath/urls conceptually; settings editing of those fields is not exposed.

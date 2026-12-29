@@ -441,7 +441,7 @@ def test_api_contract_and_persistence(sqlite_free=True):
 
 
 def test_settings_paths():
-    # --nousersettings keeps the reference behaviour of writing the default APPDATA path.
+    # Unlike 3.21.0, --nousersettings saves nowhere: the settings are locked.
     with tempfile.TemporaryDirectory(prefix="smtp4dev-review-nouser-") as temp_name:
         temp = Path(temp_name)
         data = temp / "data"; data.mkdir()
@@ -454,11 +454,11 @@ def test_settings_paths():
         try:
             server = json.loads(request(base, "/api/Server")[2])
             server["hostName"] = "nousersettings-host"
-            check("--nousersettings save succeeds", post_server(base, server)[0] == 200)
+            check("--nousersettings reports settings not editable", server.get("settingsAreEditable") is False)
+            check("--nousersettings save is rejected", post_server(base, server)[0] == 401)
             check("--nousersettings does not write --baseappdatapath appsettings", not (data / "appsettings.json").exists())
             default_file = appdata / "smtp4dev" / "appsettings.json"
-            saved = json.loads(default_file.read_text(encoding="utf-8")) if default_file.is_file() else {}
-            check("--nousersettings persists to default APPDATA settings path", saved.get("ServerOptions", {}).get("HostName") == "nousersettings-host", str(default_file))
+            check("--nousersettings does not write default APPDATA appsettings", not default_file.exists(), str(default_file))
         finally:
             stop(proc, log)
 

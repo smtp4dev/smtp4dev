@@ -754,22 +754,6 @@ fn default_data_dir() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("smtp4dev")
 }
 
-/// Editable settings path used by the reference `HostingEnvironmentHelper`.
-/// On 3.21.0 this resolves to the user's appdata directory even when
-/// `--baseappdatapath` or `--nousersettings` is supplied; the base path is
-/// used for data/database loading, not for the runtime settings save target.
-pub fn get_editable_settings_path(no_user_settings: bool) -> Option<PathBuf> {
-    if is_hosted_by_iis() {
-        if no_user_settings {
-            return None;
-        }
-        if let Ok(root) = find_content_root() {
-            return Some(root.join("smtp4dev").join("appsettings.json"));
-        }
-    }
-    Some(default_data_dir().join("appsettings.json"))
-}
-
 pub fn find_content_root() -> Result<PathBuf> {
     let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
     let cwd = env::current_dir().context("Getting current dir")?;
@@ -836,16 +820,12 @@ pub fn load_settings(cli: &CliOptions, content_root_override: Option<&Path>, is_
     Ok(settings)
 }
 
-/// When an explicit --baseappdatapath is supplied (and user settings are
-/// enabled), persist to the same user-settings file that startup reads, so
-/// saved changes survive restart. `--nousersettings` keeps the reference
-/// behaviour of targeting the default APPDATA settings file.
+/// Runtime changes are saved to the user settings file that startup reads.
+/// With `--nousersettings` there is none, so settings cannot be saved. This
+/// intentionally differs from 3.21.0, which saved to the default user settings
+/// file in that case.
 fn resolve_editable_settings_path(cli: &CliOptions, data_dir: &Path) -> Option<PathBuf> {
-    if !cli.no_user_settings && cli.base_app_data_path.as_deref().filter(|s| !s.is_empty()).is_some() {
-        Some(data_dir.join("appsettings.json"))
-    } else {
-        get_editable_settings_path(cli.no_user_settings)
-    }
+    (!cli.no_user_settings).then(|| data_dir.join("appsettings.json"))
 }
 
 
@@ -1567,7 +1547,6 @@ pub fn persist_settings(
     let file = settings
         .editable_settings_path
         .clone()
-        .or_else(|| get_editable_settings_path(settings.no_user_settings))
         .ok_or_else(|| anyhow!("Settings are not editable"))?;
     // Write only the non-default overlay so saving once does not freeze all
     // current defaults into the user file (matching the reference's compact
@@ -1629,9 +1608,12 @@ mod editable_settings_path_tests {
             no_user_settings: true,
             ..Default::default()
         };
-        let path = resolve_editable_settings_path(&cli_no_settings, data_dir);
-        assert_ne!(path, Some(expected));
-        assert!(path.is_some());
+        assert_eq!(resolve_editable_settings_path(&cli_no_settings, data_dir), None);
+        let cli_no_settings_default_path = CliOptions {
+            no_user_settings: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_editable_settings_path(&cli_no_settings_default_path, data_dir), None);
     }
 
     #[test]
