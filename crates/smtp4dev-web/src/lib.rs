@@ -416,6 +416,23 @@ fn needs_origin_check(method: &axum::http::Method, path: &str) -> bool {
         || (path.contains("/api/Messages/") && path.ends_with("/analysis"))
 }
 
+/// The origin rules for one protected request. A WebSocket handshake is a GET
+/// over HTTP/1.1 and a CONNECT over HTTP/2 (RFC 8441).
+fn request_allowed(req: &Request, public_origin: Option<&str>) -> bool {
+    use axum::http::Method;
+    let header_text = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
+    let sec_fetch_site = header_text("sec-fetch-site");
+    let origin_header = header_text("origin");
+    let (scheme, host) = request_target(req);
+    let websocket = (req.method() == Method::GET || req.method() == Method::CONNECT)
+        && req.uri().path().ends_with("/hubs/notifications");
+    if websocket && sec_fetch_site.is_empty() && !origin_header.is_empty() {
+        websocket_origin_allowed(origin_header, host, public_origin)
+    } else {
+        browser_request_allowed(sec_fetch_site, origin_header, header_text("referer"), scheme, host, public_origin)
+    }
+}
+
 /// Applies the origin rules to a protected request, logging any refusal.
 fn passes_origin_check(state: &AppState, req: &Request, public_origin: Option<&str>) -> bool {
     let header_text = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
@@ -423,13 +440,7 @@ fn passes_origin_check(state: &AppState, req: &Request, public_origin: Option<&s
     let origin_header = header_text("origin");
     let referer_header = header_text("referer");
     let (scheme, host) = request_target(req);
-    let websocket = req.method() == axum::http::Method::GET && req.uri().path().ends_with("/hubs/notifications");
-    let allowed = if websocket && sec_fetch_site.is_empty() && !origin_header.is_empty() {
-        websocket_origin_allowed(origin_header, host, public_origin)
-    } else {
-        browser_request_allowed(sec_fetch_site, origin_header, referer_header, scheme, host, public_origin)
-    };
-    if allowed {
+    if request_allowed(req, public_origin) {
         return true;
     }
     if public_origin.is_some_and(|value| parse_public_origin(value).is_none()) {
@@ -770,7 +781,7 @@ mod path_normalization_tests {
 
 #[cfg(test)]
 mod csrf_tests {
-    use super::{browser_request_allowed, websocket_origin_allowed, browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_target, TlsConnection};
+    use super::{browser_request_allowed, websocket_origin_allowed, browser_request_same_origin, expected_origin, parse_public_origin, needs_origin_check, request_allowed, request_target, TlsConnection};
     use axum::body::Body;
     use axum::extract::Request;
 
@@ -842,6 +853,29 @@ mod csrf_tests {
         let public = Some("https://mail.example");
         assert!(websocket_origin_allowed("https://mail.example", "smtp4dev:5000", public));
         assert!(!websocket_origin_allowed("http://mail.example:8080", "smtp4dev:5000", public));
+    }
+
+    #[test]
+    fn websocket_handshake_over_get_or_connect_is_origin_checked() {
+        use axum::http::Method;
+        // A proxy terminating HTTPS: the scheme differs from the browser's.
+        let handshake = |method: Method, origin: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri("http://mail.example/hubs/notifications")
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap();
+            assert!(needs_origin_check(request.method(), request.uri().path()));
+            request_allowed(&request, None)
+        };
+        for method in [Method::GET, Method::CONNECT] {
+            assert!(handshake(method.clone(), "https://mail.example"), "{method}");
+            assert!(!handshake(method.clone(), "https://evil.example"), "{method}");
+            assert!(!handshake(method.clone(), "null"), "{method}");
+        }
+        // Any other request keeps the strict check, scheme included.
+        assert!(!handshake(Method::POST, "https://mail.example"));
     }
 
     #[test]
