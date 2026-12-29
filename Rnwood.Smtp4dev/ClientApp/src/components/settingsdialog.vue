@@ -1,5 +1,5 @@
 <template>
-    <el-dialog title="Settings" :visible="visible" width="80%" :close-on-click-modal="false" @open="refresh" :before-close="handleClose">
+    <el-dialog title="Settings" :visible="visible" width="80%" :close-on-click-modal="false" @open="onOpen" @close="isOpen = false" :before-close="handleClose">
         <div v-loading="loading">
             <el-alert v-if="error" type="error" title="Error" show-icon>
                 {{error.message}}
@@ -608,6 +608,7 @@
 
 <script lang="ts">
 
+    import { toRaw } from 'vue'
     import { FormInstance } from 'element-plus'
     import { Component, Vue, Prop, Watch, toNative, Emit } from "vue-facing-decorator";
     import HubConnectionManager from "../HubConnectionManager";
@@ -634,6 +635,20 @@
         saving: boolean = false;
         server: Server | null = null;
         clientSettings: ClientSettings | null = null;
+        private isOpen: boolean = false;
+        // The settings as they were loaded, to tell whether the user has edited them
+        private loadedServer: string = "";
+        private loadedClientSettings: string = "";
+
+        get hasUnsavedEdits() {
+            return !!this.server && (JSON.stringify(this.server) !== this.loadedServer
+                || JSON.stringify(this.clientSettings) !== this.loadedClientSettings);
+        }
+
+        async onOpen() {
+            this.isOpen = true;
+            await this.refresh();
+        }
 
         get rules() {
             let result = {
@@ -773,16 +788,31 @@
             }
         }
 
-        async refresh(silent: boolean = false) {
+        async refresh(silent: boolean = false, keepEdits: boolean = false) {
             var unlock = await this.mutex.acquire();
 
             try {
-                this.error = null;
                 this.loading = !silent;
 
-                this.server = await this.connection.getServer();
-                this.clientSettings = await ClientSettingsManager.getClientSettings();
+                const server = await this.connection.getServer();
+                const clientSettings = await ClientSettingsManager.getClientSettings();
+
+                // Checked after loading, as the user may have typed in the meantime
+                if (keepEdits && this.isOpen && this.hasUnsavedEdits) {
+                    return;
+                }
+
+                // getServer() can return the object which the form has already edited
+                const isNewServer = server !== toRaw(this.server);
+                this.error = null;
+                this.server = server;
+                this.clientSettings = clientSettings;
                 this.isRelayEnabled = !!this.server.relaySmtpServer;
+                // Taken last, as setting isRelayEnabled can change the relay settings
+                if (isNewServer) {
+                    this.loadedServer = JSON.stringify(this.server);
+                }
+                this.loadedClientSettings = JSON.stringify(this.clientSettings);
             } catch (e: any) {
                 this.error = e;
             } finally {
@@ -799,10 +829,10 @@
         onConnectionChanged() {
             if (this.connection) {
                 this.connection.onServerChanged( async () => {
-                    await this.refresh();
+                    await this.refresh(false, true);
                 });
 
-                this.connection.addOnConnectedCallback(() => this.refresh());
+                this.connection.addOnConnectedCallback(() => this.refresh(false, true));
             }
         }
     }
