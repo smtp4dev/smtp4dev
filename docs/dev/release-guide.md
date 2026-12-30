@@ -37,7 +37,7 @@ If the GitHub Pages environment has custom branch policies, allow the website re
 |---|---|---|
 | `.github/workflows/ci.yml` | push/pull_request/workflow_dispatch | Builds/tests .NET, builds frontend, creates release assets, Docker images, NuGet package, GitHub release notes and release/prerelease publishing. Pull requests run validation; tags drive releases. |
 | `.github/workflows/winget-stable.yml` | release published/repository_dispatch/manual | Publishes `Rnwood.Smtp4dev` and `Rnwood.Smtp4dev.Desktop` updates to winget for stable releases. |
-| `.github/workflows/cleanup-releases.yml` | release published/dispatch/manual | Deletes older `-ci` pre-release tags/releases, keeping the latest 20. |
+| `.github/workflows/cleanup-releases.yml` | release published/dispatch/manual | Deletes older `-ci` pre-releases, keeping the latest 10 of 3.x and the latest 10 of 4.x. The copy on `master` is the one that runs. |
 | `.github/workflows/notify-pr-failure.yml` | `workflow_run` completion of Build and Release | Comments on @copilot-assigned PRs when the build fails. See [PR Failure Notifications](pr-failure-notifications.md). |
 | `.github/workflows/pr-title-check.yml` | pull_request opened/edited/synchronize | Validates Conventional Commit PR titles. See [PR Title Validation](pr-title-validation.md). |
 | `.github/workflows/cla.yml` | issue_comment/pull_request_target | CLA Assistant signature checks/storage. See [CLA Management](CLA_MANAGEMENT.md). |
