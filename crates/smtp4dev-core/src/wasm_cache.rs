@@ -17,9 +17,16 @@
 //! | macOS | `~/Library/Caches/smtp4dev/wasm-cache` |
 //! | Linux | `$XDG_CACHE_HOME` or `~/.cache`, then `smtp4dev/wasm-cache` |
 //!
-//! `SMTP4DEV_WASM_CACHE_DIR` overrides it. On Linux and macOS the folder is
-//! created private and is refused if another user could change it or any folder
-//! above it (for example `sudo` keeping the caller's `HOME`). On Windows the
+//! `SMTP4DEV_WASM_CACHE_DIR` chooses another folder. The cache then goes in a
+//! subfolder of it, [`SUBFOLDER`], because Wasmtime tidies up its whole folder:
+//! it removes every file and folder it does not recognise. Nothing else in the
+//! chosen folder is touched, including the entries which earlier 4.0.0
+//! prereleases saved directly in it.
+//!
+//! On Linux and macOS a folder is created private and is refused if another user
+//! could change it or any folder above it (for example `sudo` keeping the
+//! caller's `HOME`). The folder holding the cache is then made private, so that
+//! others cannot change what is created inside, whatever the umask. On Windows the
 //! default folder is inside the user's profile and inherits its permissions; a
 //! service running as a system account uses that account's own profile. In the
 //! Linux container image this is `/root/.cache/smtp4dev/wasm-cache`, which is
@@ -34,24 +41,45 @@ use wasmtime::{Cache, CacheConfig, Config, Engine, Module};
 const SIZE_LIMIT: u64 = 256 * 1024 * 1024;
 /// A temporary file older than this was abandoned by a killed process or a full disk.
 const STALE_WRITE_AGE: Duration = Duration::from_secs(10 * 60);
+/// The cache's own folder inside a chosen one. V3 adds `-v3` to the chosen path,
+/// so neither can tidy up the other's files.
+const SUBFOLDER: &str = "smtp4dev-v4-compiled-scanners";
 const SOURCE: &str = "Rnwood.Smtp4dev.Service.MimeProcessingService";
 
 /// Compiles `wasm`, or loads it from the cache. Problems with the cache are
 /// logged and never stop the module being compiled.
 pub(crate) fn load_module(config: Config, wasm: &Path, name: &str, log: &ServerLog) -> Result<(Engine, Module)> {
-    load_module_from(default_dir(), config, wasm, name, log)
+    load_module_from(cache_folder(), config, wasm, name, log)
+}
+
+enum Folder {
+    /// Only ever used for this cache.
+    Default(PathBuf),
+    /// Set by `SMTP4DEV_WASM_CACHE_DIR`, so it may hold other files.
+    Chosen(PathBuf),
+}
+
+impl Folder {
+    /// The folder which Wasmtime is given, and may remove anything from.
+    fn cache(&self) -> PathBuf {
+        match self {
+            Folder::Default(dir) => dir.clone(),
+            Folder::Chosen(dir) => dir.join(SUBFOLDER),
+        }
+    }
 }
 
 fn load_module_from(
-    dir: Option<PathBuf>,
+    folder: Option<Folder>,
     mut config: Config,
     wasm: &Path,
     name: &str,
     log: &ServerLog,
 ) -> Result<(Engine, Module)> {
-    let cache = match &dir {
-        Some(dir) => open(dir)
-            .map_err(|e| log.warn(SOURCE, format!("Not caching the compiled {name} in {}: {e:#}", dir.display())))
+    let dir = folder.as_ref().map(Folder::cache);
+    let cache = match &folder {
+        Some(folder) => open(folder)
+            .map_err(|e| log.warn(SOURCE, format!("Not caching the compiled {name} in {}: {e:#}", folder.cache().display())))
             .ok(),
         None => {
             log.warn(SOURCE, format!("Not caching the compiled {name}: no cache folder for this user"));
@@ -74,12 +102,12 @@ fn load_module_from(
     Ok((engine, module))
 }
 
-fn default_dir() -> Option<PathBuf> {
+fn cache_folder() -> Option<Folder> {
     fn path(name: &str) -> Option<PathBuf> {
         std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
     }
     if let Some(dir) = path("SMTP4DEV_WASM_CACHE_DIR") {
-        return Some(dir);
+        return Some(Folder::Chosen(dir));
     }
     #[cfg(windows)]
     let base = path("LOCALAPPDATA").or_else(|| path("USERPROFILE").map(|p| p.join("AppData").join("Local")));
@@ -87,14 +115,20 @@ fn default_dir() -> Option<PathBuf> {
     let base = path("HOME").map(|p| p.join("Library").join("Caches"));
     #[cfg(all(unix, not(target_os = "macos")))]
     let base = path("XDG_CACHE_HOME").or_else(|| path("HOME").map(|p| p.join(".cache")));
-    base.map(|base| base.join("smtp4dev").join("wasm-cache"))
+    base.map(|base| Folder::Default(base.join("smtp4dev").join("wasm-cache")))
 }
 
-fn open(dir: &Path) -> Result<Cache> {
-    create_private(dir).context("cannot create the folder")?;
-    remove_stale_writes(dir);
+fn open(folder: &Folder) -> Result<Cache> {
+    // A chosen folder must pass the same checks, but its permissions are left alone.
+    if let Folder::Chosen(chosen) = folder {
+        create_private(chosen).context("cannot create the folder")?;
+    }
+    let dir = folder.cache();
+    create_private(&dir).context("cannot create the folder")?;
+    make_private(&dir).context("cannot make the folder private")?;
+    remove_stale_writes(&dir);
     let mut config = CacheConfig::new();
-    config.with_directory(dir).with_files_total_size_soft_limit(SIZE_LIMIT);
+    config.with_directory(&dir).with_files_total_size_soft_limit(SIZE_LIMIT);
     Ok(Cache::new(config)?)
 }
 
@@ -127,6 +161,19 @@ fn create_private(dir: &Path) -> Result<()> {
             anyhow::bail!("other users could change {}", folder.display());
         }
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_private(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Only for our own folder, and only once [`create_private`] has checked it.
+#[cfg(unix)]
+fn make_private(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -167,6 +214,7 @@ mod tests {
             Self { root, wasm }
         }
 
+        /// The folder chosen for the cache.
         fn cache(&self) -> PathBuf {
             self.root.join("cache")
         }
@@ -174,7 +222,7 @@ mod tests {
         /// Loads the module, returning what was logged about it.
         fn load(&self, dir: PathBuf, config: Config) -> Vec<String> {
             let log = ServerLog::new(10);
-            load_module_from(Some(dir), config, &self.wasm, "scanner", &log).unwrap();
+            load_module_from(Some(Folder::Chosen(dir)), config, &self.wasm, "scanner", &log).unwrap();
             log.entries().into_iter().map(|e| e.message).collect()
         }
 
@@ -191,7 +239,7 @@ mod tests {
                 }
             }
             let mut found = Vec::new();
-            walk(&self.cache().join("modules"), &mut found);
+            walk(&self.cache().join(SUBFOLDER).join("modules"), &mut found);
             found
         }
     }
@@ -241,8 +289,8 @@ mod tests {
         let f = Fixture::new("readonly");
         // Stands in for a read-only or full disk: entries cannot be written
         // because a file is where their folder should be.
-        std::fs::create_dir_all(f.cache()).unwrap();
-        std::fs::write(f.cache().join("modules"), b"").unwrap();
+        std::fs::create_dir_all(f.cache().join(SUBFOLDER)).unwrap();
+        std::fs::write(f.cache().join(SUBFOLDER).join("modules"), b"").unwrap();
         let messages = f.load(f.cache(), Config::new());
         assert!(messages.iter().any(|m| m.contains("could not be saved")), "{messages:?}");
     }
@@ -260,15 +308,74 @@ mod tests {
         assert_logged(&f.load(f.cache(), Config::new()), "Loaded scanner");
     }
 
+    #[test]
+    fn other_files_in_the_chosen_folder_survive_a_tidy_up() {
+        let f = Fixture::new("others");
+        let chosen = f.cache();
+        // Including what an earlier prerelease saved directly in it.
+        let others = [
+            "notes.txt",
+            "photos/holiday.jpg",
+            "a/b/c/deep.dat",
+            "modules/wasmtime-52.0.1/entry",
+            "modules/stray.txt",
+        ]
+        .map(|name| chosen.join(name));
+        // Shows that the tidy-up ran: it removes this from the cache's own folder.
+        let stray = chosen.join(SUBFOLDER).join("stray.txt");
+        for file in others.iter().chain([&stray]) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"keep").unwrap();
+        }
+
+        assert_logged(&f.load(chosen.clone(), Config::new()), "Compiled scanner");
+
+        // Wasmtime tidies up on a thread of its own.
+        let started = Instant::now();
+        while stray.exists() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the tidy-up did not run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        for file in &others {
+            assert!(file.exists(), "{} was removed", file.display());
+        }
+        assert_logged(&f.load(chosen, Config::new()), "Loaded scanner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_cache_folder_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("existing");
+        let set = |dir: &Path| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        let own = f.cache().join(SUBFOLDER);
+        std::fs::create_dir_all(&own).unwrap();
+        set(&f.cache());
+        set(&own);
+
+        assert_logged(&f.load(f.cache(), Config::new()), "Compiled scanner");
+        assert_eq!(mode(&own), 0o700);
+        // The chosen folder is left as it was.
+        assert_eq!(mode(&f.cache()), 0o755);
+        assert_logged(&f.load(f.cache(), Config::new()), "Loaded scanner");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_folder_is_private_and_a_shared_one_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let f = Fixture::new("permissions");
         f.load(f.cache(), Config::new());
-        let mode = std::fs::metadata(f.cache()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
-        std::fs::set_permissions(f.cache(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert_logged(&f.load(f.cache(), Config::new()), "Not caching the compiled scanner");
+        for dir in [f.cache(), f.cache().join(SUBFOLDER)] {
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
+        // Either folder being open to others is refused.
+        for dir in [f.cache().join(SUBFOLDER), f.cache()] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_logged(&f.load(f.cache(), Config::new()), "Not caching the compiled scanner");
+        }
     }
 }
