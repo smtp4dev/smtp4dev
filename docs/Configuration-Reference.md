@@ -113,6 +113,22 @@ Additional top-level/process options:
 | `--service`, `--install-service`, `--uninstall-service` | — | Windows service hosting/installation options (not available in desktop build). |
 | `--applicationName=<name>` | unused | Reserved/hidden option; it is parsed but not used by the current application. |
 | `SMTP4DEV_RSPAMD_WASI_DIR` (environment variable) | `rspamd-wasi/` next to executable | Override the directory containing the bundled Rspamd WASI runtime (`rspamd-wasi-scan.wasm` and `runtime/`). See [Spam Scoring](Spam-Scoring.md#runtime-location). |
+| `SMTP4DEV_WASM_CACHE_DIR` (environment variable) | See [Compiled scanner cache](#compiled-scanner-cache) | Folder for the compiled grammar checker and spam scanner. |
+
+## Compiled scanner cache
+
+The grammar checker and spam scanner are compiled on first use after an install or upgrade. The result is saved and loaded on later starts.
+
+| Platform | Folder |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\smtp4dev\wasm-cache-v3` |
+| macOS | `~/Library/Caches/smtp4dev/wasm-cache-v3` |
+| Linux | `$XDG_CACHE_HOME/smtp4dev/wasm-cache-v3`, or `~/.cache/smtp4dev/wasm-cache-v3` |
+
+- `SMTP4DEV_WASM_CACHE_DIR=<folder>` (a full path) changes it. smtp4dev 3.x adds `-v3` to the name, so `/cache/wasm` means `/cache/wasm-v3`. This keeps it apart from a v4 cache using the same variable.
+- To clear it, stop smtp4dev and delete the folder.
+- The folder holds native code which is run as it is found, so only the user running smtp4dev may be able to write to it. On Linux and macOS smtp4dev creates it private and does not use it if another user could change it. On Windows, keep it inside that user's profile.
+- If it cannot be used, smtp4dev logs why and compiles on each start.
 
 ## Relay options
 

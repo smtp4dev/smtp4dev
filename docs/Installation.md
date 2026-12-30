@@ -112,6 +112,7 @@ Remove `--rm -it` and add `-d` to run detached in the background. If you need no
 - Multi-architecture manifests include Linux amd64, Linux ARM64, Windows ltsc2019/amd64 and Windows ltsc2022/amd64. Windows images require a compatible Windows container host; Linux images require a Linux container host.
 - The Linux image stores its database and generated certificate under `/smtp4dev` (`XDG_CONFIG_HOME=/` plus the `smtp4dev` data directory). Mount a volume there to persist data. With Docker-managed named volumes (`-v smtp4dev-data:/smtp4dev`) this is automatic.
 - The Windows image declares `VOLUME c:\smtp4dev`, but the application stores its database and user settings under `%APPDATA%\smtp4dev` inside the container profile unless `--baseappdatapath` is set. For guaranteed persistence on Windows containers, mount a volume at `c:\smtp4dev` **and** pass `--baseappdatapath=c:\smtp4dev` after the image name (for example `docker run ... rnwood/smtp4dev:v3 --baseappdatapath=c:\smtp4dev`).
+- The compiled grammar checker and spam scanner are saved outside the data volume, and are compiled again when the container is recreated. To keep them on Linux, mount a volume at `/root/.cache/smtp4dev`. See [Compiled scanner cache](Configuration-Reference.md#compiled-scanner-cache).
 - Container images expose ports 80 (HTTP), 25 (SMTP), 143 (IMAP) and 110 (POP3). A Windows container image also exposes them; map only the ports you need.
 - See `docker-compose.yml` in the repository for a complete Compose example.
 

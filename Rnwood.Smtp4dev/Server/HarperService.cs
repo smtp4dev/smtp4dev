@@ -62,7 +62,7 @@ namespace Rnwood.Smtp4dev.Server
                 string wasmPath = FindBundledRuntime();
                 if (wasmPath != null)
                 {
-                    return () => new WasmHarperScanner(wasmPath);
+                    return () => new WasmHarperScanner(wasmPath, logger: logger);
                 }
 
                 logger.LogInformation("Bundled Harper WASI runtime not found; grammar checking will be skipped");

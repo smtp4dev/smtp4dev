@@ -8,7 +8,7 @@ smtp4dev can score received and imported messages locally with Rspamd compiled t
 - Release archives and container images include the runtime under `rspamd-wasi/` next to the smtp4dev executable:
   - `rspamd-wasi/rspamd-wasi-scan.wasm` - the Rspamd scanner module.
   - `rspamd-wasi/runtime/` - Rspamd configuration, maps, Lua modules and other runtime data preopened read-only at `/` inside WASI.
-- smtp4dev compiles the WebAssembly module once at startup and runs each scan in a fresh WASI store with a temporary input/output directory.
+- smtp4dev compiles the WebAssembly module on first use, [saves the result](Configuration-Reference.md#compiled-scanner-cache) for later starts, and runs each scan in a fresh WASI store with a temporary input/output directory.
 - Messages are stored and shown in the message list immediately. Spam scoring, grammar, HTML compatibility and HTML validation run in a background analysis worker after ingest; the UI shows an analysis-in-progress indicator and updates the message row live when results are ready.
 - Imported `.eml` messages are analysed as well.
 - If the runtime is missing or cannot be initialised, smtp4dev logs a warning and continues accepting messages without scores. Scoring failures never reject or drop a message and are shown as a failed check status in the analysis result.

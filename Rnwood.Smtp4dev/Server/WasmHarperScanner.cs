@@ -3,6 +3,8 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Wasmtime;
 
 namespace Rnwood.Smtp4dev.Server
@@ -25,16 +27,15 @@ namespace Rnwood.Smtp4dev.Server
         private readonly SemaphoreSlim concurrency;
         private bool disposed;
 
-        public WasmHarperScanner(string wasmPath, int maxConcurrency = -1)
+        public WasmHarperScanner(string wasmPath, int maxConcurrency = -1, ILogger logger = null)
         {
             WasmtimeNativeLibrary.EnsureInitialized();
 
             if (!File.Exists(wasmPath))
                 throw new FileNotFoundException("Harper WASI module not found", wasmPath);
 
-            var config = new Config().WithExceptions(true);
-            engine = new Engine(config);
-            module = Module.FromFile(engine, Path.GetFullPath(wasmPath));
+            (engine, module) = CompiledScannerCache.Load(Path.GetFullPath(wasmPath), "harper", "Harper scanner",
+                () => new Config().WithExceptions(true), logger ?? NullLogger.Instance);
             linker = new Linker(engine);
             linker.DefineWasi();
 
