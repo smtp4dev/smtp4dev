@@ -14,9 +14,20 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: dev-drprasad/delete-older-releases@v0.3.4
+      # Each line has its own limit, so that frequent v4 builds do not push out the 3.x ones.
+      # The patterns are regular expressions, matched against the tag.
+      - name: Keep the latest 10 pre-releases of 3.x
+        uses: dev-drprasad/delete-older-releases@v0.3.4
         with:
-          keep_latest: 20
-          delete_tag_pattern: -ci
+          keep_latest: 10
+          delete_tag_pattern: ^3\..*-ci
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Keep the latest 10 pre-releases of 4.x and later
+        if: ${{ !cancelled() }}
+        uses: dev-drprasad/delete-older-releases@v0.3.4
+        with:
+          keep_latest: 10
+          delete_tag_pattern: ^(?!3\.).*-ci
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
