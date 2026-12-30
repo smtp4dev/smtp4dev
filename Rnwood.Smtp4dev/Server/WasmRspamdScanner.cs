@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Wasmtime;
 
 namespace Rnwood.Smtp4dev.Server
@@ -39,7 +41,7 @@ namespace Rnwood.Smtp4dev.Server
         private bool disposed;
 
         public WasmRspamdScanner(string wasmPath, string runtimeDirectory, string configPath,
-            int maxConcurrency = -1)
+            int maxConcurrency = -1, ILogger logger = null)
         {
             WasmtimeNativeLibrary.EnsureInitialized();
 
@@ -52,9 +54,8 @@ namespace Rnwood.Smtp4dev.Server
             this.configPath = configPath;
 
             // Rspamd's Lua build uses standard WebAssembly exceptions.
-            var config = new Config().WithExceptions(true);
-            engine = new Engine(config);
-            module = Module.FromFile(engine, Path.GetFullPath(wasmPath));
+            (engine, module) = CompiledScannerCache.Load(Path.GetFullPath(wasmPath), "rspamd", "Rspamd scanner",
+                () => new Config().WithExceptions(true), logger ?? NullLogger.Instance);
             linker = new Linker(engine);
             linker.DefineWasi();
 

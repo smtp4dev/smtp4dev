@@ -80,7 +80,8 @@ namespace Rnwood.Smtp4dev.Server
                         optionsMonitor.CurrentValue.SpamScoringConfigPath,
                         logger);
                     preparedRuntimeDirectory = prepared.tempDirectory;
-                    return () => new WasmRspamdScanner(wasmPath, prepared.runtimeDirectory, prepared.configPath);
+                    return () => new WasmRspamdScanner(wasmPath, prepared.runtimeDirectory, prepared.configPath,
+                        logger: logger);
                 }
 
                 logger.LogInformation("Bundled Rspamd WASI runtime not found; spam scoring will be skipped");
