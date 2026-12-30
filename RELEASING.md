@@ -14,7 +14,7 @@ settings files or database files.
 | Docker Hub | Image repository `rnwood/smtp4dev`; stable moving tags `latest`, `v<major>`, `v<major>.<minor>`; Rust branch pre-release moving tag `v4-prerelease` (kept separate from the old .NET `prerelease` tag); architecture tags `linux-amd64-<tag>`, `linux-arm64-<tag>`, `windows-ltsc2019-amd64-<tag>`, `windows-ltsc2022-amd64-<tag>` | Multi-architecture OCI manifests built from the Rust Linux/Windows binaries. Linux image keeps `/smtp4dev` as a volume with `XDG_CONFIG_HOME=/`, exposes 80/25/143/110, sets `SERVEROPTIONS__URLS=http://*:80` and `DOTNET_RUNNING_IN_CONTAINER=true` (used by UI Docker notices and container-port locking). Windows images use nanoserver ltsc2019/ltsc2022, set the same container environment flag, and use `c:\smtp4dev` volume. |
 | NuGet / .NET global tool | Package `Rnwood.Smtp4dev`, command `smtp4dev` | `compat/legacy-tool` is a .NET 10 compatibility launcher packed under the same package ID and command name. It carries a compressed payload containing all native Rust runtimes plus shared web/runtime assets, extracts it to the user cache, forwards arguments/stdio/exit code and supplies `--installpath` so `wwwroot`/WASI assets are found. `dotnet tool update -g Rnwood.Smtp4dev` upgrades in place. |
 | Architecture-independent `.NET` download | `Rnwood.Smtp4dev-noruntime-<tag>.zip`, runs on any platform with .NET 10+ | Same idea without extraction: the archive contains the .NET launcher, shared assets and `native/<rid>/` binaries for Windows/Linux/macOS; use `dotnet smtp4dev.dll` or the supplied `Rnwood.Smtp4dev` launcher. |
-| GitHub release automation | `.github/workflows/ci.yml`, `winget-stable.yml`, `cleanup-releases.yml` | Pushes to `master` or `rust-port` and stable tag pushes build tests, archives, Docker manifests, NuGet package, GitHub release notes, SHA-256 sums and keep the last 20 `-ci` releases. Rust branch pre-releases are marked GitHub pre-releases, publish to `v4-prerelease`, and do not move stable Docker tags or trigger WinGet. |
+| GitHub release automation | `.github/workflows/ci.yml`, `winget-stable.yml`, `cleanup-releases.yml` | Pushes to `master` or `rust-port` and stable tag pushes build tests, archives, Docker manifests, NuGet package, GitHub release notes, SHA-256 sums and keep the last 10 `-ci` releases of 3.x and the last 10 of 4.x. Rust branch pre-releases are marked GitHub pre-releases, publish to `v4-prerelease`, and do not move stable Docker tags or trigger WinGet. |
 
 ## Seamless upgrade from .NET 3.x to Rust 4.x
 
@@ -84,8 +84,8 @@ settings files or database files.
   and test both `V3` (.NET) and `master` (v4 Rust), or link the companion change
   on the other branch when a platform-specific difference applies.
 - WinGet publication from the Rust workflow is disabled for now. `winget-stable.yml` ignores automatic release events for `4.x`/`v4.x` tags; dispatch `winget-stable` manually (with the intended version) only when WinGet publication for Rust stable releases is ready.
-- `cleanup-releases.yml` removes old `-ci` pre-releases keeping 20, matching the
-  upstream cleanup policy.
+- `cleanup-releases.yml` removes old `-ci` pre-releases, keeping the latest 10 of 3.x
+  and the latest 10 of 4.x. The copy on `master` is the one that runs.
 
 ## Required GitHub configuration
 
